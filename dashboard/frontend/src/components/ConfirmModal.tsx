@@ -34,8 +34,8 @@ export const Modal: React.FC<ModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={`w-full ${maxWidthClass} bg-[#141923] border border-[#262F3F] rounded-[4px] shadow-2xl overflow-hidden`}>
-        <div className="flex items-center justify-between px-4 py-3 border-b border-[#1E2634] bg-[#0E121A]">
+      <div className={`w-full ${maxWidthClass} bg-[#0D0D0D] border border-[#2A2A2A] rounded-[4px] shadow-2xl overflow-hidden`}>
+        <div className="flex items-center justify-between px-4 py-3 border-b border-[#1F1F1F] bg-[#080808]">
           <h3 className="text-[13px] font-semibold tracking-wide text-[#E5E7EB]">{title}</h3>
           <button
             type="button"
@@ -90,7 +90,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
       <button
         type="button"
         onClick={onClose}
-        className="px-3 py-1.5 text-[12px] font-medium rounded-[4px] border border-[#262F3F] text-[#8B96A8] hover:text-[#E5E7EB] hover:bg-[#19202D] cursor-pointer"
+        className="px-3 py-1.5 text-[12px] font-medium rounded-[4px] border border-[#2A2A2A] text-[#8B96A8] hover:text-[#E5E7EB] hover:bg-[#171717] cursor-pointer"
       >
         取消 Cancel
       </button>
@@ -101,7 +101,7 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
         className={`px-3 py-1.5 text-[12px] font-semibold rounded-[4px] cursor-pointer disabled:opacity-50 ${
           tone === "red"
             ? "bg-[#EF4444] hover:bg-[#DC2626] text-white"
-            : "bg-[#F59E0B] hover:bg-[#D97706] text-[#0B0E14]"
+            : "bg-[#F59E0B] hover:bg-[#D97706] text-[#000000]"
         }`}
       >
         {busy ? "执行中..." : confirmLabel}
@@ -149,7 +149,7 @@ export const ManualCloseModal: React.FC<ManualCloseModalProps> = ({
           className="cockpit-input flex-1 px-3 py-2 text-[13px] font-mono"
           autoFocus
         />
-        <span className="px-2.5 py-2 text-[11px] font-mono font-semibold bg-[#0E121A] border border-[#262F3F] rounded-[4px] text-[#F59E0B]">
+        <span className="px-2.5 py-2 text-[11px] font-mono font-semibold bg-[#080808] border border-[#2A2A2A] rounded-[4px] text-[#F59E0B]">
           USDT
         </span>
       </div>
@@ -157,14 +157,14 @@ export const ManualCloseModal: React.FC<ManualCloseModalProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="px-3 py-1.5 text-[12px] rounded-[4px] border border-[#262F3F] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
+          className="px-3 py-1.5 text-[12px] rounded-[4px] border border-[#2A2A2A] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
         >
           取消
         </button>
         <button
           type="button"
           onClick={() => onConfirm(0)}
-          className="px-3 py-1.5 text-[12px] rounded-[4px] border border-[#262F3F] bg-[#19202D] text-[#E5E7EB] hover:border-[#F59E0B]/50 cursor-pointer"
+          className="px-3 py-1.5 text-[12px] rounded-[4px] border border-[#2A2A2A] bg-[#171717] text-[#E5E7EB] hover:border-[#F59E0B]/50 cursor-pointer"
         >
           记为 0.00
         </button>
@@ -172,7 +172,7 @@ export const ManualCloseModal: React.FC<ManualCloseModalProps> = ({
           type="button"
           disabled={!valid}
           onClick={() => valid && onConfirm(parsed)}
-          className="px-3 py-1.5 text-[12px] font-semibold rounded-[4px] bg-[#F59E0B] hover:bg-[#D97706] text-[#0B0E14] disabled:opacity-40 cursor-pointer"
+          className="px-3 py-1.5 text-[12px] font-semibold rounded-[4px] bg-[#F59E0B] hover:bg-[#D97706] text-[#000000] disabled:opacity-40 cursor-pointer"
         >
           确认记账 Confirm
         </button>

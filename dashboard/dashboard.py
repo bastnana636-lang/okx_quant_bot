@@ -12,20 +12,17 @@ OKX Quant Trader — Backend API & Static SPA Server
 
 from __future__ import annotations
 
-import csv
 import datetime as dt
 import json
 import math
 import mimetypes
 import os
 import re
-import statistics
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -66,15 +63,6 @@ SESSION_BASELINE_FILE = BASE_DIR / "data" / "dashboard" / "session_baseline.json
 PORT = int(os.environ.get("DASHBOARD_PORT", "8888"))
 STALE_AFTER_S = 20
 
-OKX_TICKERS_URL = "https://www.okx.com/api/v5/market/tickers?instType=SWAP"
-OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles"
-TICKER_TTL_S = 5
-CANDLES_TTL_S = 10
-
-_ticker_lock = threading.Lock()
-_ticker_cache: dict = {"fetched_at": 0.0, "by_inst": {}, "error": None}
-_candles_lock = threading.Lock()
-_candles_cache: dict[tuple[str, str], dict] = {}
 _control_lock = threading.Lock()
 _control_process: subprocess.Popen | None = None
 _control_action: str | None = None
@@ -82,25 +70,6 @@ _control_exit_code: int | None = None
 _control_started_at: float | None = None
 _control_finished_at: float | None = None
 _config_lock = threading.Lock()
-
-OKX_BAR_MAP = {
-    "1m": "1m",
-    "3m": "3m",
-    "5m": "5m",
-    "15m": "15m",
-    "30m": "30m",
-    "1h": "1H",
-    "4h": "4H",
-}
-INTERVAL_SECONDS = {
-    "1m": 60,
-    "3m": 180,
-    "5m": 300,
-    "15m": 900,
-    "30m": 1800,
-    "1h": 3600,
-    "4h": 14400,
-}
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
@@ -297,394 +266,6 @@ def parse_log_entries(lines: list[str]) -> list[dict]:
             "timestamp": ts,
         })
     return entries
-
-
-# ─── OKX 公开行情与 K 线 ─────────────────────────────────────────────────────
-def _num(row: dict, key: str) -> float | None:
-    try:
-        value = float(row[key])
-    except (TypeError, ValueError, KeyError):
-        return None
-    if not math.isfinite(value):
-        return None
-    return value
-
-
-def _okx_openers():
-    """本机访问 OKX 走本地代理；代理不可用时再直连。"""
-    seen = set()
-    candidates = ["http://127.0.0.1:7897"]
-    for key in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
-        value = os.environ.get(key)
-        if value:
-            candidates.append(value)
-    openers = []
-    for proxy in candidates:
-        if proxy in seen:
-            continue
-        seen.add(proxy)
-        openers.append(urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-        ))
-    openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-    return openers
-
-
-def _okx_get_json(url: str, timeout: int = 8) -> tuple[dict | None, str | None]:
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "okx-quant-dashboard", "Accept": "application/json"},
-    )
-    last_error = "quotes unavailable"
-    for opener in _okx_openers():
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                payload = json.load(resp)
-            if isinstance(payload, dict) and str(payload.get("code")) == "0":
-                return payload, None
-            if isinstance(payload, dict) and payload.get("msg"):
-                last_error = str(payload.get("msg"))
-        except Exception as exc:
-            last_error = f"{type(exc).__name__}: {exc}"
-    return None, last_error
-
-
-def fetch_swap_tickers() -> tuple[dict[str, dict], str | None]:
-    """拉 OKX USDT 永续公开行情，短缓存，失败时沿用上一份。"""
-    now = time.time()
-    with _ticker_lock:
-        cached = _ticker_cache["by_inst"]
-        age = now - float(_ticker_cache["fetched_at"] or 0)
-        if cached and age < TICKER_TTL_S:
-            return cached, _ticker_cache["error"]
-        payload, err = _okx_get_json(OKX_TICKERS_URL, timeout=8)
-        if not payload:
-            _ticker_cache["error"] = err or "quotes unavailable"
-            if cached:
-                return cached, _ticker_cache["error"]
-            return {}, _ticker_cache["error"]
-        by_inst = {}
-        for row in payload.get("data") or []:
-            inst = row.get("instId") or ""
-            if inst.endswith("-USDT-SWAP"):
-                by_inst[inst] = row
-        _ticker_cache["by_inst"] = by_inst
-        _ticker_cache["fetched_at"] = time.time()
-        _ticker_cache["error"] = None
-        return by_inst, None
-
-
-def strategy_pairs(status: dict, perf_rows: list[dict]) -> list[str]:
-    """优先使用当前启用的控制器/运行状态币种列表。"""
-    pairs: list[str] = []
-    for row in perf_rows:
-        ctrl = row["controller"]
-        if ctrl == "GLOBAL TOTAL":
-            continue
-        pair = f"{ctrl.split('_')[-1].upper()}-USDT"
-        if pair not in pairs:
-            pairs.append(pair)
-    if pairs:
-        return pairs
-    try:
-        cfg = load_config()
-        for item in cfg.get("pairs", []):
-            p = item.get("trading_pair")
-            if p and p not in pairs:
-                pairs.append(p)
-        if pairs:
-            return pairs
-    except Exception:
-        pass
-    connectors = ((status.get("engine") or {}).get("connectors") or {})
-    for conn in connectors.values():
-        for pair in conn.get("trading_pairs") or []:
-            if pair not in pairs:
-                pairs.append(pair)
-    return pairs or ["BTC-USDT", "ETH-USDT", "SOL-USDT"]
-
-
-def build_markets_data(pairs: list[str]) -> dict:
-    tickers, error = fetch_swap_tickers()
-    fetched_at = float(_ticker_cache["fetched_at"] or 0)
-    age = (time.time() - fetched_at) if fetched_at else None
-    if _ticker_cache["by_inst"]:
-        meta = f"OKX SWAP · {age:.0f}s" if age is not None else "OKX SWAP"
-        if error:
-            meta += " · STALE"
-    else:
-        meta = error or "no quotes"
-
-    strategy_set = set(pairs)
-    ordered_pairs = list(pairs)
-    for bench in ("BTC-USDT", "ETH-USDT", "SOL-USDT"):
-        if bench not in ordered_pairs:
-            ordered_pairs.append(bench)
-
-    items = []
-    for pair in ordered_pairs:
-        inst_id = f"{pair}-SWAP"
-        row = tickers.get(inst_id) or {}
-        last = _num(row, "last")
-        bid = _num(row, "bidPx")
-        ask = _num(row, "askPx")
-        open24 = _num(row, "open24h")
-        high = _num(row, "high24h")
-        low = _num(row, "low24h")
-        vol_base = _num(row, "volCcy24h")
-        chg_pct = ((last - open24) / open24 * 100.0) if (last is not None and open24) else None
-        spread_pct = None
-        spread_bps = None
-        if bid and ask and ask >= bid:
-            mid = (bid + ask) / 2.0
-            if mid > 0:
-                spread_pct = (ask - bid) / mid * 100.0
-                spread_bps = (ask - bid) / mid * 10000.0
-        vol_quote = (vol_base * last) if (vol_base is not None and last is not None) else None
-        items.append({
-            "pair": pair,
-            "symbol": pair.split("-")[0],
-            "inst_id": inst_id,
-            "is_strategy_pair": pair in strategy_set,
-            "last": last,
-            "open24h": open24,
-            "change_pct": chg_pct,
-            "bid": bid,
-            "ask": ask,
-            "spread_pct": spread_pct,
-            "spread_bps": spread_bps,
-            "high24h": high,
-            "low24h": low,
-            "vol_base": vol_base,
-            "vol_quote": vol_quote,
-        })
-    return {
-        "error": error,
-        "stale": bool(error and _ticker_cache["by_inst"]),
-        "meta": meta,
-        "fetched_at": fetched_at,
-        "tickers": items,
-    }
-
-
-def _load_cached_csv_candles(pair: str, interval: str, limit: int) -> list[dict]:
-    """Fallback to local 5m CSV candle archives in data/okx_candles/ when offline."""
-    candles_dir = BASE_DIR / "data" / "okx_candles"
-    if not candles_dir.is_dir():
-        return []
-    inst = f"{pair}-SWAP"
-    candidates = [
-        candles_dir / f"{inst}_5m_last_month.csv",
-        candles_dir / f"{inst}_5m_6months.csv",
-        candles_dir / f"{inst}_5m_1year.csv",
-    ]
-    csv_path = next((p for p in candidates if p.is_file()), None)
-    if csv_path is None:
-        return []
-
-    sec = INTERVAL_SECONDS.get(interval, 3600)
-    buckets: dict[int, dict] = {}
-    try:
-        rows = tail_file(csv_path, max(limit * max(1, sec // 300) + 10, 400))
-        reader = csv.reader(rows)
-        for parts in reader:
-            if len(parts) < 6 or parts[0].lower() in ("timestamp", "ts", "datetime", "time"):
-                continue
-            try:
-                raw_ts = parts[0].strip()
-                if re.fullmatch(r"\d+(\.\d+)?", raw_ts):
-                    ts = int(float(raw_ts) / (1000.0 if float(raw_ts) > 1e11 else 1.0))
-                else:
-                    iso = raw_ts.replace(" ", "T").replace("Z", "+00:00")
-                    parsed_dt = dt.datetime.fromisoformat(iso)
-                    if parsed_dt.tzinfo is None:
-                        parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
-                    ts = int(parsed_dt.timestamp())
-                o, h, l, c, v = map(float, parts[1:6])
-            except Exception:
-                continue
-            b = (ts // sec) * sec
-            if b not in buckets:
-                buckets[b] = {"time": b, "open": o, "high": h, "low": l, "close": c, "volume": v}
-            else:
-                cur = buckets[b]
-                cur["high"] = max(cur["high"], h)
-                cur["low"] = min(cur["low"], l)
-                cur["close"] = c
-                cur["volume"] += v
-    except Exception:
-        return []
-    ordered = [buckets[k] for k in sorted(buckets)]
-    return ordered[-limit:]
-
-
-def _fetch_okx_candles(pair: str, interval: str, limit: int = 200) -> tuple[list[dict], str, str | None]:
-    bar = OKX_BAR_MAP.get(interval, "1H")
-    cache_key = (pair, bar)
-    now = time.time()
-    with _candles_lock:
-        cached = _candles_cache.get(cache_key)
-        if cached and now - cached["fetched_at"] < CANDLES_TTL_S and len(cached["candles"]) >= min(limit, 50):
-            return cached["candles"][-limit:], cached["source"], None
-
-    query = urllib.parse.urlencode({"instId": f"{pair}-SWAP", "bar": bar, "limit": str(min(max(limit, 60), 300))})
-    payload, err = _okx_get_json(f"{OKX_CANDLES_URL}?{query}", timeout=8)
-    candles: list[dict] = []
-    source = "okx_live"
-    if payload and isinstance(payload.get("data"), list):
-        for row in reversed(payload["data"]):
-            if not isinstance(row, list) or len(row) < 6:
-                continue
-            try:
-                ts_sec = int(int(row[0]) // 1000)
-                candles.append({
-                    "time": ts_sec,
-                    "open": float(row[1]),
-                    "high": float(row[2]),
-                    "low": float(row[3]),
-                    "close": float(row[4]),
-                    "volume": float(row[5]),
-                })
-            except (TypeError, ValueError):
-                continue
-        if candles:
-            with _candles_lock:
-                _candles_cache[cache_key] = {"fetched_at": time.time(), "candles": candles, "source": "okx_live"}
-            return candles[-limit:], "okx_live", None
-
-    # Offline or network-blocked fallback to cached historical CSVs if present
-    local = _load_cached_csv_candles(pair, interval, limit)
-    if local:
-        return local, "local_cache", err
-    with _candles_lock:
-        if cached:
-            return cached["candles"][-limit:], f"{cached['source']}_stale", err
-    return [], "unavailable", err or "无法获取 K 线数据"
-
-
-def _pair_settings_for_candles(pair: str) -> dict:
-    defaults = {
-        "signal_mode": "momentum",
-        "candles_interval": "1h",
-        "mean_window": 16,
-        "entry_z_score": 2.0,
-        "max_entry_z_score": 3.2,
-        "exit_z_score": 0.2,
-        "atr_length": 14,
-        "atr_stop_multiplier": 3.0,
-        "min_stop_loss": 0.004,
-        "max_stop_loss": 0.06,
-        "momentum_lookback": 16,
-        "momentum_threshold": 0.008,
-    }
-    try:
-        cfg = load_config(include_inactive=True)
-        match = next((p for p in cfg.get("all_pairs", []) if p["trading_pair"] == pair), None)
-        vals = (match or {}).get("values") or cfg.get("shared") or {}
-        return {
-            "signal_mode": str(vals.get("signal_mode", defaults["signal_mode"])),
-            "candles_interval": str(vals.get("candles_interval", defaults["candles_interval"])),
-            "mean_window": int(vals.get("mean_window", defaults["mean_window"])),
-            "entry_z_score": float(vals.get("entry_z_score", defaults["entry_z_score"])),
-            "max_entry_z_score": float(vals.get("max_entry_z_score", defaults["max_entry_z_score"])),
-            "exit_z_score": float(vals.get("exit_z_score", defaults["exit_z_score"])),
-            "atr_length": int(vals.get("atr_length", defaults["atr_length"])),
-            "atr_stop_multiplier": float(vals.get("atr_stop_multiplier", defaults["atr_stop_multiplier"])),
-            "min_stop_loss": float(vals.get("min_stop_loss", defaults["min_stop_loss"])),
-            "max_stop_loss": float(vals.get("max_stop_loss", defaults["max_stop_loss"])),
-            "momentum_lookback": int(vals.get("momentum_lookback", defaults["momentum_lookback"])),
-            "momentum_threshold": float(vals.get("momentum_threshold", defaults["momentum_threshold"])),
-        }
-    except Exception:
-        return defaults
-
-
-def build_candles_view(pair: str, interval: str | None = None, limit: int = 200) -> dict:
-    clean_pair = pair.strip().upper()
-    if not re.fullmatch(r"[A-Z0-9]{1,12}-USDT", clean_pair):
-        raise ValueError("交易对格式无效")
-    settings = _pair_settings_for_candles(clean_pair)
-    chosen_interval = (interval or settings["candles_interval"] or "1h").strip()
-    if chosen_interval not in OKX_BAR_MAP:
-        chosen_interval = "1h"
-
-    candles, source, err = _fetch_okx_candles(clean_pair, chosen_interval, limit=limit)
-    mean_line = []
-    upper_band = []
-    lower_band = []
-    z_series = []
-    momentum_series = []
-
-    mean_win = max(2, settings["mean_window"])
-    entry_z = settings["entry_z_score"]
-    atr_len = max(2, settings["atr_length"])
-    mom_lb = max(2, settings["momentum_lookback"])
-
-    closes = [c["close"] for c in candles]
-    trs = []
-    for i, c in enumerate(candles):
-        if i == 0:
-            tr = c["high"] - c["low"]
-        else:
-            prev_c = candles[i - 1]["close"]
-            tr = max(c["high"] - c["low"], abs(c["high"] - prev_c), abs(c["low"] - prev_c))
-        trs.append(tr)
-
-        if i + 1 >= mean_win:
-            window = closes[i + 1 - mean_win: i + 1]
-            mu = sum(window) / mean_win
-            std = statistics.pstdev(window)
-            mean_line.append({"time": c["time"], "value": round(mu, 6)})
-            upper_band.append({"time": c["time"], "value": round(mu + entry_z * std, 6)})
-            lower_band.append({"time": c["time"], "value": round(mu - entry_z * std, 6)})
-            z_val = (c["close"] - mu) / std if std > 1e-12 else 0.0
-            z_series.append({"time": c["time"], "value": round(z_val, 4)})
-
-        if i >= mom_lb:
-            base = closes[i - mom_lb]
-            mom_pct = ((c["close"] / base) - 1.0) * 100.0 if base > 0 else 0.0
-            momentum_series.append({"time": c["time"], "value": round(mom_pct, 4)})
-
-    latest_atr = sum(trs[-atr_len:]) / len(trs[-atr_len:]) if trs else None
-    latest_close = closes[-1] if closes else None
-    stop_pct = None
-    atr_stop_long = None
-    atr_stop_short = None
-    if latest_atr is not None and latest_close and latest_close > 0:
-        raw_stop = settings["atr_stop_multiplier"] * latest_atr / latest_close
-        stop_pct = max(settings["min_stop_loss"], min(settings["max_stop_loss"], raw_stop))
-        atr_stop_long = latest_close * (1.0 - stop_pct)
-        atr_stop_short = latest_close * (1.0 + stop_pct)
-
-    # Check if an open position exists in status.json for this pair
-    status = read_status()
-    active_pos = None
-    if not status.get("error"):
-        for pos in parse_positions(status):
-            if pos["pair"] == clean_pair:
-                active_pos = pos
-                break
-
-    return {
-        "pair": clean_pair,
-        "interval": chosen_interval,
-        "source": source,
-        "error": err,
-        "candles": candles,
-        "overlays": {
-            "mean": mean_line,
-            "upper_band": upper_band,
-            "lower_band": lower_band,
-            "z_score": z_series,
-            "momentum_pct": momentum_series,
-            "atr": latest_atr,
-            "stop_pct": stop_pct,
-            "atr_stop_long": atr_stop_long,
-            "atr_stop_short": atr_stop_short,
-        },
-        "settings": settings,
-        "active_position": active_pos,
-    }
 
 
 # ─── JSON / format_status 解析 ────────────────────────────────────────────────
@@ -1618,12 +1199,6 @@ def save_config(payload: dict) -> dict:
         return apply_config(payload)
 
 
-def markets_view(status: dict) -> dict:
-    perf = [] if status.get("error") else parse_performance_table(status)
-    pairs = strategy_pairs(status, perf)
-    return build_markets_data(pairs)
-
-
 # ─── HTTP Handler ─────────────────────────────────────────────────────────────
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -1708,23 +1283,6 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/view":
                 self._send_json(200, build_view(read_status()))
-                return
-
-            if path == "/api/markets":
-                self._send_json(200, markets_view(read_status()))
-                return
-
-            if path == "/api/candles":
-                pair = (qs.get("pair") or ["BTC-USDT"])[0]
-                interval = (qs.get("interval") or [""])[0] or None
-                try:
-                    limit = int((qs.get("limit") or ["200"])[0])
-                except ValueError:
-                    limit = 200
-                try:
-                    self._send_json(200, build_candles_view(pair, interval=interval, limit=min(max(limit, 30), 300)))
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
                 return
 
             if path == "/api/logs":

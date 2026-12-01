@@ -1,4 +1,4 @@
-import type { CandlesResponse, ConfigResponse, DashboardView, LogEntry, MarketsResponse } from "./types";
+import type { ConfigResponse, DashboardView, LogEntry } from "./types";
 
 const POST_HEADERS = {
   "Content-Type": "application/json",
@@ -19,18 +19,6 @@ async function parseJson<T>(res: Response): Promise<T> {
 export async function fetchView(): Promise<DashboardView> {
   const res = await fetch("/api/view", { cache: "no-store" });
   return parseJson<DashboardView>(res);
-}
-
-export async function fetchMarkets(): Promise<MarketsResponse> {
-  const res = await fetch("/api/markets", { cache: "no-store" });
-  return parseJson<MarketsResponse>(res);
-}
-
-export async function fetchCandles(pair: string, interval?: string, limit = 200): Promise<CandlesResponse> {
-  const params = new URLSearchParams({ pair, limit: String(limit) });
-  if (interval) params.set("interval", interval);
-  const res = await fetch(`/api/candles?${params.toString()}`, { cache: "no-store" });
-  return parseJson<CandlesResponse>(res);
 }
 
 export async function fetchConfig(): Promise<ConfigResponse> {

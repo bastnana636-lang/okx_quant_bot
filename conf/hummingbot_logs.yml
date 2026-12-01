@@ -9,7 +9,7 @@ formatters:
 handlers:
     console:
         class: hummingbot.logger.cli_handler.CLIHandler
-        level: DEBUG
+        level: WARNING
         formatter: simple
         stream: ext://sys.stdout
     console_warning:
@@ -23,21 +23,20 @@ handlers:
         formatter: simple
         stream: ext://sys.stdout
     file_handler:
-        class: logging.handlers.TimedRotatingFileHandler
+        class: logging.handlers.RotatingFileHandler
         level: DEBUG
         formatter: simple
         filename: $PROJECT_DIR/logs/logs_$STRATEGY_FILE_PATH.log
         encoding: utf8
-        when: "D"
-        interval: 1
-        backupCount: 7
+        maxBytes: 10485760
+        backupCount: 3
     "null":
         class: logging.NullHandler
         level: DEBUG
 
 loggers:
     hummingbot.core.utils.eth_gas_station_lookup:
-        level: NETWORK
+        level: WARNING
         propagate: false
         handlers: [console, file_handler]
         mqtt: true
@@ -52,17 +51,27 @@ loggers:
         handlers: [console, file_handler]
         mqtt: true
     hummingbot.strategy:
-        level: NETWORK
+        level: INFO
+        propagate: false
+        handlers: [console, file_handler]
+        mqtt: true
+    controllers:
+        level: INFO
         propagate: false
         handlers: [console, file_handler]
         mqtt: true
     hummingbot.connector:
-        level: NETWORK
+        level: WARNING
+        propagate: false
+        handlers: [console, file_handler]
+        mqtt: true
+    hummingbot.data_feed:
+        level: WARNING
         propagate: false
         handlers: [console, file_handler]
         mqtt: true
     hummingbot.client:
-        level: NETWORK
+        level: WARNING
         propagate: false
         handlers: [console, file_handler]
         mqtt: true
@@ -72,12 +81,12 @@ loggers:
         handlers: [file_handler]
         mqtt: false
     conf:
-        level: NETWORK
+        level: WARNING
         handlers: ["null"]
         propagate: false
         mqtt: false
 
 root:
-    level: INFO
+    level: WARNING
     handlers: [console, file_handler]
     mqtt: true

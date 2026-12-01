@@ -79,7 +79,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialLogs, onToast }) => {
 
   return (
     <div className="cockpit-panel flex flex-col h-[calc(100vh-140px)] min-h-[480px]">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#1E2634] bg-[#0E121A]">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#1F1F1F] bg-[#080808]">
         <div className="flex items-center gap-2">
           <Terminal className="w-4 h-4 text-[#F59E0B]" />
           <div>
@@ -95,7 +95,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialLogs, onToast }) => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <div className="inline-flex bg-[#0B0E14] border border-[#262F3F] rounded-[4px] p-0.5 font-mono">
+          <div className="inline-flex bg-[#000000] border border-[#2A2A2A] rounded-[4px] p-0.5 font-mono">
             {(["ALL", "ERROR", "WARNING", "INFO"] as const).map((lvl) => (
               <button
                 key={lvl}
@@ -107,7 +107,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialLogs, onToast }) => {
                       ? "bg-[#EF4444]/20 text-[#EF4444]"
                       : lvl === "WARNING"
                       ? "bg-[#F59E0B]/20 text-[#F59E0B]"
-                      : "bg-[#19202D] text-[#E5E7EB]"
+                      : "bg-[#171717] text-[#E5E7EB]"
                     : "text-[#8B96A8] hover:text-[#E5E7EB]"
                 }`}
               >
@@ -142,7 +142,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialLogs, onToast }) => {
             className={`px-2 py-1 rounded-[3px] border font-mono cursor-pointer ${
               autoScroll
                 ? "border-[#10B981]/40 bg-[#10B981]/10 text-[#10B981]"
-                : "border-[#262F3F] text-[#8B96A8]"
+                : "border-[#2A2A2A] text-[#8B96A8]"
             }`}
           >
             AUTO-SCROLL: {autoScroll ? "ON" : "OFF"}
@@ -151,7 +151,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialLogs, onToast }) => {
           <button
             type="button"
             onClick={() => setPaused((v) => !v)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-[3px] border border-[#262F3F] text-[#CBD5E1] hover:border-[#F59E0B] cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-[3px] border border-[#2A2A2A] text-[#CBD5E1] hover:border-[#F59E0B] cursor-pointer"
           >
             {paused ? <Play className="w-3 h-3 text-[#10B981]" /> : <Pause className="w-3 h-3 text-[#F59E0B]" />}
             <span>{paused ? "继续" : "暂停"}</span>
@@ -160,7 +160,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialLogs, onToast }) => {
           <button
             type="button"
             onClick={load}
-            className="p-1.5 rounded-[3px] border border-[#262F3F] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
+            className="p-1.5 rounded-[3px] border border-[#2A2A2A] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
             title="立即刷新"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -168,7 +168,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialLogs, onToast }) => {
           <button
             type="button"
             onClick={handleCopy}
-            className="p-1.5 rounded-[3px] border border-[#262F3F] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
+            className="p-1.5 rounded-[3px] border border-[#2A2A2A] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
             title="复制全部"
           >
             <Copy className="w-3.5 h-3.5" />
@@ -176,7 +176,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialLogs, onToast }) => {
           <button
             type="button"
             onClick={handleDownload}
-            className="p-1.5 rounded-[3px] border border-[#262F3F] text-[#8B96A8] hover:text-[#F59E0B] cursor-pointer"
+            className="p-1.5 rounded-[3px] border border-[#2A2A2A] text-[#8B96A8] hover:text-[#F59E0B] cursor-pointer"
             title="导出 .log"
           >
             <Download className="w-3.5 h-3.5" />
@@ -186,7 +186,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialLogs, onToast }) => {
 
       <div
         ref={boxRef}
-        className="flex-1 overflow-y-auto p-3 bg-[#090B10] font-mono text-[11.5px] leading-relaxed space-y-0.5"
+        className="flex-1 overflow-y-auto p-3 bg-[#000000] font-mono text-[11.5px] leading-relaxed space-y-0.5"
       >
         {filtered.length === 0 ? (
           <div className="py-12 text-center text-[#8B96A8]">暂无匹配的日志输出</div>

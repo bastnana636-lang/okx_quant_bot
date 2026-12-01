@@ -371,14 +371,14 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             <p className="text-[12px] text-[#8B96A8] mt-1">{config.strategy.description}</p>
           </div>
           <div className="flex items-center gap-2 text-[11px] font-mono">
-            <span className="px-2 py-1 rounded-[3px] bg-[#0B0E14] border border-[#262F3F] text-[#CBD5E1]">
+            <span className="px-2 py-1 rounded-[3px] bg-[#000000] border border-[#2A2A2A] text-[#CBD5E1]">
               启用中 {enabledCount} / {draft.pairs.length} 对
             </span>
           </div>
         </div>
 
         {/* Presets Bar */}
-        <div className="pt-3 border-t border-[#1E2634]">
+        <div className="pt-3 border-t border-[#1F1F1F]">
           <div className="flex items-center gap-1.5 text-[11px] text-[#8B96A8] mb-2">
             <Sparkles className="w-3.5 h-3.5 text-[#F59E0B]" />
             <span>快速策略预设模板（载入草稿对比差异，保存后生效）</span>
@@ -389,7 +389,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 key={preset.key}
                 type="button"
                 onClick={() => applyPreset(preset)}
-                className="text-left p-2.5 rounded-[4px] border border-[#262F3F] bg-[#0E121A] hover:border-[#F59E0B]/60 hover:bg-[#19202D] transition-colors cursor-pointer"
+                className="text-left p-2.5 rounded-[4px] border border-[#2A2A2A] bg-[#080808] hover:border-[#F59E0B]/60 hover:bg-[#171717] transition-colors cursor-pointer"
               >
                 <div className="flex items-center justify-between gap-1 mb-1">
                   <span className="text-[12px] font-semibold text-[#E5E7EB] truncate">{preset.name}</span>
@@ -408,7 +408,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
       <div className="grid grid-cols-1 2xl:grid-cols-12 gap-4 items-start">
         {/* Left Column (6 cols on 2xl): Pair Matrix + Batch Tools */}
         <div className="2xl:col-span-6 cockpit-panel overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#1E2634] bg-[#0E121A]">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#1F1F1F] bg-[#080808]">
             <div>
               <h3 className="text-[13px] font-semibold text-[#E5E7EB]">
                 TRADING PAIRS &amp; ALLOCATION · 交易对启停与单币种风控
@@ -420,7 +420,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             <button
               type="button"
               onClick={() => setAddPairOpen(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-[4px] bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/40 hover:bg-[#F59E0B] hover:text-[#0B0E14] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-[4px] bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/40 hover:bg-[#F59E0B] hover:text-[#000000] transition-colors cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>新增交易对</span>
@@ -428,7 +428,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
           </div>
 
           {/* Batch Apply Strip */}
-          <div className="flex flex-wrap items-center gap-2 px-4 py-2.5 border-b border-[#1E2634] bg-[#0B0E14]/70 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2 px-4 py-2.5 border-b border-[#1F1F1F] bg-[#000000]/70 text-[11px]">
             <span className="text-[#8B96A8] font-medium">批量填充已启用币种:</span>
             <div className="inline-flex items-center gap-1">
               <span className="text-[#8B96A8]">杠杆</span>
@@ -440,7 +440,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               <button
                 type="button"
                 onClick={() => applyBatchToEnabled("leverage", batchLev)}
-                className="px-1.5 py-0.5 rounded bg-[#1E2634] text-[#CBD5E1] hover:text-[#F59E0B] cursor-pointer"
+                className="px-1.5 py-0.5 rounded bg-[#1F1F1F] text-[#CBD5E1] hover:text-[#F59E0B] cursor-pointer"
               >
                 应用
               </button>
@@ -455,7 +455,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               <button
                 type="button"
                 onClick={() => applyBatchToEnabled("total_amount_quote", batchAmount)}
-                className="px-1.5 py-0.5 rounded bg-[#1E2634] text-[#CBD5E1] hover:text-[#F59E0B] cursor-pointer"
+                className="px-1.5 py-0.5 rounded bg-[#1F1F1F] text-[#CBD5E1] hover:text-[#F59E0B] cursor-pointer"
               >
                 应用
               </button>
@@ -465,7 +465,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-[11.5px]">
               <thead>
-                <tr className="border-b border-[#1E2634] bg-[#0E121A] text-[10px] font-mono uppercase text-[#8B96A8]">
+                <tr className="border-b border-[#1F1F1F] bg-[#080808] text-[10px] font-mono uppercase text-[#8B96A8]">
                   <th className="py-2 px-3">启用</th>
                   <th className="py-2 px-2">Pair</th>
                   <th className="py-2 px-2">杠杆</th>
@@ -473,7 +473,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                   <th className="py-2 px-3 text-right">独立覆盖</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#1E2634]/70">
+              <tbody className="divide-y divide-[#1F1F1F]/70">
                 {draft.pairs.map((p) => {
                   const ovCount = Object.keys(p.overrides).length;
                   const effMode = p.overrides.signal_mode ?? draft.shared.signal_mode;
@@ -482,7 +482,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                     <tr
                       key={p.file}
                       className={`transition-colors ${
-                        p.enabled ? "hover:bg-[#19202D]/50" : "opacity-50 bg-[#0B0E14]/50"
+                        p.enabled ? "hover:bg-[#171717]/50" : "opacity-50 bg-[#000000]/50"
                       }`}
                     >
                       <td className="py-2 px-3">
@@ -490,7 +490,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                           type="button"
                           onClick={() => togglePairEnabled(p.file)}
                           className={`w-8 h-4.5 rounded-full relative transition-colors cursor-pointer ${
-                            p.enabled ? "bg-[#10B981]" : "bg-[#262F3F]"
+                            p.enabled ? "bg-[#10B981]" : "bg-[#2A2A2A]"
                           }`}
                           aria-label={`切换 ${p.trading_pair}`}
                         >
@@ -541,7 +541,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                           className={`px-2 py-1 text-[10.5px] rounded-[3px] border cursor-pointer ${
                             ovCount > 0
                               ? "border-[#F59E0B]/60 bg-[#F59E0B]/15 text-[#F59E0B]"
-                              : "border-[#262F3F] bg-[#0B0E14] text-[#8B96A8] hover:text-[#E5E7EB]"
+                              : "border-[#2A2A2A] bg-[#000000] text-[#8B96A8] hover:text-[#E5E7EB]"
                           }`}
                         >
                           {ovCount > 0 ? `覆盖(${ovCount})` : "覆盖"}
@@ -573,7 +573,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 onClick={() =>
                   setOpenGroups({ mode: true, human: true, momentum: true, reversion: true, risk: true, execution: true })
                 }
-                className="px-2 py-1 rounded border border-[#262F3F] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
+                className="px-2 py-1 rounded border border-[#2A2A2A] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
               >
                 全部展开
               </button>
@@ -582,7 +582,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 onClick={() =>
                   setOpenGroups({ mode: false, human: false, momentum: false, reversion: false, risk: false, execution: false })
                 }
-                className="px-2 py-1 rounded border border-[#262F3F] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
+                className="px-2 py-1 rounded border border-[#2A2A2A] text-[#8B96A8] hover:text-[#E5E7EB] cursor-pointer"
               >
                 全部折叠
               </button>
@@ -608,7 +608,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setOpenGroups((prev) => ({ ...prev, [group.id]: !prev[group.id] }))}
-                  className="w-full flex items-center justify-between px-4 py-2.5 bg-[#0E121A] hover:bg-[#19202D] text-left cursor-pointer"
+                  className="w-full flex items-center justify-between px-4 py-2.5 bg-[#080808] hover:bg-[#171717] text-left cursor-pointer"
                 >
                   <div>
                     <div className="text-[12.5px] font-semibold text-[#E5E7EB]">{group.title}</div>
@@ -625,14 +625,14 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 </button>
 
                 {isOpen && (
-                  <div className="p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-[#1E2634]">
+                  <div className="p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-[#1F1F1F]">
                     {fields.map((spec) => {
                       const val = draft.shared[spec.key] ?? "";
                       const isMixed = Boolean(config.shared_mixed[spec.key]);
                       return (
                         <div
                           key={spec.key}
-                          className="p-2.5 rounded-[4px] border border-[#1E2634] bg-[#0B0E14]/70 flex flex-col justify-between gap-2"
+                          className="p-2.5 rounded-[4px] border border-[#1F1F1F] bg-[#000000]/70 flex flex-col justify-between gap-2"
                         >
                           <div>
                             <div className="flex items-center justify-between gap-1">
@@ -676,13 +676,13 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                                 className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-[4px] border font-mono text-[12px] cursor-pointer ${
                                   val === "true"
                                     ? "border-[#10B981]/40 bg-[#10B981]/10 text-[#10B981]"
-                                    : "border-[#262F3F] bg-[#0E121A] text-[#8B96A8]"
+                                    : "border-[#2A2A2A] bg-[#080808] text-[#8B96A8]"
                                 }`}
                               >
                                 <span>{val === "true" ? "TRUE · 已开启" : "FALSE · 已关闭"}</span>
                                 <span
                                   className={`w-7 h-4 rounded-full relative ${
-                                    val === "true" ? "bg-[#10B981]" : "bg-[#262F3F]"
+                                    val === "true" ? "bg-[#10B981]" : "bg-[#2A2A2A]"
                                   }`}
                                 >
                                   <span
@@ -701,7 +701,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                                   className="cockpit-input flex-1 px-2.5 py-1.5 text-[12px] font-mono text-right"
                                 />
                                 {spec.unit && (
-                                  <span className="px-2 py-1.5 text-[10.5px] font-mono rounded-[4px] bg-[#141923] border border-[#262F3F] text-[#8B96A8] shrink-0">
+                                  <span className="px-2 py-1.5 text-[10.5px] font-mono rounded-[4px] bg-[#0D0D0D] border border-[#2A2A2A] text-[#8B96A8] shrink-0">
                                     {spec.unit}
                                   </span>
                                 )}
@@ -735,13 +735,13 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
       )}
 
       {/* Sticky Bottom Action & Diff Bar */}
-      <div className="sticky bottom-3 z-20 cockpit-panel bg-[#0E121A]/95 backdrop-blur-md border-[#F59E0B]/40 px-4 py-3 shadow-2xl flex flex-wrap items-center justify-between gap-3">
+      <div className="sticky bottom-3 z-20 cockpit-panel bg-[#080808]/95 backdrop-blur-md border-[#F59E0B]/40 px-4 py-3 shadow-2xl flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <span
             className={`px-2 py-1 text-[11px] font-mono rounded-[3px] border ${
               diffs.length > 0
                 ? "bg-[#F59E0B]/15 text-[#F59E0B] border-[#F59E0B]/40"
-                : "bg-[#141923] text-[#8B96A8] border-[#262F3F]"
+                : "bg-[#0D0D0D] text-[#8B96A8] border-[#2A2A2A]"
             }`}
           >
             {diffs.length > 0 ? `${diffs.length} 项待保存变更` : "暂无未保存修改"}
@@ -763,7 +763,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             type="button"
             disabled={diffs.length === 0 || saving}
             onClick={() => config && setDraft(buildDraft(config))}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] rounded-[4px] border border-[#262F3F] text-[#8B96A8] hover:text-[#E5E7EB] disabled:opacity-40 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] rounded-[4px] border border-[#2A2A2A] text-[#8B96A8] hover:text-[#E5E7EB] disabled:opacity-40 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>重置草稿</span>
@@ -781,7 +781,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             type="button"
             disabled={saving || validationErrors.length > 0}
             onClick={() => handleSave(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 text-[12px] font-semibold rounded-[4px] bg-[#F59E0B] hover:bg-[#D97706] text-[#0B0E14] disabled:opacity-40 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 text-[12px] font-semibold rounded-[4px] bg-[#F59E0B] hover:bg-[#D97706] text-[#000000] disabled:opacity-40 cursor-pointer"
           >
             <Zap className="w-3.5 h-3.5" />
             <span>{saving ? "保存并重启中..." : "保存并重启生效 Save & Restart"}</span>
@@ -818,7 +818,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                     className={`p-2.5 rounded-[4px] border ${
                       isOverridden
                         ? "border-[#F59E0B]/60 bg-[#F59E0B]/5"
-                        : "border-[#1E2634] bg-[#0B0E14]"
+                        : "border-[#1F1F1F] bg-[#000000]"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 mb-1.5">
@@ -836,8 +836,8 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                         }
                         className={`px-1.5 py-0.5 text-[10px] font-mono rounded border cursor-pointer ${
                           isOverridden
-                            ? "bg-[#F59E0B] text-[#0B0E14] border-[#F59E0B] font-semibold"
-                            : "border-[#262F3F] text-[#8B96A8] hover:text-[#E5E7EB]"
+                            ? "bg-[#F59E0B] text-[#000000] border-[#F59E0B] font-semibold"
+                            : "border-[#2A2A2A] text-[#8B96A8] hover:text-[#E5E7EB]"
                         }`}
                       >
                         {isOverridden ? "独立覆盖中" : "跟随全局"}
@@ -883,11 +883,11 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 );
               })}
             </div>
-            <div className="flex justify-end pt-2 border-t border-[#1E2634]">
+            <div className="flex justify-end pt-2 border-t border-[#1F1F1F]">
               <button
                 type="button"
                 onClick={() => setOverrideFile(null)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-[12px] font-semibold rounded-[4px] bg-[#F59E0B] text-[#0B0E14] cursor-pointer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-[12px] font-semibold rounded-[4px] bg-[#F59E0B] text-[#000000] cursor-pointer"
               >
                 <Check className="w-3.5 h-3.5" />
                 <span>完成返回</span>
@@ -904,7 +904,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
         onClose={() => setDiffOpen(false)}
         maxWidthClass="max-w-2xl"
       >
-        <div className="max-h-[55vh] overflow-y-auto divide-y divide-[#1E2634] text-[11.5px] font-mono">
+        <div className="max-h-[55vh] overflow-y-auto divide-y divide-[#1F1F1F] text-[11.5px] font-mono">
           {diffs.map((d, idx) => (
             <div key={idx} className="py-2 flex items-center justify-between gap-2">
               <div>
@@ -970,14 +970,14 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             <button
               type="button"
               onClick={() => setAddPairOpen(false)}
-              className="px-3 py-1.5 rounded-[4px] border border-[#262F3F] text-[#8B96A8] cursor-pointer"
+              className="px-3 py-1.5 rounded-[4px] border border-[#2A2A2A] text-[#8B96A8] cursor-pointer"
             >
               取消
             </button>
             <button
               type="submit"
               disabled={addingPair}
-              className="px-3.5 py-1.5 font-semibold rounded-[4px] bg-[#F59E0B] text-[#0B0E14] disabled:opacity-50 cursor-pointer"
+              className="px-3.5 py-1.5 font-semibold rounded-[4px] bg-[#F59E0B] text-[#000000] disabled:opacity-50 cursor-pointer"
             >
               {addingPair ? "创建中..." : "创建控制器"}
             </button>

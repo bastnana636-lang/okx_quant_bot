@@ -2,12 +2,12 @@
 
 @layer base {
   :root {
-    --bg-canvas: #0b0e14;
-    --bg-sidebar: #0e121a;
-    --bg-panel: #141923;
-    --bg-panel-elevated: #19202d;
-    --border-subtle: #1e2634;
-    --border-panel: #262f3f;
+    --bg-canvas: #000000;
+    --bg-sidebar: #080808;
+    --bg-panel: #0D0D0D;
+    --bg-panel-elevated: #171717;
+    --border-subtle: #1F1F1F;
+    --border-panel: #2A2A2A;
     --accent-amber: #f59e0b;
     --accent-emerald: #10b981;
     --accent-red: #ef4444;
@@ -46,28 +46,28 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #0b0e14;
+  background: #000000;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #262f3f;
+  background: #2A2A2A;
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #37445a;
+  background: #404040;
 }
 
 /* Bloomberg Slate sharp panel utility */
 .cockpit-panel {
-  background-color: #141923;
-  border: 1px solid #262f3f;
+  background-color: #0D0D0D;
+  border: 1px solid #2A2A2A;
   border-radius: 4px;
 }
 
 .cockpit-input {
-  background-color: #0b0e14;
-  border: 1px solid #262f3f;
+  background-color: #000000;
+  border: 1px solid #2A2A2A;
   border-radius: 4px;
   color: #e5e7eb;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;

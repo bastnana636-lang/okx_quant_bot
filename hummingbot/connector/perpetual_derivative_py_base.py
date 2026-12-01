@@ -536,7 +536,13 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
     def _emit_funding_payment_event(
         self, trading_pair: str, timestamp: int, funding_rate: Decimal, payment_amount: Decimal, fire_event_on_new: bool
     ):
-        prev_timestamp = self._last_funding_fee_payment_ts.get(trading_pair, 0)
+        prev_timestamp = self._last_funding_fee_payment_ts.get(trading_pair)
+
+        # If this pair has never been baselined yet (e.g., startup init failed or network restarted),
+        # record the fetched timestamp as the baseline instead of emitting a stale historical event.
+        if prev_timestamp is None:
+            self._last_funding_fee_payment_ts[trading_pair] = timestamp
+            return
 
         if timestamp > prev_timestamp and fire_event_on_new:
             action: str = "paid" if payment_amount < s_decimal_0 else "received"
@@ -551,7 +557,4 @@ class PerpetualDerivativePyBase(ExchangePyBase, ABC):
                     amount=payment_amount,
                 ),
             )
-            self._last_funding_fee_payment_ts[trading_pair] = timestamp
-
-        if trading_pair not in self._last_funding_fee_payment_ts:
             self._last_funding_fee_payment_ts[trading_pair] = timestamp

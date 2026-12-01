@@ -12,7 +12,7 @@ from hummingbot.core.data_type.order_book import OrderBookMessage
 from hummingbot.core.data_type.order_book_message import OrderBookMessageType
 from hummingbot.core.data_type.perpetual_api_order_book_data_source import PerpetualAPIOrderBookDataSource
 from hummingbot.core.utils.tracking_nonce import NonceCreator
-from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSJSONRequest
+from hummingbot.core.web_assistant.connections.data_types import RESTMethod, WSJSONRequest, WSPlainTextRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 
@@ -20,9 +20,22 @@ if TYPE_CHECKING:
     from hummingbot.connector.derivative.okx_perpetual.okx_perpetual_derivative import OkxPerpetualDerivative
 
 
+class _BoundedDropOldestQueue(asyncio.Queue):
+    """Bounded asyncio.Queue that drops the oldest item when full instead of growing unboundedly."""
+
+    def put_nowait(self, item: Any) -> None:
+        if self.full():
+            try:
+                self.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        super().put_nowait(item)
+
+
 class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
     _DYNAMIC_SUBSCRIBE_ID_START = 100
     _next_subscribe_id: int = _DYNAMIC_SUBSCRIBE_ID_START
+    _UNCONSUMED_PRICE_QUEUE_MAXSIZE = 64
 
     def __init__(
         self,
@@ -34,6 +47,13 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         super().__init__(trading_pairs)
         self._mark_price_queue_key = "mark_price"
         self._index_price_queue_key = "index_price"
+        # Neither mark_price nor index_price is drained by PerpetualDerivativePyBase; cap both queues.
+        self._message_queue[self._mark_price_queue_key] = _BoundedDropOldestQueue(
+            maxsize=self._UNCONSUMED_PRICE_QUEUE_MAXSIZE
+        )
+        self._message_queue[self._index_price_queue_key] = _BoundedDropOldestQueue(
+            maxsize=self._UNCONSUMED_PRICE_QUEUE_MAXSIZE
+        )
         self._connector = connector
         self._api_factory = api_factory
         self._domain = domain
@@ -42,6 +62,7 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         self._last_mark_price = None
         self._last_next_funding_utc_timestamp = None
         self._last_rate = None
+        self._last_rates: Dict[str, Decimal] = {}
         self._trading_rules = {}
 
     # 1 - Order Book Snapshot REST
@@ -287,7 +308,7 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             try:
                 await super()._process_websocket_messages(websocket_assistant=websocket_assistant)
             except asyncio.TimeoutError:
-                ping_request = WSJSONRequest(payload="ping")
+                ping_request = WSPlainTextRequest(payload=CONSTANTS.WS_PING_REQUEST)
                 await websocket_assistant.send(ping_request)
 
     # 5 - Listen for Specific Channels
@@ -390,6 +411,7 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
         funding_data = raw_message["data"][0]
         self._last_next_funding_utc_timestamp = int(float(funding_data["nextFundingTime"]) * 1e-3)
         self._last_rate = (Decimal(str(funding_data["fundingRate"])))
+        self._last_rates[trading_pair] = self._last_rate
         info_update = FundingInfoUpdate(trading_pair=trading_pair,
                                         index_price=self._last_index_price,
                                         mark_price=self._last_mark_price,
@@ -443,7 +465,7 @@ class OkxPerpetualAPIOrderBookDataSource(PerpetualAPIOrderBookDataSource):
             elif (event_channel == CONSTANTS.WS_ORDER_BOOK_400_DEPTH_100_MS_EVENTS_CHANNEL
                   and event_message["action"] == "snapshot"):
                 channel = self._snapshot_messages_queue_key
-            elif event_channel == CONSTANTS.WS_INSTRUMENTS_INFO_CHANNEL:
+            elif event_channel in (CONSTANTS.WS_FUNDING_INFO_CHANNEL, CONSTANTS.WS_INSTRUMENTS_INFO_CHANNEL):
                 channel = self._funding_info_messages_queue_key
             elif event_channel == CONSTANTS.WS_MARK_PRICE_CHANNEL:
                 channel = self._mark_price_queue_key

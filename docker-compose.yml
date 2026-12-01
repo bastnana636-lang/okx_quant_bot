@@ -43,8 +43,10 @@ services:
       - ./scripts/validate_mean_reversion.py:/home/hummingbot/scripts/validate_mean_reversion.py:ro
       - ./hummingbot/connector/derivative/okx_perpetual/okx_perpetual_constants.py:/home/hummingbot/hummingbot/connector/derivative/okx_perpetual/okx_perpetual_constants.py:ro
       - ./hummingbot/connector/derivative/okx_perpetual/okx_perpetual_web_utils.py:/home/hummingbot/hummingbot/connector/derivative/okx_perpetual/okx_perpetual_web_utils.py:ro
+      - ./hummingbot/connector/derivative/okx_perpetual/okx_perpetual_api_order_book_data_source.py:/home/hummingbot/hummingbot/connector/derivative/okx_perpetual/okx_perpetual_api_order_book_data_source.py:ro
       - ./hummingbot/connector/derivative/okx_perpetual/okx_perpetual_user_stream_data_source.py:/home/hummingbot/hummingbot/connector/derivative/okx_perpetual/okx_perpetual_user_stream_data_source.py:ro
       - ./hummingbot/connector/derivative/okx_perpetual/okx_perpetual_derivative.py:/home/hummingbot/hummingbot/connector/derivative/okx_perpetual/okx_perpetual_derivative.py:ro
+      - ./hummingbot/data_feed/market_data_provider.py:/home/hummingbot/hummingbot/data_feed/market_data_provider.py:ro
       - ./hummingbot/data_feed/candles_feed/okx_perpetual_candles/constants.py:/home/hummingbot/hummingbot/data_feed/candles_feed/okx_perpetual_candles/constants.py:ro
       - ./hummingbot/data_feed/candles_feed/okx_perpetual_candles/okx_perpetual_candles.py:/home/hummingbot/hummingbot/data_feed/candles_feed/okx_perpetual_candles/okx_perpetual_candles.py:ro
       - ./hummingbot/connector/perpetual_derivative_py_base.py:/home/hummingbot/hummingbot/connector/perpetual_derivative_py_base.py:ro

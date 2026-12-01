@@ -1,4 +1,4 @@
-export type TabKey = "overview" | "markets" | "positions" | "config" | "logs";
+export type TabKey = "overview" | "positions" | "config" | "logs";
 
 export interface HistoryPoint {
   t: number;
@@ -137,80 +137,6 @@ export interface DashboardView {
   manual_close_note: string;
   warnings: string[];
   logs: LogEntry[];
-}
-
-export interface TickerItem {
-  pair: string;
-  symbol: string;
-  inst_id: string;
-  is_strategy_pair: boolean;
-  last: number | null;
-  open24h: number | null;
-  change_pct: number | null;
-  bid: number | null;
-  ask: number | null;
-  spread_pct: number | null;
-  spread_bps: number | null;
-  high24h: number | null;
-  low24h: number | null;
-  vol_base: number | null;
-  vol_quote: number | null;
-}
-
-export interface MarketsResponse {
-  error: string | null;
-  stale: boolean;
-  meta: string;
-  fetched_at: number;
-  tickers: TickerItem[];
-}
-
-export interface CandlePoint {
-  time: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-}
-
-export interface LinePoint {
-  time: number;
-  value: number;
-}
-
-export interface CandlesResponse {
-  pair: string;
-  interval: string;
-  source: string;
-  error: string | null;
-  candles: CandlePoint[];
-  overlays: {
-    mean: LinePoint[];
-    upper_band: LinePoint[];
-    lower_band: LinePoint[];
-    z_score: LinePoint[];
-    momentum_pct: LinePoint[];
-    atr: number | null;
-    stop_pct: number | null;
-    atr_stop_long: number | null;
-    atr_stop_short: number | null;
-  };
-  settings: {
-    signal_mode: string;
-    candles_interval: string;
-    mean_window: number;
-    entry_z_score: number;
-    max_entry_z_score: number;
-    exit_z_score: number;
-    atr_length: number;
-    atr_stop_multiplier: number;
-    min_stop_loss: number;
-    max_stop_loss: number;
-    momentum_lookback: number;
-    momentum_threshold: number;
-  };
-  active_position: PositionItem | null;
 }
 
 export interface FieldSpec {

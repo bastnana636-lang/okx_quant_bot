@@ -3,7 +3,6 @@ import {
   Activity,
   AlertTriangle,
   Briefcase,
-  CandlestickChart,
   LayoutGrid,
   Menu,
   Power,
@@ -15,7 +14,6 @@ import {
 import {
   fetchConfig,
   fetchControlLog,
-  fetchMarkets,
   fetchView,
   postClosePosition,
   postDeleteManualClose,
@@ -23,10 +21,9 @@ import {
   postRestart,
   postStop,
 } from "./api";
-import type { ConfigResponse, DashboardView, MarketsResponse, TabKey } from "./types";
-import { fmtAgeSeconds, fmtPrice, pnlColorClass } from "./utils/format";
+import type { ConfigResponse, DashboardView, TabKey } from "./types";
+import { fmtAgeSeconds } from "./utils/format";
 import { OverviewView } from "./views/OverviewView";
-import { MarketsView } from "./views/MarketsView";
 import { PositionsView } from "./views/PositionsView";
 import { ConfigView } from "./views/ConfigView";
 import { LogsView } from "./views/LogsView";
@@ -85,7 +82,7 @@ function initialTab(): TabKey {
   const path = window.location.pathname.replace("/", "").toLowerCase();
   const hash = window.location.hash.replace("#", "").toLowerCase();
   const cand = (hash || path) as TabKey;
-  if (["overview", "markets", "positions", "config", "logs"].includes(cand)) {
+  if (["overview", "positions", "config", "logs"].includes(cand)) {
     return cand;
   }
   return "overview";
@@ -95,9 +92,7 @@ export const App: React.FC = () => {
   const [tab, setTab] = useState<TabKey>(initialTab);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [view, setView] = useState<DashboardView>(INITIAL_VIEW);
-  const [markets, setMarkets] = useState<MarketsResponse | null>(null);
   const [config, setConfig] = useState<ConfigResponse | null>(null);
-  const [selectedPair, setSelectedPair] = useState("BTC-USDT");
   const [backendOffline, setBackendOffline] = useState(false);
   const [clock, setClock] = useState(() => new Date().toLocaleTimeString("zh-CN", { hour12: false }));
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -130,15 +125,6 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const refreshMarkets = useCallback(async () => {
-    try {
-      const data = await fetchMarkets();
-      setMarkets(data);
-    } catch {
-      // keep existing cache
-    }
-  }, []);
-
   const refreshConfig = useCallback(async () => {
     try {
       const data = await fetchConfig();
@@ -151,21 +137,18 @@ export const App: React.FC = () => {
   // Initial load + polling
   useEffect(() => {
     refreshView();
-    refreshMarkets();
     refreshConfig();
 
     const viewTimer = window.setInterval(refreshView, 3000);
-    const marketTimer = window.setInterval(refreshMarkets, 5000);
     const clockTimer = window.setInterval(() => {
       setClock(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
     }, 1000);
 
     return () => {
       window.clearInterval(viewTimer);
-      window.clearInterval(marketTimer);
       window.clearInterval(clockTimer);
     };
-  }, [refreshView, refreshMarkets, refreshConfig]);
+  }, [refreshView, refreshConfig]);
 
   // Control log polling when restart/stop progress modal is open
   useEffect(() => {
@@ -200,11 +183,6 @@ export const App: React.FC = () => {
     setTab(next);
     setMobileNavOpen(false);
     window.history.replaceState(null, "", `#${next}`);
-  };
-
-  const openMarketPair = (pair: string) => {
-    setSelectedPair(pair);
-    switchTab("markets");
   };
 
   const handleControlConfirm = async () => {
@@ -261,13 +239,6 @@ export const App: React.FC = () => {
     }
   };
 
-  // Top telemetry ticker pills (BTC, ETH, SOL)
-  const topTickers = useMemo(() => {
-    const wanted = ["BTC-USDT", "ETH-USDT", "SOL-USDT"];
-    const byPair = new Map((markets?.tickers || []).map((t) => [t.pair, t]));
-    return wanted.map((p) => byPair.get(p) || { pair: p, symbol: p.split("-")[0], last: null, change_pct: null });
-  }, [markets]);
-
   const liveSnapshotAge = useMemo(() => {
     if (!view.updated_at) return null;
     return Math.max(0, Date.now() / 1000 - view.updated_at);
@@ -287,7 +258,6 @@ export const App: React.FC = () => {
     badge?: string | number;
   }> = [
     { id: "overview", labelEn: "Overview", labelZh: "总览", icon: <LayoutGrid className="w-4 h-4" /> },
-    { id: "markets", labelEn: "Markets", labelZh: "行情K线", icon: <CandlestickChart className="w-4 h-4" /> },
     {
       id: "positions",
       labelEn: "Positions",
@@ -312,12 +282,12 @@ export const App: React.FC = () => {
   ];
 
   const SidebarContent = (
-    <div className="flex flex-col h-full bg-[#0E121A] border-r border-[#1E2634]">
+    <div className="flex flex-col h-full bg-[#080808] border-r border-[#1F1F1F]">
       {/* Brand */}
-      <div className="h-[52px] px-4 flex items-center justify-between border-b border-[#1E2634]">
+      <div className="h-[52px] px-4 flex items-center justify-between border-b border-[#1F1F1F]">
         <div className="flex items-center gap-2.5">
           <svg width="24" height="24" viewBox="0 0 32 32" fill="none" className="shrink-0">
-            <rect width="32" height="32" rx="4" fill="#141923" stroke="#262F3F" />
+            <rect width="32" height="32" rx="4" fill="#0D0D0D" stroke="#2A2A2A" />
             <rect x="6" y="6" width="5.5" height="5.5" fill="#F59E0B" />
             <rect x="13.25" y="6" width="5.5" height="5.5" fill="#E5E7EB" />
             <rect x="20.5" y="6" width="5.5" height="5.5" fill="#E5E7EB" />
@@ -351,7 +321,7 @@ export const App: React.FC = () => {
               className={`w-full flex items-center justify-between px-3 py-2.5 rounded-[4px] border-l-2 transition-colors cursor-pointer ${
                 active
                   ? "bg-[#F59E0B]/12 border-l-[#F59E0B] text-[#F59E0B]"
-                  : "border-l-transparent text-[#8B96A8] hover:text-[#E5E7EB] hover:bg-[#141923]"
+                  : "border-l-transparent text-[#8B96A8] hover:text-[#E5E7EB] hover:bg-[#0D0D0D]"
               }`}
             >
               <div className="flex items-center gap-3">
@@ -370,7 +340,7 @@ export const App: React.FC = () => {
                       ? "bg-[#EF4444]/15 text-[#EF4444]"
                       : active
                       ? "bg-[#F59E0B]/20 text-[#F59E0B]"
-                      : "bg-[#19202D] text-[#8B96A8]"
+                      : "bg-[#171717] text-[#8B96A8]"
                   }`}
                 >
                   {item.badge}
@@ -382,7 +352,7 @@ export const App: React.FC = () => {
       </nav>
 
       {/* Bottom Strategy Summary */}
-      <div className="p-3 border-t border-[#1E2634] bg-[#0B0E14]/60 text-[11px]">
+      <div className="p-3 border-t border-[#1F1F1F] bg-[#000000]/60 text-[11px]">
         <div className="flex items-center justify-between text-[#8B96A8] mb-1">
           <span>ACTIVE MODEL</span>
           <Activity className="w-3.5 h-3.5 text-[#F59E0B]" />
@@ -396,7 +366,7 @@ export const App: React.FC = () => {
   );
 
   return (
-    <div className="min-h-screen flex bg-[#0B0E14] text-[#E5E7EB]">
+    <div className="min-h-screen flex bg-[#000000] text-[#E5E7EB]">
       {/* Fixed Desktop Sidebar */}
       <aside className="hidden lg:block w-[208px] shrink-0 sticky top-0 h-screen">
         {SidebarContent}
@@ -417,39 +387,16 @@ export const App: React.FC = () => {
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Live Telemetry & Control Header */}
-        <header className="sticky top-0 z-30 h-[52px] px-3 sm:px-4 bg-[#0E121A]/95 backdrop-blur-sm border-b border-[#1E2634] flex items-center justify-between gap-3">
+        <header className="sticky top-0 z-30 h-[52px] px-3 sm:px-4 bg-[#080808]/95 backdrop-blur-sm border-b border-[#1F1F1F] flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-1.5 rounded-[4px] border border-[#262F3F] text-[#CBD5E1]"
+              className="lg:hidden p-1.5 rounded-[4px] border border-[#2A2A2A] text-[#CBD5E1]"
               aria-label="打开导航"
             >
               <Menu className="w-4 h-4" />
             </button>
-
-            {/* Live Clickable Market Ticker Pills */}
-            <div className="hidden md:flex items-center gap-2">
-              {topTickers.map((t) => (
-                <button
-                  key={t.pair}
-                  type="button"
-                  onClick={() => openMarketPair(t.pair)}
-                  className="inline-flex items-center gap-2 px-2.5 py-1 rounded-[4px] bg-[#141923] border border-[#262F3F] hover:border-[#F59E0B]/60 text-[11.5px] font-mono transition-colors cursor-pointer shrink-0"
-                >
-                  <span className="font-semibold text-[#8B96A8]">{t.symbol}</span>
-                  <span className="text-[#E5E7EB] font-semibold">
-                    {t.last !== null ? `$${fmtPrice(t.last)}` : "--"}
-                  </span>
-                  {t.change_pct !== null && (
-                    <span className={pnlColorClass(t.change_pct)}>
-                      {t.change_pct >= 0 ? "+" : ""}
-                      {t.change_pct.toFixed(2)}%
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
           </div>
 
           {/* Right Engine Telemetry & Controls (NO 只做多/双向 toggle) */}
@@ -462,7 +409,7 @@ export const App: React.FC = () => {
                   ? "bg-[#10B981]/15 border-[#10B981]/40 text-[#10B981]"
                   : view.running
                   ? "bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#F59E0B]"
-                  : "bg-[#141923] border-[#262F3F] text-[#8B96A8]"
+                  : "bg-[#0D0D0D] border-[#2A2A2A] text-[#8B96A8]"
               }`}
             >
               <span
@@ -494,7 +441,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setConfirmAction("restart")}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-medium rounded-[4px] border border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B] hover:bg-[#F59E0B] hover:text-[#0B0E14] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-medium rounded-[4px] border border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B] hover:bg-[#F59E0B] hover:text-[#000000] transition-colors cursor-pointer"
             >
               <RotateCw className="w-3 h-3" />
               <span>Restart 重启</span>
@@ -514,7 +461,7 @@ export const App: React.FC = () => {
         {/* Main Workspace Canvas */}
         <main className="flex-1 p-3 sm:p-4 space-y-3">
           {/* Non-blocking Snapshot Stale / Offline Banner */}
-          {(backendOffline || view.error || (view.stale && tab !== "config" && tab !== "markets")) && (
+          {(backendOffline || view.error || (view.stale && tab !== "config")) && (
             <div className="cockpit-panel border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
               <div className="flex items-center gap-2 text-[#FDE68A]">
                 <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0" />
@@ -522,7 +469,7 @@ export const App: React.FC = () => {
                   {backendOffline
                     ? "无法连接本地 Dashboard 后台服务 (127.0.0.1:8888)，正在自动重连..."
                     : view.error
-                    ? `引擎状态快照暂不可用 (${view.error})。策略未启动时仍可正常浏览 OKX 行情 K 线与编辑策略配置。`
+                    ? `引擎状态快照暂不可用 (${view.error})。策略未启动时仍可正常编辑策略配置。`
                     : `状态快照停留在 ${view.updated_str}（已超过 20s 未更新），实盘仓位请以交易所为准。`}
                 </span>
               </div>
@@ -532,17 +479,6 @@ export const App: React.FC = () => {
           {tab === "overview" && (
             <OverviewView
               view={view}
-              onOpenMarket={openMarketPair}
-              onCloseController={handleCloseController}
-            />
-          )}
-          {tab === "markets" && (
-            <MarketsView
-              view={view}
-              markets={markets}
-              selectedPair={selectedPair}
-              onSelectPair={setSelectedPair}
-              onRefreshMarkets={refreshMarkets}
               onCloseController={handleCloseController}
             />
           )}
@@ -603,7 +539,7 @@ export const App: React.FC = () => {
             )}
           </span>
         </div>
-        <div className="bg-[#090B10] border border-[#1E2634] rounded-[4px] p-3 font-mono text-[11px] text-[#CBD5E1] h-64 overflow-y-auto space-y-0.5">
+        <div className="bg-[#000000] border border-[#1F1F1F] rounded-[4px] p-3 font-mono text-[11px] text-[#CBD5E1] h-64 overflow-y-auto space-y-0.5">
           {controlLogLines.length === 0 ? (
             <div className="text-[#8B96A8]">等待启动器日志输出...</div>
           ) : (
@@ -623,10 +559,10 @@ export const App: React.FC = () => {
             key={t.id}
             className={`px-3.5 py-2.5 rounded-[4px] border text-[12px] shadow-xl backdrop-blur-md ${
               t.type === "ok"
-                ? "bg-[#0E121A]/95 border-[#10B981]/60 text-[#10B981]"
+                ? "bg-[#080808]/95 border-[#10B981]/60 text-[#10B981]"
                 : t.type === "err"
-                ? "bg-[#0E121A]/95 border-[#EF4444]/60 text-[#FCA5A5]"
-                : "bg-[#0E121A]/95 border-[#F59E0B]/60 text-[#FDE68A]"
+                ? "bg-[#080808]/95 border-[#EF4444]/60 text-[#FCA5A5]"
+                : "bg-[#080808]/95 border-[#F59E0B]/60 text-[#FDE68A]"
             }`}
           >
             {t.msg}

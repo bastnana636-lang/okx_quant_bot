@@ -52,7 +52,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
 
       {/* Active Margin Positions */}
       <div className="cockpit-panel">
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#1E2634]">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#1F1F1F]">
           <div>
             <h2 className="text-[13px] font-semibold text-[#E5E7EB]">
               ACTIVE MARGIN POSITIONS · 活跃合约持仓 ({view.positions.length})
@@ -67,7 +67,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-[12px]">
             <thead>
-              <tr className="border-b border-[#1E2634] bg-[#0E121A] text-[10.5px] font-mono uppercase text-[#8B96A8]">
+              <tr className="border-b border-[#1F1F1F] bg-[#080808] text-[10.5px] font-mono uppercase text-[#8B96A8]">
                 <th className="py-2.5 px-4">Pair / Source</th>
                 <th className="py-2.5 px-3">Side</th>
                 <th className="py-2.5 px-3 text-right">Amount</th>
@@ -79,7 +79,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#1E2634]/70">
+            <tbody className="divide-y divide-[#1F1F1F]/70">
               {view.positions.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="py-8 text-center text-[#8B96A8]">
@@ -88,11 +88,11 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                 </tr>
               ) : (
                 view.positions.map((pos) => (
-                  <tr key={`${pos.pair}-${pos.side}`} className="hover:bg-[#19202D]/60">
+                  <tr key={`${pos.pair}-${pos.side}`} className="hover:bg-[#171717]/60">
                     <td className="py-2.5 px-4">
                       <div className="flex items-center gap-2">
                         <CoinBadge symbol={pos.symbol} pair={pos.pair} compact />
-                        <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[#1E2634] text-[#8B96A8]">
+                        <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[#1F1F1F] text-[#8B96A8]">
                           {pos.source}
                         </span>
                       </div>
@@ -129,7 +129,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => setManualTarget(pos)}
-                          className="px-2 py-1 text-[11px] rounded-[3px] border border-[#262F3F] bg-[#0B0E14] text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#F59E0B] cursor-pointer"
+                          className="px-2 py-1 text-[11px] rounded-[3px] border border-[#2A2A2A] bg-[#000000] text-[#CBD5E1] hover:border-[#F59E0B] hover:text-[#F59E0B] cursor-pointer"
                         >
                           已手动平仓
                         </button>
@@ -153,7 +153,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
       {/* Recorded Manual Closes Ledger */}
       {view.manual_closes.length > 0 && (
         <div className="cockpit-panel">
-          <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#1E2634] bg-[#0E121A]">
+          <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#1F1F1F] bg-[#080808]">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-[#10B981]" />
               <h3 className="text-[12.5px] font-semibold text-[#E5E7EB]">
@@ -161,7 +161,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
               </h3>
             </div>
           </div>
-          <div className="divide-y divide-[#1E2634]">
+          <div className="divide-y divide-[#1F1F1F]">
             {view.manual_closes.map((mc) => (
               <div
                 key={`${mc.pair}-${mc.side}`}
@@ -183,7 +183,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onDeleteManualClose(mc.pair, mc.side)}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-[3px] border border-[#262F3F] text-[#8B96A8] hover:text-[#EF4444] hover:border-[#EF4444]/40 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-[3px] border border-[#2A2A2A] text-[#8B96A8] hover:text-[#EF4444] hover:border-[#EF4444]/40 cursor-pointer"
                     title="撤销此条手动平仓记录"
                   >
                     <Trash2 className="w-3 h-3" />
@@ -198,7 +198,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
 
       {/* Open Limit Orders */}
       <div className="cockpit-panel">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-[#1E2634]">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-[#1F1F1F]">
           <div className="flex items-center gap-2">
             <ListOrdered className="w-4 h-4 text-[#F59E0B]" />
             <h2 className="text-[13px] font-semibold text-[#E5E7EB]">
@@ -211,7 +211,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-[12px]">
             <thead>
-              <tr className="border-b border-[#1E2634] bg-[#0E121A] text-[10.5px] font-mono uppercase text-[#8B96A8]">
+              <tr className="border-b border-[#1F1F1F] bg-[#080808] text-[10.5px] font-mono uppercase text-[#8B96A8]">
                 <th className="py-2.5 px-4">Pair</th>
                 <th className="py-2.5 px-3">Side</th>
                 <th className="py-2.5 px-3 text-right">Limit Price</th>
@@ -219,7 +219,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                 <th className="py-2.5 px-4 text-right">Order Age</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#1E2634]/70">
+            <tbody className="divide-y divide-[#1F1F1F]/70">
               {view.orders.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-6 text-center text-[#8B96A8]">
@@ -228,7 +228,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                 </tr>
               ) : (
                 view.orders.map((ord, idx) => (
-                  <tr key={`${ord.pair}-${idx}`} className="hover:bg-[#19202D]/60">
+                  <tr key={`${ord.pair}-${idx}`} className="hover:bg-[#171717]/60">
                     <td className="py-2 px-4">
                       <CoinBadge symbol={ord.symbol} pair={ord.pair} compact />
                     </td>
@@ -248,7 +248,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
 
       {/* Position Executors Monitor */}
       <div className="cockpit-panel">
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#1E2634]">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#1F1F1F]">
           <div className="flex items-center gap-2">
             <Layers className="w-4 h-4 text-[#38BDF8]" />
             <div>
@@ -258,7 +258,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
               <p className="text-[11px] text-[#8B96A8]">跟踪每笔开单、ATR 动态止损、追踪止盈与平仓原因</p>
             </div>
           </div>
-          <div className="inline-flex bg-[#0B0E14] border border-[#262F3F] rounded-[4px] p-0.5 text-[11px]">
+          <div className="inline-flex bg-[#000000] border border-[#2A2A2A] rounded-[4px] p-0.5 text-[11px]">
             {(["all", "RUNNING", "TERMINATED"] as const).map((status) => (
               <button
                 key={status}
@@ -277,7 +277,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-[12px]">
             <thead>
-              <tr className="border-b border-[#1E2634] bg-[#0E121A] text-[10.5px] font-mono uppercase text-[#8B96A8]">
+              <tr className="border-b border-[#1F1F1F] bg-[#080808] text-[10.5px] font-mono uppercase text-[#8B96A8]">
                 <th className="py-2.5 px-4">Controller</th>
                 <th className="py-2.5 px-3">Side</th>
                 <th className="py-2.5 px-3">Status</th>
@@ -289,7 +289,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                 <th className="py-2.5 px-4 text-right">Age</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#1E2634]/70">
+            <tbody className="divide-y divide-[#1F1F1F]/70">
               {filteredExecutors.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="py-6 text-center text-[#8B96A8]">
@@ -298,7 +298,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                 </tr>
               ) : (
                 filteredExecutors.map((ex, idx) => (
-                  <tr key={`${ex.controller}-${idx}`} className="hover:bg-[#19202D]/60">
+                  <tr key={`${ex.controller}-${idx}`} className="hover:bg-[#171717]/60">
                     <td className="py-2 px-4">
                       <CoinBadge symbol={ex.symbol} pair={ex.pair || ex.controller} compact />
                     </td>
@@ -310,7 +310,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                         className={`px-1.5 py-0.5 text-[10px] rounded-[3px] border ${
                           ex.status === "RUNNING"
                             ? "bg-[#10B981]/15 text-[#10B981] border-[#10B981]/30"
-                            : "bg-[#1E2634] text-[#8B96A8] border-[#262F3F]"
+                            : "bg-[#1F1F1F] text-[#8B96A8] border-[#2A2A2A]"
                         }`}
                       >
                         {ex.status}

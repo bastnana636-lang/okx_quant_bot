@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Activity, BarChart3, Clock, DollarSign, Search, TrendingUp, CandlestickChart } from "lucide-react";
+import { Activity, BarChart3, Clock, DollarSign, Search, TrendingUp } from "lucide-react";
 import type { DashboardView, PerfRow } from "../types";
 import { fmtSigned, fmtUsd, pnlColorClass } from "../utils/format";
 import { CoinBadge } from "../components/CoinBadge";
@@ -8,13 +8,11 @@ import { ConfirmActionModal } from "../components/ConfirmModal";
 
 interface OverviewViewProps {
   view: DashboardView;
-  onOpenMarket: (pair: string) => void;
   onCloseController: (controller: string) => Promise<void>;
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
   view,
-  onOpenMarket,
   onCloseController,
 }) => {
   const [filterText, setFilterText] = useState("");
@@ -123,7 +121,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
       {/* Controller Signal & Performance Matrix */}
       <div className="cockpit-panel">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[#1E2634]">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[#1F1F1F]">
           <div className="flex items-center gap-2">
             <BarChart3 className="w-4 h-4 text-[#F59E0B]" />
             <div>
@@ -137,7 +135,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex bg-[#0B0E14] border border-[#262F3F] rounded-[4px] p-0.5 text-[11px]">
+            <div className="inline-flex bg-[#000000] border border-[#2A2A2A] rounded-[4px] p-0.5 text-[11px]">
               {(
                 [
                   { id: "all", label: "全部" },
@@ -176,7 +174,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-[12px]">
             <thead>
-              <tr className="border-b border-[#1E2634] bg-[#0E121A] text-[10.5px] font-mono uppercase tracking-wider text-[#8B96A8]">
+              <tr className="border-b border-[#1F1F1F] bg-[#080808] text-[10.5px] font-mono uppercase tracking-wider text-[#8B96A8]">
                 <th className="py-2.5 px-4">Pair 交易对</th>
                 <th className="py-2.5 px-3">Mode / 杠杆</th>
                 <th className="py-2.5 px-3">Signal / 指标读数</th>
@@ -187,7 +185,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <th className="py-2.5 px-4 text-right">Action 操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#1E2634]/70">
+            <tbody className="divide-y divide-[#1F1F1F]/70">
               {filteredRows.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-[#8B96A8] text-[12px]">
@@ -211,7 +209,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   const barPos = isHuman ? (metricVal ?? 50) >= 50 : (metricVal ?? 0) >= 0;
 
                   return (
-                    <tr key={row.controller} className="hover:bg-[#19202D]/60 transition-colors">
+                    <tr key={row.controller} className="hover:bg-[#171717]/60 transition-colors">
                       <td className="py-2.5 px-4">
                         <div className="flex items-center gap-2">
                           <CoinBadge symbol={row.symbol} pair={row.pair} compact />
@@ -236,7 +234,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                           >
                             {isHuman ? "HUMAN" : isMom ? "MOMENTUM" : "REVERSION"} · {row.candles_interval}
                           </span>
-                          <span className="px-1.5 py-0.5 rounded-[3px] bg-[#1E2634] text-[#F59E0B] whitespace-nowrap">
+                          <span className="px-1.5 py-0.5 rounded-[3px] bg-[#1F1F1F] text-[#F59E0B] whitespace-nowrap">
                             {row.leverage}x
                           </span>
                         </div>
@@ -244,7 +242,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
                       <td className="py-2.5 px-3 min-w-[200px]">
                         <div className="flex items-center gap-2">
-                          <div className="w-24 h-2 bg-[#0B0E14] border border-[#262F3F] rounded-[2px] overflow-hidden shrink-0">
+                          <div className="w-24 h-2 bg-[#000000] border border-[#2A2A2A] rounded-[2px] overflow-hidden shrink-0">
                             <div
                               className={`h-full transition-all ${
                                 barPos ? "bg-[#10B981]" : "bg-[#EF4444]"
@@ -306,15 +304,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => onOpenMarket(row.pair)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-[3px] border border-[#262F3F] bg-[#0B0E14] text-[#8B96A8] hover:text-[#F59E0B] hover:border-[#F59E0B]/50 whitespace-nowrap cursor-pointer"
-                            title="在行情 K 线图查看"
-                          >
-                            <CandlestickChart className="w-3 h-3 shrink-0" />
-                            <span>K线</span>
-                          </button>
-                          <button
-                            type="button"
                             onClick={() => setClosingTarget(row)}
                             className="px-2 py-1 text-[11px] rounded-[3px] border border-[#EF4444]/40 bg-[#EF4444]/10 text-[#EF4444] hover:bg-[#EF4444] hover:text-white transition-colors whitespace-nowrap cursor-pointer"
                           >
@@ -329,7 +318,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </tbody>
             {filteredRows.length > 0 && (
               <tfoot>
-                <tr className="border-t border-[#262F3F] bg-[#0E121A] font-mono text-[12px] font-semibold">
+                <tr className="border-t border-[#2A2A2A] bg-[#080808] font-mono text-[12px] font-semibold">
                   <td className="py-2.5 px-4 text-[#F59E0B] flex items-center gap-1.5">
                     <Activity className="w-3.5 h-3.5" />
                     <span>GLOBAL TOTAL 汇总</span>

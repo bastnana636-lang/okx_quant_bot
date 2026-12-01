@@ -57,6 +57,9 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         self._domain = domain
         self._last_trade_history_timestamp = None
         self._contract_sizes = {}
+        self._bills_batch_active: bool = False
+        self._bills_batch_task: Optional[asyncio.Task] = None
+        self._tickers_inflight_task: Optional[asyncio.Task] = None
 
         super().__init__(balance_asset_limit, rate_limits_share_pct)
 
@@ -317,7 +320,23 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             raise IOError(f"Error cancelling order {order_id}: {cancel_result}")
         return final_result
 
+    async def _fetch_all_swap_last_traded_prices(self) -> Dict[str, float]:
+        params = {"instType": "SWAP"}
+
+        resp_json = await self._api_get(
+            path_url=CONSTANTS.REST_LATEST_SYMBOL_INFORMATION[CONSTANTS.ENDPOINT],
+            params=params,
+        )
+
+        last_traded_prices = {ticker["instId"].replace("-SWAP", ""): float(ticker["last"]) for ticker in resp_json["data"]}
+        return last_traded_prices
+
     async def _get_last_traded_price(self, trading_pair: str) -> float:
+        if len(self._trading_pairs) > 1:
+            last_traded_prices = await self.get_last_traded_prices(trading_pairs=[trading_pair])
+            if trading_pair in last_traded_prices:
+                return last_traded_prices[trading_pair]
+
         params = {"uly": trading_pair, "instType": "SWAP"}
 
         resp_json = await self._api_get(
@@ -329,15 +348,15 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         return price
 
     async def get_last_traded_prices(self, trading_pairs: List[str] = None) -> Dict[str, float]:
-        params = {"instType": "SWAP"}
-
-        resp_json = await self._api_get(
-            path_url=CONSTANTS.REST_LATEST_SYMBOL_INFORMATION[CONSTANTS.ENDPOINT],
-            params=params,
-        )
-
-        last_traded_prices = {ticker["instId"].replace("-SWAP", ""): float(ticker["last"]) for ticker in resp_json["data"]}
-        return last_traded_prices
+        if self._tickers_inflight_task is None:
+            task = asyncio.create_task(self._fetch_all_swap_last_traded_prices())
+            self._tickers_inflight_task = task
+            try:
+                return await task
+            finally:
+                if self._tickers_inflight_task is task:
+                    self._tickers_inflight_task = None
+        return await self._tickers_inflight_task
 
     async def _update_balances(self):
         """
@@ -552,6 +571,36 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         """
         Calls REST API to get trade history (order fills)
         """
+        if not self._trading_pairs:
+            return
+
+        if len(self._trading_pairs) > 1:
+            body_params = {
+                "instType": "SWAP",
+                "limit": 100,
+            }
+            if self._last_trade_history_timestamp:
+                body_params["begin"] = int(int(self._last_trade_history_timestamp) * 1e3)
+            try:
+                resp = await self._api_get(
+                    path_url=CONSTANTS.REST_USER_TRADE_RECORDS[CONSTANTS.ENDPOINT],
+                    params=body_params,
+                    is_auth_required=True,
+                )
+            except Exception as err:
+                self.logger().network(
+                    f"Error fetching status update for SWAP pairs: {err}.",
+                    app_warning_msg="Failed to fetch status update for SWAP pairs.",
+                )
+                return
+
+            entries = resp.get("data") or []
+            timestamps = [int(trade["ts"]) * 1e-3 for trade in entries]
+            if timestamps:
+                self._last_trade_history_timestamp = max(timestamps)
+            for trade in entries:
+                self._process_trade_event_message(trade)
+            return
 
         trade_history_tasks = []
 
@@ -579,9 +628,10 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         parsed_history_resps: List[Dict[str, Any]] = []
         for trading_pair, resp in zip(self._trading_pairs, raw_responses):
             if not isinstance(resp, Exception):
-                timestamps = [int(trade["ts"]) * 1e-3 for trade in resp["data"]]
-                self._last_trade_history_timestamp = max(timestamps) if timestamps else None
-                entries = resp["data"]
+                entries = resp.get("data") or []
+                timestamps = [int(trade["ts"]) * 1e-3 for trade in entries]
+                if timestamps:
+                    self._last_trade_history_timestamp = max(timestamps)
                 if entries:
                     parsed_history_resps.extend(entries)
             else:
@@ -598,42 +648,68 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
         """
         Retrieves all positions using the REST API.
         """
-        position_tasks = []
+        if not self._trading_pairs:
+            return
 
-        for trading_pair in self._trading_pairs:
-            ex_trading_pair = await self.exchange_symbol_associated_to_pair(trading_pair)
-            body_params = {"instId": ex_trading_pair}
-            position_tasks.append(
-                asyncio.create_task(self._api_get(
-                    path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT],
-                    params=body_params,
-                    is_auth_required=True,
-                    trading_pair=trading_pair,
-                ))
-            )
-
-        raw_responses: List[Dict[str, Any]] = await safe_gather(*position_tasks, return_exceptions=True)
-
-        # Initial parsing of responses. Joining all the responses
         successful_pairs = set()
         parsed_resps: List[Dict[str, Any]] = []
-        for resp, trading_pair in zip(raw_responses, self._trading_pairs):
-            if not isinstance(resp, Exception):
-                successful_pairs.add(trading_pair)
-                result = resp.get("data", [])
-                if result:
-                    position_entries = result if isinstance(result, list) else [result]
-                    parsed_resps.extend(position_entries)
-            else:
-                self.logger().error(f"Error fetching positions for {trading_pair}. Response: {resp}")
 
-        if self._trading_pairs and len(successful_pairs) == 0:
-            raise IOError(f"Failed to fetch positions for any trading pair on {self.name}")
+        if len(self._trading_pairs) > 1:
+            try:
+                resp = await self._api_get(
+                    path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT],
+                    params={"instType": "SWAP"},
+                    is_auth_required=True,
+                )
+            except Exception as err:
+                self.logger().error(f"Error fetching positions for SWAP pairs. Response: {err}")
+                raise IOError(f"Failed to fetch positions for any trading pair on {self.name}") from err
+
+            successful_pairs.update(self._trading_pairs)
+            result = resp.get("data", [])
+            if result:
+                position_entries = result if isinstance(result, list) else [result]
+                parsed_resps.extend(position_entries)
+        else:
+            position_tasks = []
+
+            for trading_pair in self._trading_pairs:
+                ex_trading_pair = await self.exchange_symbol_associated_to_pair(trading_pair)
+                body_params = {"instId": ex_trading_pair}
+                position_tasks.append(
+                    asyncio.create_task(self._api_get(
+                        path_url=CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT],
+                        params=body_params,
+                        is_auth_required=True,
+                        trading_pair=trading_pair,
+                    ))
+                )
+
+            raw_responses: List[Dict[str, Any]] = await safe_gather(*position_tasks, return_exceptions=True)
+
+            # Initial parsing of responses. Joining all the responses
+            for resp, trading_pair in zip(raw_responses, self._trading_pairs):
+                if not isinstance(resp, Exception):
+                    successful_pairs.add(trading_pair)
+                    result = resp.get("data", [])
+                    if result:
+                        position_entries = result if isinstance(result, list) else [result]
+                        parsed_resps.extend(position_entries)
+                else:
+                    self.logger().error(f"Error fetching positions for {trading_pair}. Response: {resp}")
+
+            if self._trading_pairs and len(successful_pairs) == 0:
+                raise IOError(f"Failed to fetch positions for any trading pair on {self.name}")
 
         pairs_with_positions = set()
         for data in parsed_resps:
             ex_trading_pair = data["instId"]
-            hb_trading_pair = await self.trading_pair_associated_to_exchange_symbol(ex_trading_pair)
+            try:
+                hb_trading_pair = await self.trading_pair_associated_to_exchange_symbol(ex_trading_pair)
+            except KeyError:
+                continue
+            if hb_trading_pair not in successful_pairs:
+                continue
             pairs_with_positions.add(hb_trading_pair)
             position_side = self.get_position_side(data)
             unrealized_pnl = Decimal(data["upl"]) if bool(data["upl"]) else Decimal(str(0.0))
@@ -878,6 +954,27 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
     async def exchange_symbol_associated_to_pair(self, trading_pair: str):
         return f"{trading_pair}-SWAP"
 
+    async def _fetch_swap_bills_raw(self, trading_pair: Optional[str] = None) -> Dict[str, Any]:
+        params = {
+            "instType": "SWAP",
+            "type": 8,
+        }
+        return await self._api_get(
+            path_url=CONSTANTS.REST_BILLS_DETAILS[CONSTANTS.ENDPOINT],
+            params=params,
+            is_auth_required=True,
+            trading_pair=trading_pair,
+        )
+
+    async def _update_all_funding_payments(self, fire_event_on_new: bool):
+        self._bills_batch_active = True
+        self._bills_batch_task = None
+        try:
+            await super()._update_all_funding_payments(fire_event_on_new=fire_event_on_new)
+        finally:
+            self._bills_batch_active = False
+            self._bills_batch_task = None
+
     async def _fetch_last_fee_payment(self, trading_pair: str) -> Tuple[int, Decimal, Decimal]:
         """
         Fetches the last funding fee/payment for the given trading pair.
@@ -889,17 +986,14 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
 
         You may refer to "pnl" for the fee payment
         """
-        params = {
-            "instType": "SWAP",
-            "type": 8
-        }
-        raw_response: Dict[str, Any] = await self._api_get(
-            path_url=CONSTANTS.REST_BILLS_DETAILS[CONSTANTS.ENDPOINT],
-            params=params,
-            is_auth_required=True,
-            trading_pair=trading_pair,
-        )
-        data: List[Dict[str, Any]] = raw_response.get("data")
+        if self._bills_batch_active and len(self._trading_pairs) > 1:
+            if self._bills_batch_task is None:
+                self._bills_batch_task = asyncio.create_task(self._fetch_swap_bills_raw())
+            raw_response: Dict[str, Any] = await self._bills_batch_task
+        else:
+            raw_response = await self._fetch_swap_bills_raw(trading_pair=trading_pair)
+
+        data: List[Dict[str, Any]] = raw_response.get("data") or []
         ex_trading_pair = await self.exchange_symbol_associated_to_pair(trading_pair)
         trading_pair_data = [bill for bill in data if bill["instId"] == ex_trading_pair]
         payment = Decimal("-1")
@@ -908,7 +1002,11 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             timestamp, funding_rate = 0, Decimal("-1")
         else:
             timestamp: int = int(trading_pair_data[0]["ts"])
-            funding_rate: Decimal = self._orderbook_ds._last_rate if self._orderbook_ds._last_rate is not None else Decimal(str(-1))
+            last_rates = getattr(self._orderbook_ds, "_last_rates", None) or {}
+            last_rate = last_rates.get(trading_pair)
+            if last_rate is None:
+                last_rate = getattr(self._orderbook_ds, "_last_rate", None)
+            funding_rate: Decimal = last_rate if last_rate is not None else Decimal("-1")
             if trading_pair_data[0].get("type") == CONSTANTS.FUNDING_PAYMENT_TYPE:
                 payment: Decimal = Decimal(str(trading_pair_data[0]["pnl"]))
 

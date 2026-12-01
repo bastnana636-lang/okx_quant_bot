@@ -130,7 +130,7 @@ export const EquityChart: React.FC<EquityChartProps> = ({
 
   return (
     <div className="cockpit-panel flex flex-col">
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[#1E2634]">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[#1F1F1F]">
         <div>
           <h2 className="text-[13px] font-semibold tracking-wide text-[#E5E7EB]">
             PORTFOLIO EQUITY &amp; BOT SESSION PNL · 账户净值与挂单盈亏曲线
@@ -140,7 +140,7 @@ export const EquityChart: React.FC<EquityChartProps> = ({
           </p>
         </div>
 
-        <div className="inline-flex items-center bg-[#0B0E14] border border-[#262F3F] rounded-[4px] p-0.5 gap-0.5">
+        <div className="inline-flex items-center bg-[#000000] border border-[#2A2A2A] rounded-[4px] p-0.5 gap-0.5">
           {(
             [
               { id: "bot", label: "BOT PNL 挂单盈亏" },
@@ -194,7 +194,7 @@ export const EquityChart: React.FC<EquityChartProps> = ({
                 y1={tick.y}
                 x2={W - PAD_R}
                 y2={tick.y}
-                stroke="#1E2634"
+                stroke="#1F1F1F"
                 strokeWidth="1"
               />
               <text
@@ -294,7 +294,7 @@ export const EquityChart: React.FC<EquityChartProps> = ({
                 cy={activeCoord.y}
                 r="4"
                 fill={mode === "assets" ? "#F59E0B" : isPos ? "#10B981" : "#EF4444"}
-                stroke="#0B0E14"
+                stroke="#000000"
                 strokeWidth="1.5"
               />
             </>
@@ -303,7 +303,7 @@ export const EquityChart: React.FC<EquityChartProps> = ({
 
         {activePoint && activeCoord && (
           <div
-            className="pointer-events-none absolute top-3 bg-[#0B0E14]/95 border border-[#262F3F] rounded-[4px] px-2.5 py-1.5 text-[11px] font-mono shadow-xl"
+            className="pointer-events-none absolute top-3 bg-[#000000]/95 border border-[#2A2A2A] rounded-[4px] px-2.5 py-1.5 text-[11px] font-mono shadow-xl"
             style={{
               left: activeCoord.x > W * 0.65 ? undefined : `${Math.min(72, (activeCoord.x / W) * 100 + 2)}%`,
               right: activeCoord.x > W * 0.65 ? `${Math.max(8, 100 - (activeCoord.x / W) * 100 + 2)}%` : undefined,
@@ -320,7 +320,7 @@ export const EquityChart: React.FC<EquityChartProps> = ({
         )}
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#1E2634] border-t border-[#1E2634] bg-[#0E121A]/70 text-[11px]">
+      <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#1F1F1F] border-t border-[#1F1F1F] bg-[#080808]/70 text-[11px]">
         <div className="px-4 py-2 flex items-center justify-between sm:block">
           <span className="text-[#8B96A8] block">SESSION BOT PNL 本次净值变化</span>
           <span className={`font-mono font-semibold ${botSessionPnl >= 0 ? "text-[#10B981]" : "text-[#EF4444]"}`}>

@@ -159,7 +159,7 @@ class MarketDataProvider:
                 # Process non-gateway connectors
                 for connector, connector_pairs in non_gateway_connectors.items():
                     try:
-                        connector_instance = self._non_trading_connectors[connector]
+                        connector_instance = self.get_connector_with_fallback(connector)
                         prices = await self._safe_get_last_traded_prices(
                             connector=connector_instance,
                             trading_pairs=[pair.trading_pair for pair in connector_pairs])
@@ -793,14 +793,15 @@ class MarketDataProvider:
         """
         return RateOracle.get_instance().get_pair_rate(pair)
 
-    async def _safe_get_last_traded_prices(self, connector, trading_pairs, timeout=5):
+    async def _safe_get_last_traded_prices(self, connector, trading_pairs, timeout=15):
         try:
             tasks = [self._safe_get_last_traded_price(connector, trading_pair) for trading_pair in trading_pairs]
             prices = await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
             # Filter out None values (failed price fetches) to avoid setting invalid prices
             return {pair: rate for pair, rate in zip(trading_pairs, prices) if rate is not None}
         except Exception as e:
-            logging.error(f"Error getting last traded prices in connector {connector} for trading pairs {trading_pairs}: {e}")
+            err_msg = str(e) or type(e).__name__
+            logging.error(f"Error getting last traded prices in connector {connector} for trading pairs {trading_pairs}: {err_msg}")
             return {}
 
     async def _safe_get_last_traded_price(self, connector, trading_pair):
