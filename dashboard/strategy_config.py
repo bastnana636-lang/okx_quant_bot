@@ -597,7 +597,7 @@ PRESETS = (
             "unprot_2nd_scale": "0.60",
             "unprot_3rd_scale": "0.40",
             "daily_loss_limit": "0.02",
-            "chop_mr_enabled": "false",
+            "chop_mr_enabled": "true",
             "chop_mr_er_max": "0.18",
             "chop_mr_window": "96",
             "chop_mr_long_z": "1.8",

@@ -288,11 +288,180 @@ def next_funding_time(ts: pd.Timestamp, interval_hours: int = 8) -> pd.Timestamp
     return day + pd.Timedelta(days=1)
 
 
+def _parse_utc_ts(raw: str, is_end: bool = False) -> pd.Timestamp:
+    """Parse a date or ISO datetime string as a UTC pd.Timestamp."""
+    ts = pd.Timestamp(raw)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    else:
+        ts = ts.tz_convert("UTC")
+    if is_end and len(raw.strip()) <= 10:
+        ts = ts + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+    return ts
+
+
 def _read_sorted_candles_csv(path: Path) -> pd.DataFrame:
     """Read a candle CSV, parse UTC timestamps, deduplicate, and sort ascending."""
     df = pd.read_csv(path)
-    df["dt"] = pd.to_datetime(df["dt"])
+    df["dt"] = pd.to_datetime(df["dt"], utc=True)
     return df.sort_values("dt").drop_duplicates(subset=["dt"]).reset_index(drop=True)
+
+
+def _fetch_okx_candles_range(symbol: str, start_ms: int, end_ms: int) -> pd.DataFrame:
+    """Fetch 5m candles from OKX public REST API for [start_ms, end_ms] (inclusive)."""
+    import time
+    import requests
+
+    if end_ms < start_ms:
+        return pd.DataFrame(columns=["ts", "o", "h", "l", "c", "vol", "vol_ccy", "vol_quote", "confirm", "dt"])
+
+    session = requests.Session()
+    session.headers.update({"User-Agent": "Mozilla/5.0 (compatible; QuantOKX/1.0)"})
+    url_recent = "https://www.okx.com/api/v5/market/candles"
+    url_history = "https://www.okx.com/api/v5/market/history-candles"
+
+    rows = []
+    now_ms = int(time.time() * 1000)
+    cursor_ms = min(end_ms + 300_000, now_ms)
+    use_recent = (now_ms - cursor_ms) < 48 * 3600 * 1000
+    consecutive_errors = 0
+
+    while cursor_ms > start_ms:
+        url = url_recent if use_recent else url_history
+        params = {"instId": symbol, "bar": "5m", "limit": "100", "after": str(cursor_ms)}
+        try:
+            resp = session.get(url, params=params, timeout=12)
+            payload = resp.json()
+            if payload.get("code") != "0":
+                consecutive_errors += 1
+                if consecutive_errors > 8:
+                    raise RuntimeError(f"OKX API error fetching {symbol}: {payload}")
+                time.sleep(min(2.5, 0.3 * consecutive_errors))
+                continue
+            batch = payload.get("data", [])
+            if not batch:
+                if use_recent:
+                    use_recent = False
+                    continue
+                break
+            rows.extend(batch)
+            oldest_in_batch = int(batch[-1][0])
+            if oldest_in_batch >= cursor_ms:
+                break
+            cursor_ms = oldest_in_batch
+            use_recent = False
+            consecutive_errors = 0
+            time.sleep(0.06)
+        except requests.RequestException as exc:
+            consecutive_errors += 1
+            if consecutive_errors > 8:
+                raise RuntimeError(f"Network error fetching {symbol}: {exc}") from exc
+            time.sleep(1.0)
+
+    if not rows:
+        return pd.DataFrame(columns=["ts", "o", "h", "l", "c", "vol", "vol_ccy", "vol_quote", "confirm", "dt"])
+
+    df = pd.DataFrame(rows, columns=["ts", "o", "h", "l", "c", "vol", "vol_ccy", "vol_quote", "confirm"])
+    df["ts"] = df["ts"].astype(np.int64)
+    for col in ("o", "h", "l", "c", "vol", "vol_ccy", "vol_quote"):
+        df[col] = df[col].astype(np.float64)
+    df["dt"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+    df = df.sort_values("ts").drop_duplicates(subset=["ts"]).reset_index(drop=True)
+    return df[(df["ts"] >= start_ms) & (df["ts"] <= end_ms)].reset_index(drop=True)
+
+
+def _load_symbol_candles_range(
+    symbol: str,
+    start_ts: Optional[pd.Timestamp],
+    end_ts: Optional[pd.Timestamp],
+    auto_fetch: bool = True,
+    warmup_days: int = 12,
+) -> pd.DataFrame:
+    """Merge local candle caches for any arbitrary [start_ts, end_ts] and fetch missing gaps from OKX."""
+    candidates = [
+        DATA_DIR / f"{symbol}_5m_2years.csv",
+        DATA_DIR / f"{symbol}_5m_prev_year.csv",
+        DATA_DIR / f"{symbol}_5m_1year.csv",
+        DATA_DIR / f"{symbol}_5m_6months.csv",
+        DATA_DIR / f"{symbol}_5m_last_month.csv",
+        DATA_DIR / "latest_15d" / f"{symbol}_5m.csv",
+        DATA_DIR / f"{symbol}_5m_cache.csv",
+    ]
+    frames = [_read_sorted_candles_csv(p) for p in candidates if p.exists()]
+    df_native = (
+        pd.concat(frames, ignore_index=True)
+        .sort_values("dt")
+        .drop_duplicates(subset=["dt"], keep="last")
+        .reset_index(drop=True)
+        if frames
+        else pd.DataFrame(columns=["ts", "o", "h", "l", "c", "vol", "dt"])
+    )
+
+    # Splice Binance pre-listing history for ZEC-USDT-SWAP before OKX's first bar.
+    if symbol == "ZEC-USDT-SWAP":
+        zec_bn_2y = DATA_DIR / "ZECUSDT_binance_5m_2years.csv"
+        if zec_bn_2y.exists():
+            df_bn = _read_sorted_candles_csv(zec_bn_2y)
+            if len(df_native) > 0:
+                okx_first_dt = df_native["dt"].iloc[0]
+                df_native = (
+                    pd.concat([df_bn[df_bn["dt"] <= okx_first_dt], df_native[df_native["dt"] > okx_first_dt]], ignore_index=True)
+                    .sort_values("dt")
+                    .drop_duplicates(subset=["dt"], keep="last")
+                    .reset_index(drop=True)
+                )
+            else:
+                df_native = df_bn
+
+    req_start = (start_ts - pd.Timedelta(days=warmup_days)) if start_ts is not None else None
+    req_end = end_ts
+
+    if auto_fetch:
+        fetched_parts = []
+        now_ts = pd.Timestamp.now(tz="UTC").floor("5min")
+        target_end = min(req_end, now_ts) if req_end is not None else now_ts
+        if len(df_native) == 0:
+            if req_start is None:
+                req_start = target_end - pd.Timedelta(days=30 + warmup_days)
+            fetched_parts.append(_fetch_okx_candles_range(symbol, int(req_start.timestamp() * 1000), int(target_end.timestamp() * 1000)))
+        else:
+            local_min = df_native["dt"].iloc[0]
+            local_max = df_native["dt"].iloc[-1]
+            if req_start is not None and req_start < local_min - pd.Timedelta(minutes=5):
+                fetched_parts.append(
+                    _fetch_okx_candles_range(symbol, int(req_start.timestamp() * 1000), int((local_min - pd.Timedelta(minutes=5)).timestamp() * 1000))
+                )
+            if target_end > local_max + pd.Timedelta(minutes=10):
+                fetched_parts.append(
+                    _fetch_okx_candles_range(symbol, int((local_max + pd.Timedelta(minutes=5)).timestamp() * 1000), int(target_end.timestamp() * 1000))
+                )
+        non_empty = [f for f in fetched_parts if len(f) > 0]
+        if non_empty:
+            cache_path = DATA_DIR / f"{symbol}_5m_cache.csv"
+            cache_frames = [_read_sorted_candles_csv(cache_path)] if cache_path.exists() else []
+            df_cache = (
+                pd.concat(cache_frames + non_empty, ignore_index=True)
+                .sort_values("dt")
+                .drop_duplicates(subset=["dt"], keep="last")
+                .reset_index(drop=True)
+            )
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            df_cache.to_csv(cache_path, index=False)
+            df_native = (
+                pd.concat([df_native, df_cache], ignore_index=True)
+                .sort_values("dt")
+                .drop_duplicates(subset=["dt"], keep="last")
+                .reset_index(drop=True)
+            )
+
+    if len(df_native) == 0:
+        raise FileNotFoundError(f"No candle data available for {symbol} in {DATA_DIR}")
+
+    if req_start is not None:
+        df_native = df_native[df_native["dt"] >= req_start]
+    if req_end is not None:
+        df_native = df_native[df_native["dt"] <= req_end]
+    return df_native.reset_index(drop=True)
 
 
 def _load_symbol_candles(symbol: str, period: str, pattern: str) -> pd.DataFrame:
@@ -323,16 +492,28 @@ def _load_symbol_candles(symbol: str, period: str, pattern: str) -> pd.DataFrame
     raise FileNotFoundError(f"Data file not found: {p}")
 
 
-def load_and_align_candles(period: str = "2years"):
-    period_patterns = {
-        "2years": "{s}_5m_2years.csv",
-        "prev_year": "{s}_5m_prev_year.csv",
-        "1year": "{s}_5m_1year.csv",
-        "6months": "{s}_5m_6months.csv",
-    }
-    pattern = period_patterns.get(period, "{s}_5m_last_month.csv")
-
-    dfs = {s: _load_symbol_candles(s, period, pattern) for s in SYMBOLS}
+def load_and_align_candles(
+    period: str = "2years",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    auto_fetch: bool = True,
+):
+    if start_date is not None or end_date is not None:
+        start_ts = _parse_utc_ts(start_date, is_end=False) if start_date is not None else None
+        end_ts = _parse_utc_ts(end_date, is_end=True) if end_date is not None else None
+        dfs = {
+            s: _load_symbol_candles_range(s, start_ts=start_ts, end_ts=end_ts, auto_fetch=auto_fetch)
+            for s in SYMBOLS
+        }
+    else:
+        period_patterns = {
+            "2years": "{s}_5m_2years.csv",
+            "prev_year": "{s}_5m_prev_year.csv",
+            "1year": "{s}_5m_1year.csv",
+            "6months": "{s}_5m_6months.csv",
+        }
+        pattern = period_patterns.get(period, "{s}_5m_last_month.csv")
+        dfs = {s: _load_symbol_candles(s, period, pattern) for s in SYMBOLS}
 
     # 寻找所有标的完全交集的公共时间戳
     ts_set = set(dfs[SYMBOLS[0]]["dt"])
@@ -353,7 +534,6 @@ def load_and_align_candles(period: str = "2years"):
         ema36 = pd.Series(c).ewm(span=36, adjust=False).mean().to_numpy()
         ema144 = pd.Series(c).ewm(span=144, adjust=False).mean().to_numpy()
         ema288 = pd.Series(c).ewm(span=288, adjust=False).mean().to_numpy()
-        ema200 = pd.Series(c).ewm(span=200, adjust=False).mean().to_numpy()
 
         prev_c = np.roll(c, 1)
         prev_c[0] = c[0]
@@ -363,10 +543,6 @@ def load_and_align_candles(period: str = "2years"):
         diff = pd.Series(c).diff()
         up = diff.clip(lower=0)
         down = -1 * diff.clip(upper=0)
-
-        ma_up3 = up.ewm(alpha=1.0 / 3, adjust=False).mean()
-        ma_down3 = down.ewm(alpha=1.0 / 3, adjust=False).mean()
-        rsi3 = (100.0 - (100.0 / (1.0 + ma_up3 / (ma_down3 + 1e-9)))).to_numpy()
 
         ma_up9 = up.ewm(alpha=1.0 / 9, adjust=False).mean()
         ma_down9 = down.ewm(alpha=1.0 / 9, adjust=False).mean()
@@ -378,8 +554,8 @@ def load_and_align_candles(period: str = "2years"):
 
         market_data[s] = {
             "c": c, "h": h, "l": l, "o": o, "v": v,
-            "ema12": ema12, "ema36": ema36, "ema144": ema144, "ema288": ema288, "ema200": ema200,
-            "atr14": atr14, "rsi3": rsi3, "rsi9": rsi9, "macd_hist": macd_hist,
+            "ema12": ema12, "ema36": ema36, "ema144": ema144, "ema288": ema288,
+            "atr14": atr14, "rsi9": rsi9, "macd_hist": macd_hist,
         }
     return common_ts, market_data
 
@@ -465,6 +641,9 @@ def run_human_trading_simulation(
     precomputed_regime: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
     start_bar_override: Optional[int] = None,
     end_bar_override: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    auto_fetch: bool = True,
 ):
     if execution == "taker":
         fee_rate = 0.0005 if fee_rate is None else fee_rate
@@ -486,7 +665,9 @@ def run_human_trading_simulation(
     if preloaded_data is not None:
         common_ts, data = preloaded_data
     else:
-        common_ts, data = load_and_align_candles(period=period)
+        common_ts, data = load_and_align_candles(
+            period=period, start_date=start_date, end_date=end_date, auto_fetch=auto_fetch
+        )
     n_bars = len(common_ts)
 
     if (regime_filter or stop_tf == "15m" or enable_chop_pair or enable_chop_mr) and precomputed_regime is None:
@@ -579,6 +760,32 @@ def run_human_trading_simulation(
 
     start_bar = 288 if start_bar_override is None else max(288, start_bar_override)
     end_bar = (n_bars - 1) if end_bar_override is None else min(n_bars - 1, end_bar_override)
+
+    if start_date is not None or end_date is not None:
+        ts_idx = pd.DatetimeIndex(common_ts)
+        if ts_idx.tz is None:
+            ts_idx = ts_idx.tz_localize("UTC")
+        if start_date is not None:
+            sd_ts = pd.Timestamp(start_date)
+            if sd_ts.tzinfo is None:
+                sd_ts = sd_ts.tz_localize("UTC")
+            idx = int(ts_idx.searchsorted(sd_ts, side="left"))
+            start_bar = max(start_bar, idx)
+        if end_date is not None:
+            ed_ts = pd.Timestamp(end_date)
+            if ed_ts.tzinfo is None:
+                ed_ts = ed_ts.tz_localize("UTC")
+            # If user passes date-only like "2026-06-30", include through end of that day
+            if len(end_date.strip()) <= 10:
+                ed_ts = ed_ts + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+            idx = int(ts_idx.searchsorted(ed_ts, side="right")) - 1
+            end_bar = min(end_bar, idx)
+        if start_bar >= end_bar:
+            raise ValueError(
+                f"Invalid backtest date range [{start_date}, {end_date}]: "
+                f"resolved start_bar={start_bar} >= end_bar={end_bar} "
+                f"(available: {ts_idx[288]} .. {ts_idx[-1]})"
+            )
 
     def _all_open_positions() -> List[Position]:
         return list(active_positions.values()) + list(mr_positions.values()) + list(pair_legs)
@@ -1217,6 +1424,9 @@ def generate_outputs(
     chop_max_margin_cap: float = 800.0,
     chop_leverage: float = 3.0,
     isolate_swing_equity: bool = False,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    auto_fetch: bool = True,
 ):
     initial_cap = 10000.0
     final_cash, df_trades, df_equity = run_human_trading_simulation(
@@ -1244,6 +1454,9 @@ def generate_outputs(
         chop_max_margin_cap=chop_max_margin_cap,
         chop_leverage=chop_leverage,
         isolate_swing_equity=isolate_swing_equity,
+        start_date=start_date,
+        end_date=end_date,
+        auto_fetch=auto_fetch,
     )
 
     csv_path = Path("data/okx_human_trades_log.csv")
@@ -1397,8 +1610,8 @@ def generate_outputs(
     else:
         exec_desc = "OKX 官方 Maker 手续费 0.02% 与 Post-Only 限价挂单零滑点（双边摩擦共 0.04%）"
 
-    start_date = df_equity["dt"].iloc[0].strftime("%Y-%m-%d")
-    end_date = df_equity["dt"].iloc[-1].strftime("%Y-%m-%d")
+    start_date_str = df_equity["dt"].iloc[0].strftime("%Y-%m-%d")
+    end_date_str = df_equity["dt"].iloc[-1].strftime("%Y-%m-%d")
     period_titles = {
         "2years": "双年全样本 (2-Year Full Sample)",
         "prev_year": "前一年样本 (2024-2025 Previous Year)",
@@ -1406,8 +1619,11 @@ def generate_outputs(
         "6months": "半年样本 (6-Month Sample)",
         "last_month": "单月样本 (1-Month Sample)",
     }
-    period_title = period_titles.get(period, period)
-    date_range_str = f"{start_date} 至 {end_date} ({len(df_equity):,} 根 5m K线)"
+    if start_date is not None or end_date is not None:
+        period_title = f"自定义区间 ({start_date_str} 至 {end_date_str})"
+    else:
+        period_title = period_titles.get(period, period)
+    date_range_str = f"{start_date_str} 至 {end_date_str} ({len(df_equity):,} 根 5m K线)"
     pnl_badge = f"+${total_net_pnl:,.2f} USDT" if total_net_pnl >= 0 else f"-${abs(total_net_pnl):,.2f} USDT"
     gross_total = total_net_pnl + total_fees_paid + total_funding_paid
     ret_desc = (
@@ -1559,7 +1775,10 @@ def generate_outputs(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="OKX Optimal Regime-Switched Multi-Engine Trader Simulation")
-    parser.add_argument("--period", choices=["2years", "prev_year", "1year", "6months", "last_month"], default="2years", help="Data period to test (default: 2years)")
+    parser.add_argument("--period", choices=["2years", "prev_year", "1year", "6months", "last_month"], default="2years", help="Data period preset when --start-date/--end-date are omitted (default: 2years)")
+    parser.add_argument("--start-date", type=str, default=None, help="Arbitrary backtest start date/time in UTC (e.g. 2025-01-01 or 2025-01-01T00:00:00Z)")
+    parser.add_argument("--end-date", type=str, default=None, help="Arbitrary backtest end date/time in UTC (e.g. 2025-06-30 or 2025-06-30T23:59:59Z)")
+    parser.add_argument("--no-fetch", dest="auto_fetch", action="store_false", help="Only use local CSV caches under data/okx_candles without fetching missing gaps from OKX API")
     parser.add_argument("--execution", choices=["taker", "maker"], default="maker", help="Entry execution mode (default: maker)")
     parser.add_argument("--exit-execution", choices=["taker", "maker"], default="taker", help="Exit execution mode for market stops/trails (default: taker)")
     parser.add_argument("--funding-rate", type=float, default=0.0001, help="Funding rate per 8h (default 0.0001)")
@@ -1581,7 +1800,8 @@ if __name__ == "__main__":
     parser.add_argument("--chop-leverage", type=float, default=3.0, help="Chop engine leverage (default: 3.0)")
     parser.add_argument("--isolate-swing-equity", action="store_true", help="Size SWING off SWING-only equity to guarantee zero compounding drift")
     args = parser.parse_args()
-    print(f"Starting OKX Multi-Engine Simulation: period={args.period}, chop_pair={args.enable_chop_pair}, chop_mr={args.enable_chop_mr}, ranking={args.signal_ranking}...")
+    range_desc = f"{args.start_date or 'start'}..{args.end_date or 'end'}" if (args.start_date or args.end_date) else args.period
+    print(f"Starting OKX Multi-Engine Simulation: range={range_desc}, chop_pair={args.enable_chop_pair}, chop_mr={args.enable_chop_mr}, ranking={args.signal_ranking}...")
     generate_outputs(
         period=args.period,
         execution=args.execution,
@@ -1604,4 +1824,7 @@ if __name__ == "__main__":
         chop_max_margin_cap=args.chop_max_margin_cap,
         chop_leverage=args.chop_leverage,
         isolate_swing_equity=args.isolate_swing_equity,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        auto_fetch=args.auto_fetch,
     )

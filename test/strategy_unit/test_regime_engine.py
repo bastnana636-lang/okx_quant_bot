@@ -286,3 +286,34 @@ def test_simulation_chop_engines_and_ranking_accounting():
         assert (sw_base["symbol"].values == sw_iso["symbol"].values).all()
         assert (sw_base["entry_time"].values == sw_iso["entry_time"].values).all()
         assert np.allclose(sw_base["net_pnl"].to_numpy(), sw_iso["net_pnl"].to_numpy(), atol=1e-6)
+
+
+def test_arbitrary_date_range_loader_and_simulation(tmp_path, monkeypatch):
+    """Verify okx_human_trader supports arbitrary start_date/end_date with local cache merging."""
+    import okx_human_trader as oht
+
+    monkeypatch.setattr(oht, "DATA_DIR", tmp_path)
+    dt_all = pd.date_range("2026-01-01 00:00:00+00:00", periods=4500, freq="5min")
+    base_df = pd.DataFrame({
+        "ts": (dt_all.astype("int64") // 10**6),
+        "o": 100.0,
+        "h": 100.4,
+        "l": 99.6,
+        "c": 100.1,
+        "vol": 1000.0,
+        "dt": dt_all,
+    })
+    for sym in oht.SYMBOLS:
+        base_df.iloc[:3500].to_csv(tmp_path / f"{sym}_5m_2years.csv", index=False)
+        base_df.iloc[3400:].to_csv(tmp_path / f"{sym}_5m_last_month.csv", index=False)
+
+    cash, trades, eq = oht.run_human_trading_simulation(
+        start_date="2026-01-13",
+        end_date="2026-01-15",
+        auto_fetch=False,
+    )
+    assert np.isfinite(cash)
+    assert len(eq) > 0
+    assert eq["dt"].iloc[0] >= pd.Timestamp("2026-01-13 00:00:00+00:00")
+    assert eq["dt"].iloc[-1] <= pd.Timestamp("2026-01-15 23:59:59+00:00")
+    assert isinstance(trades, pd.DataFrame)

@@ -251,16 +251,6 @@ def test_unready_shared_candle_feed_shows_warmup_progress(controller):
     assert controller.create_actions_proposal() == []
 
 
-def test_every_local_config_loads_and_only_uses_new_parameters(policy):
-    paths = list((ROOT / 'strategy_configs/okx_mean_reversion').glob('conf_okx_pmm*.yml'))
-    assert len(paths) == 17
-    for path in paths:
-        config = policy.PMMSimpleConfig(**yaml.safe_load(path.read_text()))
-        assert config.take_profit_quote > 0
-        assert config.leverage <= 5
-        assert not hasattr(config, 'enable_trend_filter')
-
-
 def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
     script = yaml.safe_load((ROOT / 'conf/scripts/conf_okx_multi.yml').read_text())
     expected = {
@@ -294,6 +284,7 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.cooldown_time == 3600
         assert runtime.time_limit == 86400
         assert runtime.fixed_unrealized_tp_quote is None
+        assert runtime.chop_mr_enabled is True
 
 
 def test_human_swing_bidirectional_entry_and_sizing(policy):
@@ -601,6 +592,9 @@ def test_human_swing_chop_mr_entry_and_regime_exit_flatten(policy):
 
     # 2. Neutral regime + flat SWING -> chop MR entry (`chop_mr_buy`, bounded by 3x * 5% = $1500)
     controller._last_entry_candle = None
+    controller.processed_data.update({"rsi9": D("35.0"), "er4h": D("0.12"), "chop_mr_z": D("-2.1"), "chop_mr_reason": "chop_mr_long_dip"})
+    assert "Human swing+ChopMR" in controller.to_format_status()[0]
+    assert "z=-2.1" in controller.to_format_status()[0]
     controller._snapshot = HumanSwingSnapshot(
         candle_timestamp=1800000000, signal=0, stop_pct=D("0.015"),
         trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),

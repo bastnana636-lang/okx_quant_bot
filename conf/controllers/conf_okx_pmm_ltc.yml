@@ -51,3 +51,4 @@ unprot_2nd_scale: 0.60
 unprot_3rd_scale: 0.40
 daily_loss_limit: 0.02
 manual_kill_switch: false
+chop_mr_enabled: true

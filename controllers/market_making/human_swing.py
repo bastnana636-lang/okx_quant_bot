@@ -248,36 +248,6 @@ def compute_market_breadth(
     return float(np.mean(bull_votes)), float(np.mean(bear_votes)), med_ret
 
 
-# Keep backward-compatible internal aliases if any test imports them.
-def _completed_frame(candles: pd.DataFrame, interval_s: int, now: float, required: int) -> pd.DataFrame:
-    ts, o, h, l, c = _extract_completed_ohlcv(candles, interval_s, now, required)
-    return pd.DataFrame({"timestamp": ts, "open": o, "high": h, "low": l, "close": c})
-
-
-def _wilder_atr_last(frame: pd.DataFrame, period: int = 14) -> float:
-    return _wilder_atr_last_arr(
-        frame["high"].to_numpy(dtype=np.float64, copy=False),
-        frame["low"].to_numpy(dtype=np.float64, copy=False),
-        frame["close"].to_numpy(dtype=np.float64, copy=False),
-        period=period,
-    )
-
-
-def _wilder_rsi_last(close: pd.Series, period: int = 9) -> float:
-    return _wilder_rsi_last_arr(close.to_numpy(dtype=np.float64, copy=False), period=period)
-
-
-def _four_hour_structure(df4h: pd.DataFrame) -> Tuple[bool, bool, float, float]:
-    return _four_hour_structure_arr(df4h["close"].to_numpy(dtype=np.float64, copy=False))
-
-
-def _compute_breadth(
-    peer_feeds: Dict[str, Tuple[CandleSource, CandleSource]],
-    now: float,
-) -> Tuple[float, float, float]:
-    return compute_market_breadth(peer_feeds, now)
-
-
 def human_swing_snapshot(
     candles_5m: CandleSource,
     candles_15m: CandleSource,

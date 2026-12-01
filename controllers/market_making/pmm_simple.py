@@ -926,6 +926,13 @@ class PMMSimpleController(ControllerBase):
 
     def to_format_status(self):
         if self.config.signal_mode == "human_swing":
+            if self.config.chop_mr_enabled:
+                return [
+                    f"Human swing+ChopMR | rsi9={self.processed_data.get('rsi9', 'n/a')} | "
+                    f"er4h={self.processed_data.get('er4h', 'n/a')} | "
+                    f"z={self.processed_data.get('chop_mr_z', 'n/a')} | "
+                    f"{self.processed_data.get('chop_mr_reason', self.processed_data.get('reason', 'waiting_for_data'))}"
+                ]
             return [f"Human swing | rsi9={self.processed_data.get('rsi9', 'n/a')} | "
                     f"er4h={self.processed_data.get('er4h', 'n/a')} | "
                     f"{self.processed_data.get('reason', 'waiting_for_data')}"]
