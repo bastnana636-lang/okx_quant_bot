@@ -1,119 +1,152 @@
-# OKX 多币种永续合约均值回归量化机器人
+# OKX 多引擎永续合约量化交易系统
 
-基于 **Hummingbot V2 控制器框架** 构建的高效、低延迟 OKX 永续合约多币种统计套利与均值回归量化交易系统。具备多层级风控、现金止盈、动态 ATR 止损及单向独立仓位管理。
+基于 **Hummingbot V2 控制器框架** 构建的 OKX 永续合约多币种量化交易系统。采用严格零未来函数（Zero Lookahead）的因果时序设计，实盘默认以 **4H 多周期结构 + BTC 共振 + 11 币种全市场广度过滤** 的双向顺势波段引擎（`human_swing`）为核心，并在非单边震荡期正交叠加 **局部均值回归 (`CHOP_MR`)** 与 **资金费率极值逆向 Carry (`CHOP_B3`)** 引擎；配套全真历史回测模拟器、Docker 运行编排、macOS/Windows 原生安装包与策略单元测试套件。
 
 ---
 
 ## 目录
-- [核心特性](#核心特性)
-- [项目架构](#项目架构)
-- [支持交易对与参数](#支持交易对与参数)
+
+- [核心特性与策略引擎](#核心特性与策略引擎)
+- [项目结构](#项目结构)
+- [支持交易对与实盘默认配置](#支持交易对与实盘默认配置)
 - [快速开始](#快速开始)
-- [常用命令 (Makefile)](#常用命令-makefile)
-- [风控与策略机制](#风控与策略机制)
+- [常用命令 (Makefile 与原生启动器)](#常用命令-makefile-与原生启动器)
+- [本地因果回测 (`okx_human_trader.py`)](#本地因果回测-okx_human_traderpy)
+- [风控与执行保护机制](#风控与执行保护机制)
 - [单元测试](#单元测试)
 - [安全提示](#安全提示)
 
 ---
 
-## 核心特性
+## 核心特性与策略引擎
 
-- **多币种并行监控与撮合**：单进程并发管理 10 组主流交易对，多空双向捕捉均值回归极端波动套利机会。
-- **纯粹统计学信号引擎**：
-  - 基于滚动 48 根 5 分钟 K 线计算移动均值与标准差。
-  - 标准化 Z-Score 入场区间：`2.0 <= |Z| <= 3.5`，过滤极端行情漂移风险。
-  - 出场 Z-Score 阈值（默认 `0.4`），结合点差与净收益风险比双重验证。
-- **刚性风控与资金管理**：
-  - **禁止加仓/同向叠加**：同一交易对已有交易所仓位或未平挂单时严格禁止重复开仓。
-  - **自适应 ATR 动态止损**：动态结合 ATR 与固定比例下限/上限（`0.6% ~ 2.0%`）。
-  - **固定现金止盈 (Cash TP)**：支持逐笔达到目标利润额（如 `0.75 USDT`）即刻锁定利润。
-  - **非对称冷静期**：止损后冷却 15 分钟，常规交易后冷却 5 分钟，避免震荡损耗。
+实盘核心控制器 [`PMMSimpleController`](controllers/market_making/pmm_simple.py) 支持三种信号模式（`signal_mode`: `human_swing`、`reversion`、`momentum`）。当前 [`conf/scripts/conf_okx_multi.yml`](conf/scripts/conf_okx_multi.yml) 与 11 个品种配置全部默认运行 **`human_swing` 多引擎正交组合**：
+
+1. **主引擎：多周期共振双向波段 (`SWING` / `human_swing`)**
+   - **因果多周期体制过滤**：仅读取已收盘的高周期 K 线（`4h`、`1h`、`15m`、`5m`），跨控制器共享缓存市场状态。做多需同时满足本币种 `4H Close > EMA20 > EMA50` 且 `EMA20` 上行、BTC 4H 同向共振（`require_btc_4h: true`）、11 币种全市场广度 `>= 60%`（`Close_1h > EMA20_1h` 且 `Close_4h > EMA20_4h`）及 12h 截面中位收益为正（做空反之）。
+   - **5m 顺势回踩动能入场**：在趋势体制放行后，捕捉 5m K 线在 `EMA144 / EMA288` 趋势排列下回踩 `EMA12 / EMA36` 企稳收阳（或承压收阴）、配合 `MACD` 柱线与 `RSI(9)` 动能的信号，通过 `LIMIT_MAKER` 挂单入场；同时拦截偏离 `EMA144` 超过 `1.2 * ATR(15m)` 的过度追尾单。
+   - **等风险定仓与软降仓**：单笔风险预算为可用权益的 `1.5%`（`risk_frac: 0.015`），单笔保证金受限于 `min(权益 20%, 2,500 USDT)` 及各交易对名义上限；当 4H 72h 路径效率 `er4h < 0.22` 时自动半仓缩容（`0.5x`）。
+   - **自适应 ATR 止损与追踪止盈**：15m Wilder ATR(14) 止损 `max(2.0 * ATR_15m, 0.8%)`（上限 `15%`），目标止盈 `+4.5%`，并启用波动率自适应追踪止盈（激活阈值 `1.2% ~ 1.8%`，回撤阈值 `0.45% ~ 0.65%`），最长持仓 `24 小时`（`86,400s`）。
+
+2. **震荡引擎 A：局部均值回归 (`CHOP_MR`)**
+   - 严格隔离于非单边震荡窗口（`regime_dir == 0`、BTC 4H 非单边、且本币种与 BTC 的 `4H ER < 0.18`）。
+   - 基于 96 根 5m K 线滚动 Z-Score 与 `EMA288` 过滤：做多 `-4.0 <= Z <= -1.8` 且 `Close > EMA288`；做空 `2.5 <= Z <= 4.0` 且 `Close < EMA288`。
+   - 独立小仓低杠杆隔离（默认 `3x` 杠杆、单笔保证金上限 `min(权益 5%, 800 USDT)`、`5.0 * ATR_15m` 止损并限制在 `1.5% ~ 8%`、最长持仓 `8 小时`）；一旦趋势体制恢复（`regime_dir != 0`），立即主动平仓让位。
+
+3. **震荡引擎 B：资金费率极值逆向 Carry (`CHOP_B3`)**
+   - 仅在非单边震荡期触发（`regime_dir == 0`、BTC 4H 非单边、`er4h < 0.25`）。
+   - 结合 OKX 实时资金费率与近 90 期历史费率滚动 Z-Score，当正费率拥挤且短线超买衰竭时（`fr >= 0.00015` 或 `fr >= 0.00008` 且 `fr_z >= 1.4`，同时满足 `Close > EMA144`、`RSI(9) >= 58` 且收阴线）做空逆向 Carry（仅做空，止盈 `3.0%`、`4.0 * ATR_15m` 止损范围 `1.5% ~ 6%`、最长持仓 `24 小时`；趋势恢复即主动清仓）。
+
+4. **兼容备用模式 (`reversion` / `momentum`)**
+   - 控制器亦保留基础 Z-Score 均值回归（`reversion`，支持 `take_profit_quote` 现金止盈与 `fixed_unrealized_tp_quote` 固定未实现止盈）及短线动量（`momentum`）模式，可在 `conf/controllers/*.yml` 中通过修改 `signal_mode` 切换。
 
 ---
 
-## 项目架构
-
-本项目采用标准清晰的单层生产级量化架构：
+## 项目结构
 
 ```text
 quant_okx_trader/
-├── bin/                       # 命令行工具 (hbot, hbot-host 等)
-├── certs/                     # 认证密钥目录 (受 .gitignore 保护)
-├── conf/                      # 策略与运行时配置
-│   ├── .gitignore             # 保护 API Key 和加密验证凭据
-│   ├── conf_client.yml        # 客户端基础参数
-│   ├── conf_fee_overrides.yml # 费率覆盖
-│   ├── controllers/           # 交易对控制器配置
-│   └── scripts/               # 启动脚本编排 (conf_okx_multi.yml)
-├── controllers/               # 核心策略控制器 (mean_reversion.py, human_swing.py, pmm_simple.py)
-├── data/                      # 运行时数据 (status.json 状态快照, sqlite 数据库)
-├── hummingbot/                # Hummingbot 核心引擎与 OKX 永续合约连接器
-├── logs/                      # 策略运行日志
-├── scripts/                   # 首次配置、启动前自检与就绪检查
-│   ├── ensure_setup.py        # 首次运行写入本机密码与加密 OKX API
-│   └── write_okx_keys.py      # 在容器内加密 API，不把明文写入仓库
-├── strategy_configs/          # 策略模板副本 (纳入 Git 版本管理)
-├── test/                      # 单元测试与策略集成测试
-├── Dockerfile                 # 生产容器构建定义
-├── docker-compose.yml         # Docker 编排配置
-├── Makefile                   # 统一命令入口
-├── MEAN_REVERSION.md          # 均值回归策略深度原理与排查手册
-└── README.md                  # 中文说明文档
+├── bin/                          # CLI 入口 (hbot, hbot-host, hummingbot_quickstart.py 等)
+├── certs/                        # 证书目录 (受 .gitignore 保护)
+├── conf/                         # 策略与运行时配置
+│   ├── .gitignore                # 保护加密凭据与密码校验文件
+│   ├── conf_client.yml           # Hummingbot 客户端基础配置
+│   ├── conf_fee_overrides.yml    # 交易所费率覆盖配置
+│   ├── hummingbot_logs.yml       # 日志级别与文件滚动配置
+│   ├── connectors/               # 交易所连接器凭据 (初始化后生成 okx_perpetual.yml)
+│   ├── controllers/              # 11 个 OKX 永续交易对控制器配置 (conf_okx_pmm_*.yml)
+│   └── scripts/                  # 多控制器编排入口 (conf_okx_multi.yml)
+├── controllers/                  # V2 策略控制器与无状态因果信号模块
+│   └── market_making/
+│       ├── pmm_simple.py         # 主控制器 (协调 human_swing / CHOP_MR / CHOP_B3 / reversion / momentum)
+│       ├── human_swing.py        # human_swing、CHOP_MR、CHOP_B3 因果信号与等风险定仓
+│       ├── mean_reversion.py     # MeanReversionSettings 参数校验与基础均值回归计算
+│       └── momentum.py           # 动量突破信号与定仓
+├── data/                         # 运行时数据 (sqlite、bot 快照) 及本地历史 K 线缓存 (okx_candles/)
+├── hummingbot/                   # Hummingbot 核心引擎与 OKX 永续连接器稳定性修复
+├── logs/                         # 策略运行日志
+├── native/                       # 原生跨平台启动器与安装包脚本
+│   ├── launcher.py               # macOS / Windows 统一启动入口 (环境准备、容器拉起、启停管理)
+│   ├── macos/                    # macOS DMG 构建脚本与交互式菜单 (build_dmg.sh, menu.sh)
+│   └── windows/                  # Windows NSIS 安装脚本与快捷命令 (installer.nsi, *.cmd)
+├── scripts/                      # 运维与启动校验脚本
+│   ├── ensure_setup.py           # 首次运行交互写入本机密码、代理与加密 OKX API
+│   ├── write_okx_keys.py         # 在容器内加密写入 OKX API 密钥
+│   ├── validate_mean_reversion.py # 只读校验控制器配置、参数边界与执行器 Schema
+│   ├── wait_for_bot_ready.py     # 轮询连接器、K 线喂价与杠杆设置就绪状态
+│   ├── hbot_control.sh           # 幂等停止与状态检查脚本
+│   └── v2_with_controllers.py    # Hummingbot V2 多控制器调度脚本
+├── test/                         # 单元测试套件 (test/strategy_unit/ 与 test/hummingbot/)
+├── okx_human_trader.py           # 多引擎全真因果回测模拟器 (含手续费/滑点/资金费/强平建模)
+├── regime_engine.py              # 无未来函数 4H 结构 + BTC 共振 + 多币种广度研判引擎
+├── chop_strategies.py            # 因果 CHOP_B3 资金费率逆向 Carry 组合管理模块
+├── docker-compose.yml            # 容器编排 (只读挂载本地策略代码与 OKX 修复补丁到官方镜像)
+├── Dockerfile                    # 本地构建 Hummingbot 镜像定义
+├── Makefile                      # 开发与运维统一命令入口
+└── start.cmd                     # Windows 源码一键启动脚本
 ```
 
 ---
 
-## 支持交易对与参数
+## 支持交易对与实盘默认配置
 
-默认并发运行 10 组 OKX 永续合约交易对（3 倍杠杆，单向持仓模式）：
+默认通过 `conf/scripts/conf_okx_multi.yml` 并发调度 **11 组 OKX 永续合约**（全部为 `ONEWAY` 单向持仓，`signal_mode: human_swing`，并启用 `chop_mr_enabled: true` 与 `chop_funding_enabled: true`）：
 
-| 交易对 | 最大名义本金 (USDT) | 杠杆 | 入场 Z 范围 | 出场 Z | 止盈目标 | ATR 止损倍数 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **BTC-USDT** | 180.00 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
-| **ETH-USDT** | 112.50 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
-| **SOL-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
-| **XRP-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
-| **DOGE-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
-| **SUI-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
-| **SNDK-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
-| **ZEC-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
-| **OKB-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
-| **ADA-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
+| 交易对 | 控制器配置 | 最大名义上限 (USDT) | 杠杆 | 单笔风险 (`risk_frac`) | 止盈目标 | ATR 止损倍数 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **BTC-USDT** | `conf_okx_pmm_btc.yml` | 37,500 | 15x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **ETH-USDT** | `conf_okx_pmm_eth.yml` | 37,500 | 15x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **SOL-USDT** | `conf_okx_pmm_sol.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **DOGE-USDT** | `conf_okx_pmm_doge.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **XRP-USDT** | `conf_okx_pmm_xrp.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **ADA-USDT** | `conf_okx_pmm_ada.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **SUI-USDT** | `conf_okx_pmm_sui.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **LINK-USDT** | `conf_okx_pmm_link.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **LTC-USDT** | `conf_okx_pmm_ltc.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **AVAX-USDT** | `conf_okx_pmm_avax.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **ZEC-USDT** | `conf_okx_pmm_zec.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
 
-> 参数模板统一归档于 `strategy_configs/okx_mean_reversion/`。实盘参数以 `conf/controllers/` 为准，修改后需要重启策略才会生效。
+其它统一核心参数（位于 `conf/controllers/conf_okx_pmm_*.yml`）：
+- **仓位与并发上限**：`max_positions: 3`、`margin_ratio: 0.20`、`max_margin_cap: 2500`、`long_only: false`
+- **冷却与时效**：`executor_refresh_time: 300`（5 分钟未成交重报）、`cooldown_time: 3600`、`stop_loss_cooldown_time: 3600`、`time_limit: 86400`
+- **广度与追踪细节**：`min_breadth_frac: 0.60`、`er4h_soft_thresh: 0.22`、`er4h_soft_scale: 0.50`、`max_dist_e144_atr15: 1.2`、`trail_atr_mult: 3.2`（`0.012~0.018` 激活，`0.375` 比例回撤 `0.0045~0.0065`）
+
+> 修改 `conf/controllers/` 下的实盘配置后，需要执行 `make stop && make start`（或通过启动器停止并重启）才会重新加载生效。
 
 ---
 
 ## 快速开始
 
-### 原生安装包（推荐）
+### 方式一：原生安装包（推荐）
 
 从 [Releases](https://github.com/bastnana636-lang/okx_quant_bot/releases/latest) 下载对应安装包：
 
-- **macOS 12+（Intel / Apple Silicon）**：`OKX-Quant-Trader-*-macOS-Universal.dmg`，打开后把应用拖入“应用程序”，再启动 `OKX Quant Trader`。
-- **Windows 10/11 x64**：`OKX-Quant-Trader-*-Windows-x64-Setup.exe`，安装后从桌面或开始菜单启动。
+- **macOS 12+（Intel / Apple Silicon）**：下载 `OKX-Quant-Trader-*-macOS-Universal.dmg`，打开后将应用拖入“应用程序”并启动 `OKX Quant Trader`（打开终端交互菜单，支持启动、停止、查看状态、实时日志与更新 API 凭据）。
+- **Windows 10/11 x64**：下载 `OKX-Quant-Trader-*-Windows-x64-Setup.exe`，安装后可通过桌面或开始菜单中的“启动 / 停止 / 查看状态 / 更新 OKX API”快捷方式操作。
 
-安装包会提供系统原生入口，自动执行首次配置并启动策略。交易引擎仍运行在 Linux 容器中，因此两个平台都需要先安装并启动 [Docker Desktop](https://www.docker.com/products/docker-desktop/)；Windows 必须使用 Linux containers 模式，不再需要手动安装 Make、Bash、WSL 或 Python。
+两个平台均需预先安装并运行 [Docker Desktop](https://www.docker.com/products/docker-desktop/)（Windows 必须启用 Linux containers 模式），无需手动安装 Python、Make、Bash 或 WSL。
 
-当前安装包未使用 Apple Developer ID 或 Windows Authenticode 证书签名。macOS 首次打开时可在 Finder 中右键应用并选择“打开”；Windows 若显示 SmartScreen，请核对下载来源为本仓库 Release 后选择继续运行。
+> 当前安装包未使用 Apple Developer ID 或 Windows Authenticode 证书签名。macOS 首次打开可在 Finder 中右键应用并选择“打开”；Windows 若触发 SmartScreen，请核对下载来源为本仓库 Release 后选择继续运行。
 
-本机配置与日志不会随升级或卸载自动删除：
+本机配置与运行时数据独立保存在用户目录，升级或卸载不会自动删除：
 
 | 平台 | 本机数据目录 |
 | :--- | :--- |
 | macOS | `~/Library/Application Support/OKX Quant Trader` |
 | Windows | `%LOCALAPPDATA%\OKX Quant Trader` |
 
-### 从源码运行
+---
+
+### 方式二：从源码运行
 
 #### 1. 准备工作
-- 安装 [Docker](https://www.docker.com/) 与 Docker Compose。
-- 从源码运行需安装 Python 3.11 或更高版本；原生安装包已内置启动器，不需要单独安装 Python。
-- 准备 OKX API Key、Secret Key 和 Passphrase（需要合约交易的读取与下单权限）。
-- 若本机需要代理才能访问 OKX，准备代理地址。容器里访问宿主机代理时使用 `http://host.docker.internal:端口`，例如 `http://host.docker.internal:7897`。留空则直连。
+- 安装 [Docker](https://www.docker.com/) 与 Docker Compose（`docker compose`）。
+- 宿主机安装 Python 3.11 或更高版本（CI 测试环境为 Python 3.13）。
+- 准备 OKX API Key、Secret Key 与 Passphrase（需开启合约读取与交易权限）。
+- 若需代理访问 OKX，容器访问宿主机代理时请填写 `http://host.docker.internal:端口`（例如 `http://host.docker.internal:7897`）；留空表示直连。
 
-#### 2. 首次配置
-在项目根目录运行对应平台的原生启动器：
+#### 2. 首次配置与启动
+在仓库根目录执行对应平台的启动命令：
 
 ```powershell
 # Windows 10/11
@@ -121,91 +154,115 @@ quant_okx_trader/
 ```
 
 ```bash
-# macOS 12+
+# macOS / Linux (使用原生启动器)
 python3 native/launcher.py start
+
+# 或使用 Makefile (Linux / macOS)
+make start
 ```
 
-启动器会自动检查并启动 Docker Desktop。Linux 或已配置 Make 的开发环境仍可使用 `make start`。
-
-如果本机还没有密钥库和 OKX API，启动前会在终端询问一次：
-
-1. 密钥库密码（用来加密 API，请自行保管）；
+首次运行将在终端交互收集一次配置（后续启动自动读取，不会重复询问）：
+1. 密钥库密码（用于加密保存 OKX API 凭据）；
 2. OKX API Key、Secret Key、Passphrase；
-3. 可选的 HTTP 代理。
+3. 可选 HTTP 代理（写入 `OKX_HTTP_PROXY`）。
 
-这些内容写入本机，且被 Git 忽略：
+本机生成的敏感文件及路径均已加入 `.gitignore` / `conf/.gitignore`：
 
-| 内容 | 位置 |
+| 内容 | 存储位置 |
 | :--- | :--- |
-| 密钥库密码、代理 | `.compose.env` |
-| 密码校验 | `conf/.password_verification` |
-| 加密后的 OKX API | `conf/connectors/okx_perpetual.yml` |
+| 密钥库密码、代理与 Profile | `.compose.env` |
+| 密钥库密码校验 | `conf/.password_verification` |
+| 加密后的 OKX API 凭据 | `conf/connectors/okx_perpetual.yml` |
 
-之后再次启动不会重复询问。更换 API 时运行：
+#### 3. 启动自动化流程
+配置完成后，启动器 / `make start` 会自动执行：
+1. 后台拉起 `hummingbot` 容器（`docker-compose.yml` 通过只读卷将本地控制器、因果信号模块与 OKX 连接器修复挂载进官方镜像）；
+2. 运行 `python -m scripts.validate_mean_reversion --config conf_okx_multi.yml` 校验所有控制器配置与参数合法性；
+3. 执行 `hbot start conf_okx_multi.yml --v2-script --replace` 启动多币种策略；
+4. 运行 `scripts/wait_for_bot_ready.py` 轮询各品种 K 线、OKX 账户 WebSocket 与杠杆配置就绪状态。
 
-```powershell
-# Windows
-python native/launcher.py replace-keys
-```
+如需更换已保存的 OKX API 凭据：
 
 ```bash
-# macOS
 python3 native/launcher.py replace-keys
+# 或
+python3 scripts/ensure_setup.py --replace-keys
 ```
 
-#### 3. 启动机器人
-配置完成后，平台启动器会自动完成：
+---
 
-1. 后台启动 Hummingbot 容器；
-2. 校验已启用交易对的控制器配置与参数模型；
-3. 加载并启动多币种策略；
-4. 轮询各品种 K 线与行情连接就绪状态。
+## 常用命令 (Makefile 与原生启动器)
+
+| Makefile 命令 | 原生启动器等价命令 | 说明 |
+| :--- | :--- | :--- |
+| `make start` | `python3 native/launcher.py start` | 首次完成本机配置，拉起容器、校验参数并启动策略，等待数据就绪 |
+| `make stop` | `python3 native/launcher.py stop` | 优雅停止策略（幂等处理，不强行撤销交易所保护单） |
+| `make status` | `python3 native/launcher.py status` | 终端打印各交易对实时信号、持仓与盈亏状态 |
+| `make logs` | `python3 native/launcher.py logs` | 实时跟踪策略容器输出日志 |
+| `make wait-ready` | — | 手动检查各交易对 K 线订阅与 OKX 连接就绪进度（可通过 `READY_TIMEOUT=120` 调整超时） |
+| `make test` | — | 使用 `coverage` 运行完整测试集（需先配置 Hummingbot 完整环境） |
+| `make deploy` / `make down` | — | 启停 Docker Compose 服务 |
+| `make link-cli` | — | 将 `bin/hbot-host` 软链接到 `PATH`，在宿主机直接使用 `hbot` |
+| — | `python3 native/launcher.py replace-keys` | 重新输入并加密覆盖本机 OKX API 凭据 |
 
 ---
 
-## 常用命令 (Makefile)
+## 本地因果回测 (`okx_human_trader.py`)
 
-| 命令 | 描述 |
-| :--- | :--- |
-| `make start` | 首次运行时完成本机配置，然后启动容器、校验参数并启动策略 |
-| `make stop` | 优雅停止策略（不撤销已有交易所保护订单） |
-| `make status` | 终端打印各交易对实时信号、持仓、已实现与未实现盈亏 |
-| `make logs` | 实时跟踪策略容器输出日志 |
-| `make wait-ready` | 检查各交易对 K 线订阅与 OKX 账户 WebSocket 连接进度 |
-| `make test` | 执行本地全套策略单元测试 |
-| `python3 scripts/ensure_setup.py --replace-keys` | 重新输入并覆盖本机 OKX API |
+仓库根目录提供了与实盘核心信号高度对齐的 **无未来函数全真回测引擎**（[`okx_human_trader.py`](okx_human_trader.py) + [`regime_engine.py`](regime_engine.py) + [`chop_strategies.py`](chop_strategies.py)）：
+- 严格遵循第 $i$ 根 5m K 线收盘计算信号、第 $i+1$ 根开盘撮合成交；
+- 默认按实盘摩擦建模：Maker 入场 `0.02%`（零滑点）、主动止损/追踪/时间离场按 Taker `0.05% + 0.02%` 滑点、目标止盈按 Maker `0.02%`、每 8 小时结算资金费率（支持读取历史真实资金费率 CSV）、逐仓强平线校验，并内置单日回撤熔断（`--daily-loss-limit`）、同向未浮盈并发降仓与横截面候选排序（`--signal-ranking`）。
+
+常用回测示例：
+
+```bash
+# 使用预设周期（可选：2years, prev_year, 1year, 6months, last_month）
+python3 okx_human_trader.py --period 1year
+
+# 指定任意 UTC 日期范围（自动从 OKX API 补充本地 data/okx_candles/ 缺口并缓存）
+python3 okx_human_trader.py --start-date 2025-01-01 --end-date 2025-06-30
+
+# 仅使用本地缓存回测、不联网拉取，并关闭某项震荡子引擎进行消融对比
+python3 okx_human_trader.py --period 1year --no-fetch --no-chop-b3
+```
+
+运行完成后将在 `data/` 下生成：
+- 逐笔交易台账：`data/okx_human_trades_log.csv`
+- 完整 Markdown 绩效报告：`data/okx_human_trades_log.md`
+- 净值与回撤四联图：`data/okx_human_trading_performance.png`
 
 ---
 
-## 风控与策略机制
+## 风控与执行保护机制
 
-1. **极端行情过滤**：
-   当价格单边暴涨或暴跌导致 Z-Score 超出 `max_entry_z_score` (3.5) 时，系统判定为趋势行情而非波动回归，自动弃单以防止逆势接飞刀。
-2. **净边际与收益风险比门槛**：
-   开仓挂单前必须满足：
-   $$\text{Expected Edge} \ge \text{Round Trip Cost} (0.12\%) + \text{Min Net Edge} (0.18\%)$$
-   且预期盈利区间与止损风险比 $\ge 0.5$。
-3. **未成交订单超时保护**：
-   挂单超出 `executor_refresh_time`（默认 60 秒）仍未成交时，自动取消并释放额度，根据最新偏离度决定是否重新报价。
+1. **禁止同向叠加与外部仓位保护**：开仓前检查活跃执行器、控制器内部持仓以及交易所账户实时持仓（`connector.account_positions`），存在未完成订单或已有持仓时严格禁止重复开仓；全市场同时最多持有 `max_positions`（默认 3）个标的。
+2. **挂单价差与点差保护**：下单前检查盘口买一/卖一价有效性与实时点差（`max_bid_ask_spread_pct: 0.002`），按交易规则量化价格与数量并确保 Post-Only 挂单不会直接吃单穿盘。
+3. **未成交订单超时刷新**：入场挂单超出 `executor_refresh_time`（`human_swing` 模式默认 `300s`）或信号方向翻转时，自动撤销空单释放额度；已部分成交的仓位不会按空单逻辑误撤。
+4. **震荡策略趋势让位机制**：一旦 `4H + BTC + 全市场广度` 重新确认单边趋势（`regime_dir != 0`），运行中的 `CHOP_MR` 与 `CHOP_B3` 执行器会立即收到平仓指令主动退出。
+5. **Kill Switch 支持**：任一控制器配置 `manual_kill_switch: true` 时，`v2_with_controllers.py` 会停止该控制器并平掉其活跃执行器。
 
 ---
 
 ## 单元测试
 
-项目内置了针对执行策略、边界控制、参数校验和生命周期的测试套件，无需依赖 C++ 编译扩展即可在本地极速运行：
+`test/strategy_unit/` 提供了针对执行策略、因果无未来函数校验、体制引擎、`CHOP_MR / CHOP_B3`、配置边界、原生启动器及生命周期管理的独立单元测试套件，无需编译 C++ / Cython 扩展即可在本地快速运行：
 
 ```bash
 python3 -m pytest -q test/strategy_unit
 ```
-执行结果示例：
+
+当前运行结果：
+
 ```text
-113 passed, 2 warnings
+140 passed, 2 warnings
 ```
+
+> 若需运行 `test/hummingbot/` 下的连接器集成测试（如 `test_okx_stability_fixes.py`），需先安装完整 Hummingbot 环境依赖（例如通过 `make install` 或在 `hummingbot` 容器内执行）。
 
 ---
 
 ## 安全提示
 
-- **API 凭证隔离**：OKX API 经密钥库密码加密后存放在 `conf/connectors/okx_perpetual.yml`。密码和代理在 `.compose.env`。这两处都被 Git 忽略，**不要提交，也不要发给别人**。拿到仓库副本的人没有你的密码和 API，无法直接交易。
-- **本机密码等于启动钥匙**：它保存在本机是为了后续启动不用重复输入。能读取该文件的人可以启动机器人。
-- **实盘前测试**：建议在真实资金介入前，使用小额名义本金进行充分的观察与验证。
+- **API 凭证隔离**：OKX API 经密钥库密码加密后保存在 `conf/connectors/okx_perpetual.yml`，密钥库密码与代理配置保存在 `.compose.env`，两者均被 Git 忽略。**切勿手动提交或泄露这两个文件**。
+- **本机密码等效于启动钥匙**：`.compose.env` 中的 `HBOT_PASSWORD` 用于免交互启动策略容器，请确保本机文件权限安全（`ensure_setup.py` 默认设置为 `0600`）。
+- **实盘前验证**：在调整杠杆、风险比例（`risk_frac`）或启用/关闭子引擎前，建议先通过 `okx_human_trader.py` 回测并与小额名义本金实盘观察验证。

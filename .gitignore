@@ -116,3 +116,6 @@ coverage.xml
 
 # GRVT
 /grvt
+
+# Local GCloud VM deployment notes (not tracked in git)
+/GCLOUD.md
