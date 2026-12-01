@@ -251,23 +251,23 @@ def test_simulation_chop_engines_and_ranking_accounting():
 
     cash_base, trades_base, _ = run_human_trading_simulation(
         period="2years",
-        enable_chop_pair=False,
         enable_chop_mr=False,
+        enable_chop_b3=False,
         signal_ranking="none",
         preloaded_data=(ts, full_data),
     )
     cash_iso, trades_iso, eq_iso = run_human_trading_simulation(
         period="2years",
-        enable_chop_pair=True,
         enable_chop_mr=True,
+        enable_chop_b3=True,
         signal_ranking="none",
         isolate_swing_equity=True,
         preloaded_data=(ts, full_data),
     )
     cash_uni, trades_uni, eq_uni = run_human_trading_simulation(
         period="2years",
-        enable_chop_pair=True,
         enable_chop_mr=True,
+        enable_chop_b3=True,
         signal_ranking="causal_roe",
         isolate_swing_equity=False,
         preloaded_data=(ts, full_data),

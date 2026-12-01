@@ -76,6 +76,18 @@ class MeanReversionSettings(BaseModel):
     chop_mr_leverage: int = Field(default=3, ge=1, le=20)
     chop_mr_time_limit: int = Field(default=28800, ge=300)
 
+    # Funding-rate extremes carry / exhaustion engine (B3: orthogonal single-leg chop short)
+    chop_funding_enabled: bool = False
+    chop_funding_er_max: Decimal = Field(default=Decimal("0.25"), gt=0, le=1)
+    chop_funding_high_fr: Decimal = Field(default=Decimal("0.00015"), ge=0, lt=1)
+    chop_funding_min_abs_fr: Decimal = Field(default=Decimal("0.00008"), ge=0, lt=1)
+    chop_funding_z_thresh: Decimal = Field(default=Decimal("1.4"), gt=0, le=10)
+    chop_funding_tp_pct: Decimal = Field(default=Decimal("0.030"), gt=0, lt=1)
+    chop_funding_sl_mult: Decimal = Field(default=Decimal("4.0"), gt=0)
+    chop_funding_min_stop_pct: Decimal = Field(default=Decimal("0.015"), gt=0, lt=1)
+    chop_funding_max_stop_pct: Decimal = Field(default=Decimal("0.06"), gt=0, lt=1)
+    chop_funding_time_limit: int = Field(default=86400, ge=300)
+
     @model_validator(mode="after")
     def validate_relationships(self):
         if not self.exit_z_score < self.entry_z_score < self.max_entry_z_score:
@@ -84,6 +96,8 @@ class MeanReversionSettings(BaseModel):
             raise ValueError("min_stop_loss must not exceed max_stop_loss")
         if self.chop_mr_min_stop_pct > self.chop_mr_max_stop_pct:
             raise ValueError("chop_mr_min_stop_pct must not exceed chop_mr_max_stop_pct")
+        if self.chop_funding_min_stop_pct > self.chop_funding_max_stop_pct:
+            raise ValueError("chop_funding_min_stop_pct must not exceed chop_funding_max_stop_pct")
         if self.stop_loss_cooldown_time < self.cooldown_time:
             raise ValueError("Stop-loss cooldown must be at least the normal cooldown")
         if self.executor_refresh_time >= self.time_limit:

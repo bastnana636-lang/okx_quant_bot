@@ -55,6 +55,8 @@ class PMMSimpleController(ControllerBase):
         super().__init__(config, *args, **kwargs)
         self._snapshot = None
         self._chop_snapshot = None
+        self._chop_funding_snapshot = None
+        self._funding_hist_cache = None
         self._last_entry_candle = None
         self._cooldown_until = 0.0
         self.market_data_provider.initialize_rate_sources([
@@ -74,7 +76,7 @@ class PMMSimpleController(ControllerBase):
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
                               interval="4h", max_records=72),
             ]
-            if (self.config.require_btc_4h or self.config.chop_mr_enabled) and self.config.trading_pair != "BTC-USDT":
+            if (self.config.require_btc_4h or self.config.chop_mr_enabled or self.config.chop_funding_enabled) and self.config.trading_pair != "BTC-USDT":
                 configs.extend([
                     CandlesConfig(connector=self.config.connector_name, trading_pair="BTC-USDT",
                                   interval="1h", max_records=40),
@@ -345,10 +347,62 @@ class PMMSimpleController(ControllerBase):
                 connector.buy(**order)
             self.logger().info(f"Manual close {self.config.trading_pair} amount={amount}")
 
+    def _get_live_funding_rate_and_z(self, now: float):
+        """Fetch current funding rate from MarketDataProvider and causal 30d z-score from OKX REST cache."""
+        import numpy as np
+
+        fr_val = None
+        try:
+            finfo = self.market_data_provider.get_funding_info(self.config.connector_name, self.config.trading_pair)
+            if finfo is not None and getattr(finfo, "rate", None) is not None:
+                fr_val = float(finfo.rate)
+        except Exception:
+            fr_val = None
+
+        fz_val = 0.0
+        cache = getattr(self, "_funding_hist_cache", None)
+        if cache is None or (now - cache[0]) >= 14400.0:
+            rates = None
+            try:
+                import requests
+
+                inst_id = f"{self.config.trading_pair}-SWAP"
+                resp = requests.get(
+                    "https://www.okx.com/api/v5/public/funding-rate-history",
+                    params={"instId": inst_id, "limit": "90"},
+                    timeout=2.5,
+                )
+                payload = resp.json() if resp.status_code == 200 else {}
+                rows = payload.get("data", []) if payload.get("code") == "0" else []
+                if len(rows) >= 21:
+                    rates = [float(r["fundingRate"]) for r in rows]
+            except Exception:
+                rates = None
+            if rates is not None:
+                self._funding_hist_cache = (now, rates)
+                cache = self._funding_hist_cache
+            elif cache is None:
+                self._funding_hist_cache = (now - 14100.0, [])
+                cache = self._funding_hist_cache
+
+        if fr_val is not None and cache and len(cache[1]) >= 21:
+            arr = np.asarray(cache[1], dtype=np.float64)
+            mu = float(np.mean(arr))
+            sd = float(np.std(arr, ddof=0))
+            fz_val = (fr_val - mu) / max(sd, 1e-8)
+        return fr_val, fz_val
+
     async def update_processed_data(self):
         self._snapshot = None
         self._chop_snapshot = None
-        self.processed_data = {"strategy": self.config.signal_mode, "signal": 0, "chop_mr_signal": 0, "reason": "waiting_for_data"}
+        self._chop_funding_snapshot = None
+        self.processed_data = {
+            "strategy": self.config.signal_mode,
+            "signal": 0,
+            "chop_mr_signal": 0,
+            "chop_funding_signal": 0,
+            "reason": "waiting_for_data",
+        }
         try:
             if not self.market_data_provider.ready:
                 self.processed_data["reason"] = self._data_readiness_reason()
@@ -356,7 +410,11 @@ class PMMSimpleController(ControllerBase):
             mid = Decimal(str(self.market_data_provider.get_price_by_type(
                 self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)))
             if self.config.signal_mode == "human_swing":
-                from controllers.market_making.human_swing import chop_mr_snapshot, human_swing_snapshot
+                from controllers.market_making.human_swing import (
+                    chop_funding_snapshot,
+                    chop_mr_snapshot,
+                    human_swing_snapshot,
+                )
 
                 now = self.market_data_provider.time()
                 min_5m = max(310, int(self.config.chop_mr_window) + 2) if self.config.chop_mr_enabled else 310
@@ -366,7 +424,7 @@ class PMMSimpleController(ControllerBase):
                 c4h = self._get_candle_source(self.config.trading_pair, "4h", 72)
                 shared_btc_4h, shared_breadth = self._get_shared_human_swing_regime(now)
                 btc4h = None
-                if (shared_btc_4h is None and self.config.require_btc_4h) or self.config.chop_mr_enabled:
+                if (shared_btc_4h is None and self.config.require_btc_4h) or self.config.chop_mr_enabled or self.config.chop_funding_enabled:
                     btc4h = (c4h if self.config.trading_pair == "BTC-USDT"
                              else self._get_candle_source("BTC-USDT", "4h", 72))
                 peer_feeds = None if shared_breadth is not None else self._collect_peer_regime_feeds()
@@ -383,9 +441,9 @@ class PMMSimpleController(ControllerBase):
                     "regime_dir": snap.regime_dir, "candle_timestamp": snap.candle_timestamp,
                     "reason": snap.reason,
                 })
+                cache = getattr(self.market_data_provider, "_human_swing_regime_cache", None)
+                shared_btc_state = cache.get("btc_state") if isinstance(cache, dict) else None
                 if self.config.chop_mr_enabled and snap.signal == 0 and snap.regime_dir == 0:
-                    cache = getattr(self.market_data_provider, "_human_swing_regime_cache", None)
-                    shared_btc_state = cache.get("btc_state") if isinstance(cache, dict) else None
                     try:
                         mr_snap = chop_mr_snapshot(
                             c5, c15, c4h, now, mid, self.config,
@@ -402,6 +460,30 @@ class PMMSimpleController(ControllerBase):
                         })
                     except ValueError as mr_err:
                         self.processed_data["chop_mr_reason"] = str(mr_err)
+                if (
+                    self.config.chop_funding_enabled
+                    and snap.signal == 0
+                    and snap.regime_dir == 0
+                    and (self._chop_snapshot is None or not self._chop_snapshot.signal)
+                ):
+                    try:
+                        fr_val, fz_val = self._get_live_funding_rate_and_z(now)
+                        b3_snap = chop_funding_snapshot(
+                            c5, c15, c4h, now, fr_val, fz_val, self.config,
+                            regime_dir=snap.regime_dir,
+                            btc_candles_4h=btc4h,
+                            precomputed_btc_state=shared_btc_state,
+                        )
+                        self._chop_funding_snapshot = b3_snap
+                        self.processed_data.update({
+                            "chop_funding_signal": b3_snap.signal,
+                            "chop_funding_rate": b3_snap.funding_rate,
+                            "chop_funding_z": b3_snap.funding_z,
+                            "chop_funding_reason": b3_snap.reason,
+                            "reason": b3_snap.reason if b3_snap.signal else self.processed_data["reason"],
+                        })
+                    except ValueError as b3_err:
+                        self.processed_data["chop_funding_reason"] = str(b3_err)
                 return
             candles = self.market_data_provider.get_candles_df(
                 connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
@@ -452,6 +534,7 @@ class PMMSimpleController(ControllerBase):
         now = self.market_data_provider.time()
         signal = self.processed_data.get("signal", 0)
         chop_signal = self.processed_data.get("chop_mr_signal", 0)
+        chop_funding_signal = self.processed_data.get("chop_funding_signal", 0)
         regime_dir = self.processed_data.get("regime_dir", 0)
         stops = []
         for executor in self.executors_info:
@@ -459,7 +542,8 @@ class PMMSimpleController(ControllerBase):
                 continue
             level_id = getattr(getattr(executor, "config", None), "level_id", "") or ""
             is_chop_mr = level_id in ("chop_mr_buy", "chop_mr_sell")
-            if is_chop_mr and regime_dir != 0:
+            is_chop_b3 = level_id == "chop_b3_sell"
+            if (is_chop_mr or is_chop_b3) and regime_dir != 0:
                 stops.append(StopExecutorAction(
                     controller_id=self.config.id,
                     executor_id=executor.id,
@@ -470,7 +554,7 @@ class PMMSimpleController(ControllerBase):
             if executor.is_trading or executor.filled_amount_quote > 0:
                 continue
             side = 1 if executor.config.side == TradeType.BUY else -1
-            expected_sig = chop_signal if is_chop_mr else signal
+            expected_sig = chop_funding_signal if is_chop_b3 else (chop_signal if is_chop_mr else signal)
             if expected_sig != side or now - executor.timestamp >= self.config.executor_refresh_time:
                 stops.append(StopExecutorAction(controller_id=self.config.id, executor_id=executor.id))
         return stops
@@ -478,6 +562,8 @@ class PMMSimpleController(ControllerBase):
     def _active_entry_candle_timestamp(self):
         if self._chop_snapshot is not None and self._chop_snapshot.signal:
             return self._chop_snapshot.candle_timestamp
+        if self._chop_funding_snapshot is not None and self._chop_funding_snapshot.signal:
+            return self._chop_funding_snapshot.candle_timestamp
         if self._snapshot is not None:
             return self._snapshot.candle_timestamp
         return None
@@ -795,7 +881,14 @@ class PMMSimpleController(ControllerBase):
             and self._chop_snapshot is not None
             and bool(self._chop_snapshot.signal)
         )
-        if not swing_sig and not use_chop_mr:
+        use_chop_b3 = (
+            swing_sig == 0
+            and not use_chop_mr
+            and bool(self.config.chop_funding_enabled)
+            and self._chop_funding_snapshot is not None
+            and bool(self._chop_funding_snapshot.signal)
+        )
+        if not swing_sig and not use_chop_mr and not use_chop_b3:
             return []
         if not self._can_enter():
             return []
@@ -804,7 +897,11 @@ class PMMSimpleController(ControllerBase):
         config = self.config
         provider = self.market_data_provider
         connector = provider.get_connector(config.connector_name)
-        is_buy = (swing_sig == 1) if swing_sig else (self._chop_snapshot.signal == 1)
+        is_buy = (
+            (swing_sig == 1)
+            if swing_sig
+            else ((self._chop_snapshot.signal == 1) if use_chop_mr else (self._chop_funding_snapshot.signal == 1))
+        )
         if is_buy is False and config.long_only:
             return []
 
@@ -853,6 +950,25 @@ class PMMSimpleController(ControllerBase):
                 candle_ts = self._chop_snapshot.candle_timestamp
                 reason_tag = "chop_mr_entry_submitted"
                 extra_info = {"chop_mr_z": self._chop_snapshot.z_score}
+            elif use_chop_b3:
+                stop_pct = self._chop_funding_snapshot.stop_pct
+                tp_pct = self._chop_funding_snapshot.take_profit_pct
+                notional = chop_mr_notional(
+                    cap=config.total_amount_quote,
+                    equity=effective_equity,
+                    chop_leverage=config.chop_mr_leverage,
+                    margin_ratio=config.chop_mr_margin_ratio,
+                    max_margin_cap=config.chop_mr_max_margin_cap,
+                )
+                trailing = None
+                time_limit = config.chop_funding_time_limit
+                level_id = "chop_b3_sell"
+                candle_ts = self._chop_funding_snapshot.candle_timestamp
+                reason_tag = "chop_funding_entry_submitted"
+                extra_info = {
+                    "chop_funding_rate": self._chop_funding_snapshot.funding_rate,
+                    "chop_funding_z": self._chop_funding_snapshot.funding_z,
+                }
             else:
                 stop_pct = self._snapshot.stop_pct
                 tp_pct = config.swing_tp_pct

@@ -523,3 +523,105 @@ def chop_mr_notional(
         return Decimal("0")
     max_margin = min(equity * margin_ratio, max_margin_cap)
     return min(cap, max_margin * Decimal(chop_leverage))
+
+
+@dataclass(frozen=True)
+class ChopFundingSnapshot:
+    candle_timestamp: float
+    signal: int  # -1 SHORT positive funding exhaustion, 0 NONE
+    stop_pct: Decimal
+    take_profit_pct: Decimal
+    funding_rate: Decimal
+    funding_z: Decimal
+    ema144: Decimal
+    rsi9: Decimal
+    atr15: Decimal
+    er4h: Decimal
+    regime_dir: int
+    reason: str
+
+
+def chop_funding_snapshot(
+    candles_5m: CandleSource,
+    candles_15m: CandleSource,
+    candles_4h: CandleSource,
+    now: float,
+    funding_rate: Optional[float],
+    funding_z: float,
+    settings,
+    *,
+    regime_dir: int = 0,
+    btc_candles_4h: Optional[CandleSource] = None,
+    precomputed_btc_state: Optional[Tuple[bool, bool, float]] = None,
+) -> ChopFundingSnapshot:
+    """Compute causal B3 funding-rate extremes exhaustion signal in non-trending chop."""
+    ts5, o5, _, _, c5 = _extract_completed_ohlcv(candles_5m, 300, now, 160)
+    last_ts = float(ts5[-1])
+    atr_len = int(getattr(settings, "atr_length", 14))
+    _, _, h15, l15, c15 = _extract_completed_ohlcv(candles_15m, 900, now, atr_len + 1)
+    _, _, _, _, c4 = _extract_completed_ohlcv(candles_4h, 14400, now, 52)
+
+    atr15 = _wilder_atr_last_arr(h15, l15, c15, atr_len)
+    _, _, _, er4h_18 = _four_hour_structure_arr(c4)
+
+    if precomputed_btc_state is not None:
+        btc_bull, btc_bear, _ = precomputed_btc_state
+    elif btc_candles_4h is not None:
+        btc_bull, btc_bear, _ = compute_btc_4h_state(btc_candles_4h, now)
+    else:
+        btc_bull, btc_bear, _, _ = _four_hour_structure_arr(c4)
+
+    ema144_val = float(_ewm_values(c5, 2.0 / 145.0)[-1])
+    rsi9_val = _wilder_rsi_last_arr(c5, period=9)
+    c_last = float(c5[-1])
+    o_last = float(o5[-1])
+    entry_ref = c_last if c_last > 0 else 1.0
+
+    er_max = float(getattr(settings, "chop_funding_er_max", Decimal("0.25")))
+    high_fr = float(getattr(settings, "chop_funding_high_fr", Decimal("0.00015")))
+    min_abs_fr = float(getattr(settings, "chop_funding_min_abs_fr", Decimal("0.00008")))
+    z_thresh = float(getattr(settings, "chop_funding_z_thresh", Decimal("1.4")))
+    tp_pct = float(getattr(settings, "chop_funding_tp_pct", Decimal("0.030")))
+    sl_mult = float(getattr(settings, "chop_funding_sl_mult", Decimal("4.0")))
+    min_stop = float(getattr(settings, "chop_funding_min_stop_pct", Decimal("0.015")))
+    max_stop = float(getattr(settings, "chop_funding_max_stop_pct", Decimal("0.06")))
+    raw_stop_pct = max(min_stop, (sl_mult * atr15) / entry_ref)
+
+    fr_val = float(funding_rate) if (funding_rate is not None and np.isfinite(float(funding_rate))) else float("nan")
+    fz_val = float(funding_z) if np.isfinite(float(funding_z)) else 0.0
+
+    signal = 0
+    reason = "chop_funding_no_signal"
+    if regime_dir != 0:
+        reason = "chop_funding_blocked_swing_regime"
+    elif btc_bull or btc_bear:
+        reason = "chop_funding_blocked_btc_trend"
+    elif er4h_18 >= er_max:
+        reason = "chop_funding_blocked_er4h"
+    elif not np.isfinite(fr_val):
+        reason = "chop_funding_unavailable"
+    elif raw_stop_pct > max_stop:
+        reason = "chop_funding_stop_too_wide"
+    elif (
+        (fr_val >= high_fr or (fr_val >= min_abs_fr and fz_val >= z_thresh))
+        and c_last > ema144_val
+        and rsi9_val >= 58.0
+        and c_last < o_last
+    ):
+        signal = -1
+        reason = "chop_funding_short_exhaustion"
+
+    return ChopFundingSnapshot(
+        candle_timestamp=last_ts,
+        signal=signal,
+        stop_pct=Decimal(f"{min(max_stop, raw_stop_pct):.6f}"),
+        take_profit_pct=Decimal(f"{tp_pct:.6f}"),
+        funding_rate=Decimal(f"{(fr_val if np.isfinite(fr_val) else 0.0):.8f}"),
+        funding_z=Decimal(f"{fz_val:.4f}"),
+        ema144=Decimal(f"{ema144_val:.8f}"),
+        rsi9=Decimal(f"{rsi9_val:.2f}"),
+        atr15=Decimal(f"{atr15:.8f}"),
+        er4h=Decimal(f"{er4h_18:.4f}"),
+        regime_dir=regime_dir,
+        reason=reason,
+    )
