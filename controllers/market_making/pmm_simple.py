@@ -90,13 +90,6 @@ class PMMSimpleController(ControllerBase):
         )]
 
     async def control_task(self):
-        # A dashboard close is handled even when the candle feed is down.
-        close_actions = self.manual_close_actions()
-        if close_actions is not None:
-            if close_actions:
-                await self.send_actions(close_actions)
-            return
-
         # A cash target would flatten a trend early. Momentum / human_swing exit via barriers/trail.
         fixed_tp_actions = (
             None if self.config.signal_mode in ("momentum", "human_swing")
@@ -114,45 +107,6 @@ class PMMSimpleController(ControllerBase):
             actions = self.determine_executor_actions()
             if actions:
                 await self.send_actions(actions)
-
-    def _close_request_path(self):
-        import os
-        import re
-        from pathlib import Path
-
-        controller_id = str(self.config.id)
-        if not re.fullmatch(r"[A-Za-z0-9_]+", controller_id):
-            return None
-        root = Path(os.environ.get("OKX_TRADER_ROOT") or Path.cwd())
-        return root / "data" / "dashboard" / "close_requests" / controller_id
-
-    def manual_close_actions(self):
-        """Consume one dashboard close request and flatten this controller."""
-        path = self._close_request_path()
-        if path is None or not path.is_file():
-            return None
-        try:
-            path.unlink()
-        except OSError:
-            return None
-        self.processed_data["reason"] = "manual_close"
-        now = self.market_data_provider.time()
-        self._cooldown_until = max(self._cooldown_until, now + float(self.config.cooldown_time))
-        actions = []
-        owns_position = False
-        for executor in self.executors_info:
-            if not executor.is_done:
-                owns_position = True
-            if executor.is_active:
-                actions.append(StopExecutorAction(
-                    controller_id=self.config.id,
-                    executor_id=executor.id,
-                    keep_position=False,
-                ))
-        # An active executor market-closes its own fill. A second order would reverse it.
-        if not owns_position:
-            self._market_close_exchange_position()
-        return actions
 
     def get_current_unrealized_pnl(self) -> Decimal:
         """Get current unrealized PnL matching the UNREALIZED (USDT) column in PERFORMANCE MATRIX."""
@@ -317,35 +271,6 @@ class PMMSimpleController(ControllerBase):
             else:
                 connector.buy(**order)
             self.logger().info(f"Limit close {self.config.trading_pair} amount={amount} price={close_price} target={target_quote}")
-
-    def _market_close_exchange_position(self):
-        from decimal import Decimal
-
-        from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType
-
-        connector = self.market_data_provider.get_connector(self.config.connector_name)
-        price = Decimal(str(self.market_data_provider.get_price_by_type(
-            self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)))
-        rules = self.market_data_provider.get_trading_rules(self.config.connector_name, self.config.trading_pair)
-        min_notional = max(rules.min_notional_size, getattr(rules, "min_order_value", Decimal("0")))
-        for position in connector.account_positions.values():
-            if position.trading_pair != self.config.trading_pair or position.amount == 0:
-                continue
-            amount = self.market_data_provider.quantize_order_amount(
-                self.config.connector_name, self.config.trading_pair, abs(Decimal(str(position.amount))))
-            if amount <= 0 or amount < rules.min_order_size or amount * price < min_notional:
-                self.processed_data["reason"] = "manual_close_below_minimum"
-                continue
-            order = dict(
-                trading_pair=self.config.trading_pair, amount=amount,
-                order_type=OrderType.MARKET, price=Decimal("NaN"),
-                position_action=PositionAction.OPEN,
-            )
-            if position.amount > 0:
-                connector.sell(**order)
-            else:
-                connector.buy(**order)
-            self.logger().info(f"Manual close {self.config.trading_pair} amount={amount}")
 
     def _get_live_funding_rate_and_z(self, now: float):
         """Fetch current funding rate from MarketDataProvider and causal 30d z-score from OKX REST cache."""

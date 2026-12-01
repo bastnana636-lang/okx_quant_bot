@@ -57,8 +57,6 @@ jobs:
             --workpath build/windows/pyinstaller-work `
             --specpath build/windows `
             --hidden-import scripts.ensure_setup `
-            --hidden-import dashboard.dashboard `
-            --hidden-import dashboard.strategy_config `
             native/launcher.py
       - name: Stage packaged project
         shell: pwsh

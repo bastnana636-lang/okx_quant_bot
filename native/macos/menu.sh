@@ -6,7 +6,7 @@ while true; do
   clear
   echo "OKX Quant Trader"
   echo "================"
-  echo "1) 启动机器人和 Dashboard"
+  echo "1) 启动机器人"
   echo "2) 停止机器人"
   echo "3) 查看状态"
   echo "4) 查看实时日志"

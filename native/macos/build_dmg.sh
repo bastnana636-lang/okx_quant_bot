@@ -22,8 +22,6 @@ python3 -m PyInstaller --clean --noconfirm --onefile --console \
   --workpath "${BUILD_ROOT}/pyinstaller-work" \
   --specpath "${BUILD_ROOT}" \
   --hidden-import scripts.ensure_setup \
-  --hidden-import dashboard.dashboard \
-  --hidden-import dashboard.strategy_config \
   "${ROOT}/native/launcher.py"
 
 cat > "${CONTENTS}/MacOS/OKX Quant Trader" <<'EOF'

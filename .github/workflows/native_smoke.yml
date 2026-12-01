@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths:
       - "native/**"
-      - "dashboard/**"
       - "scripts/ensure_setup.py"
       - "docker-compose.yml"
       - "start.cmd"
@@ -15,7 +14,6 @@ on:
     branches: [main]
     paths:
       - "native/**"
-      - "dashboard/**"
       - "scripts/ensure_setup.py"
       - "docker-compose.yml"
       - "start.cmd"
@@ -39,6 +37,6 @@ jobs:
       - name: Install test runner
         run: python -m pip install pytest
       - name: Compile launcher sources
-        run: python -m py_compile native/launcher.py dashboard/dashboard.py scripts/ensure_setup.py
+        run: python -m py_compile native/launcher.py scripts/ensure_setup.py
       - name: Run launcher tests
         run: python -m pytest -q test/strategy_unit/test_native_launcher.py

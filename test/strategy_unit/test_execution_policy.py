@@ -371,38 +371,6 @@ def test_momentum_entry_is_a_market_buy_without_a_cash_target(policy):
     assert actions[0].executor_config.amount == D('0.820')
 
 
-def test_dashboard_close_stops_the_open_executor(controller, tmp_path, monkeypatch):
-    monkeypatch.setenv("OKX_TRADER_ROOT", str(tmp_path))
-    request = tmp_path / "data" / "dashboard" / "close_requests" / "test"
-    request.parent.mkdir(parents=True)
-    request.write_text("1\n")
-    controller.executors_info = [position(
-        id="live", is_active=True, is_done=False, is_trading=True, filled_amount_quote=D("10"),
-    )]
-    actions = controller.manual_close_actions()
-    assert len(actions) == 1
-    assert actions[0].executor_id == "live"
-    assert actions[0].keep_position is False
-    assert not request.exists()
-    connector = controller.market_data_provider.get_connector.return_value
-    connector.buy.assert_not_called()
-    connector.sell.assert_not_called()
-    assert controller.determine_executor_actions() == []
-
-
-def test_dashboard_close_market_flattens_an_untracked_short(controller, tmp_path, monkeypatch):
-    monkeypatch.setenv("OKX_TRADER_ROOT", str(tmp_path))
-    request = tmp_path / "data" / "dashboard" / "close_requests" / "test"
-    request.parent.mkdir(parents=True)
-    request.write_text("1\n")
-    connector = controller.market_data_provider.get_connector.return_value
-    connector.account_positions = {"btc": SimpleNamespace(trading_pair="BTC-USDT", amount=D("-1.25"))}
-    assert controller.manual_close_actions() == []
-    connector.buy.assert_called_once()
-    assert connector.buy.call_args.kwargs["amount"] == D("1.250")
-    connector.sell.assert_not_called()
-
-
 def test_unfilled_order_timeout_allows_requote_without_full_cooldown(controller, policy):
     now = controller.market_data_provider.time()
     actions = controller.create_actions_proposal()

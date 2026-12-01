@@ -48,8 +48,6 @@ portfolio_value.csv
 /data
 /logs
 debug.log
-dashboard/*.pid
-dashboard/*.log
 /installation/docker-commands/hummingbot_files
 
 # Distribution files

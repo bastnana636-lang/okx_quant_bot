@@ -1,6 +1,6 @@
 # OKX 多币种永续合约均值回归量化机器人
 
-基于 **Hummingbot V2 控制器框架** 构建的高效、低延迟 OKX 永续合约多币种统计套利与均值回归量化交易系统。具备多层级风控、现金止盈、动态 ATR 止损、单向独立仓位管理以及零依赖的轻量级实时 Web 监控看板。
+基于 **Hummingbot V2 控制器框架** 构建的高效、低延迟 OKX 永续合约多币种统计套利与均值回归量化交易系统。具备多层级风控、现金止盈、动态 ATR 止损及单向独立仓位管理。
 
 ---
 
@@ -10,7 +10,6 @@
 - [支持交易对与参数](#支持交易对与参数)
 - [快速开始](#快速开始)
 - [常用命令 (Makefile)](#常用命令-makefile)
-- [实时监控面板 (Dashboard)](#实时监控面板-dashboard)
 - [风控与策略机制](#风控与策略机制)
 - [单元测试](#单元测试)
 - [安全提示](#安全提示)
@@ -29,9 +28,6 @@
   - **自适应 ATR 动态止损**：动态结合 ATR 与固定比例下限/上限（`0.6% ~ 2.0%`）。
   - **固定现金止盈 (Cash TP)**：支持逐笔达到目标利润额（如 `0.75 USDT`）即刻锁定利润。
   - **非对称冷静期**：止损后冷却 15 分钟，常规交易后冷却 5 分钟，避免震荡损耗。
-- **轻量独立实时监控看板**：
-  - 原生 Python 标准库开发，零第三方依赖。
-  - 毫秒级展示各币种实时 Z-Score、信号状态、多空仓位、活跃挂单、收益及滚动日志。
 
 ---
 
@@ -47,10 +43,9 @@ quant_okx_trader/
 │   ├── .gitignore             # 保护 API Key 和加密验证凭据
 │   ├── conf_client.yml        # 客户端基础参数
 │   ├── conf_fee_overrides.yml # 费率覆盖
-│   ├── controllers/           # 10 组交易对控制器配置
+│   ├── controllers/           # 交易对控制器配置
 │   └── scripts/               # 启动脚本编排 (conf_okx_multi.yml)
-├── controllers/               # 核心策略控制器 (mean_reversion.py, pmm_simple.py)
-├── dashboard/                 # 实时 Web 监控看板服务 (dashboard.py, README.md)
+├── controllers/               # 核心策略控制器 (mean_reversion.py, human_swing.py, pmm_simple.py)
 ├── data/                      # 运行时数据 (status.json 状态快照, sqlite 数据库)
 ├── hummingbot/                # Hummingbot 核心引擎与 OKX 永续合约连接器
 ├── logs/                      # 策略运行日志
@@ -85,7 +80,7 @@ quant_okx_trader/
 | **OKB-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
 | **ADA-USDT** | 78.75 | 3x | 2.0 ~ 3.5 | 0.4 | 0.75 USDT | 1.5x |
 
-> 参数模板统一归档于 `strategy_configs/okx_mean_reversion/`。实盘参数以 `conf/controllers/` 为准，可在监控面板的 **CONFIG** 页修改；保存后需要重启策略才会生效。
+> 参数模板统一归档于 `strategy_configs/okx_mean_reversion/`。实盘参数以 `conf/controllers/` 为准，修改后需要重启策略才会生效。
 
 ---
 
@@ -98,7 +93,7 @@ quant_okx_trader/
 - **macOS 12+（Intel / Apple Silicon）**：`OKX-Quant-Trader-*-macOS-Universal.dmg`，打开后把应用拖入“应用程序”，再启动 `OKX Quant Trader`。
 - **Windows 10/11 x64**：`OKX-Quant-Trader-*-Windows-x64-Setup.exe`，安装后从桌面或开始菜单启动。
 
-安装包会提供系统原生入口，自动执行首次配置、启动策略并打开 Dashboard。交易引擎仍运行在 Linux 容器中，因此两个平台都需要先安装并启动 [Docker Desktop](https://www.docker.com/products/docker-desktop/)；Windows 必须使用 Linux containers 模式，不再需要手动安装 Make、Bash、WSL 或 Python。
+安装包会提供系统原生入口，自动执行首次配置并启动策略。交易引擎仍运行在 Linux 容器中，因此两个平台都需要先安装并启动 [Docker Desktop](https://www.docker.com/products/docker-desktop/)；Windows 必须使用 Linux containers 模式，不再需要手动安装 Make、Bash、WSL 或 Python。
 
 当前安装包未使用 Apple Developer ID 或 Windows Authenticode 证书签名。macOS 首次打开时可在 Finder 中右键应用并选择“打开”；Windows 若显示 SmartScreen，请核对下载来源为本仓库 Release 后选择继续运行。
 
@@ -164,8 +159,7 @@ python3 native/launcher.py replace-keys
 1. 后台启动 Hummingbot 容器；
 2. 校验已启用交易对的控制器配置与参数模型；
 3. 加载并启动多币种策略；
-4. 轮询各品种 K 线与行情连接就绪状态；
-5. 自动启动 Web 监控面板并在浏览器打开。
+4. 轮询各品种 K 线与行情连接就绪状态。
 
 ---
 
@@ -173,45 +167,13 @@ python3 native/launcher.py replace-keys
 
 | 命令 | 描述 |
 | :--- | :--- |
-| `make start` | 首次运行时完成本机配置，然后启动容器、校验参数、启动策略并打开监控面板 |
+| `make start` | 首次运行时完成本机配置，然后启动容器、校验参数并启动策略 |
 | `make stop` | 优雅停止策略（不撤销已有交易所保护订单） |
 | `make status` | 终端打印各交易对实时信号、持仓、已实现与未实现盈亏 |
 | `make logs` | 实时跟踪策略容器输出日志 |
 | `make wait-ready` | 检查各交易对 K 线订阅与 OKX 账户 WebSocket 连接进度 |
-| `make dashboard` | 单独启动本地 Web 监控面板（默认端口 `8888`） |
-| `make stop-dashboard` | 停止本地 Web 监控面板服务 |
 | `make test` | 执行本地全套策略单元测试 |
 | `python3 scripts/ensure_setup.py --replace-keys` | 重新输入并覆盖本机 OKX API |
-
----
-
-## 实时监控面板 (Dashboard)
-
-- **访问地址**：[http://127.0.0.1:8888](http://127.0.0.1:8888)
-- **页面**：顶栏有三个入口，**DASHBOARD**、**MARKETS**、**CONFIG**。
-- **技术实现**：基于 Python 标准库 `http.server`。监控页用纯前端局部更新，每 3 秒轮询一次。
-
-### DASHBOARD
-
-1. **资产概览**：实盘 USDT 可用余额、运行时长、全球累计 PnL、整体收益率。
-2. **信号与绩效监控表**：各品种当前实时 Z-Score、信号建议方向（BUY/SELL）、当前阶段状态、累计交易量。
-3. **实时持仓与活跃挂单**：合约开仓价、标记价、未实现盈亏、挂单持续时间。
-4. **执行历史跟踪**：显示最近执行器的平仓原因（TAKE_PROFIT / STOP_LOSS / EARLY_STOP）。
-5. **实盘日志流**：展示最新关键日志，智能高亮 WARNING 与 ERROR。
-
-### MARKETS
-
-只展示当前策略交易对的 OKX 永续公开行情：最新价、24 小时涨跌、买卖价、点差和成交额。
-
-### CONFIG
-
-用来修改实盘参数，写入 `conf/controllers/` 里当前启用的控制器：
-
-- **杠杆**：默认 3，允许 1 到 5。可以用「应用到全部币种」，也可以按币种单独填写。
-- **开单金额**：每个币种的单笔最大名义本金（USDT）。
-- **现金止盈**，以及 Z-Score、止损、冷静期等策略参数。策略参数保存后对全部已启用币种统一生效。
-
-正在运行的策略不会热加载这些文件。保存后执行 `make stop && make start` 才会用上新参数。CONFIG 页不显示、也不修改 API 密钥。
 
 ---
 

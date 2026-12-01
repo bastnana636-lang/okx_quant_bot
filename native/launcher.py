@@ -6,12 +6,9 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
-import signal
-import socket
 import subprocess
 import sys
 import time
-import webbrowser
 from pathlib import Path
 
 APP_NAME = "OKX Quant Trader"
@@ -183,76 +180,8 @@ def load_environment(root: Path) -> dict[str, str]:
     return ensure()
 
 
-def port_open(port: int = 8888) -> bool:
-    with socket.socket() as sock:
-        sock.settimeout(0.3)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
-
-
-def _launcher_command(command: str) -> list[str]:
-    if is_frozen():
-        return [sys.executable, command]
-    return [sys.executable, str(Path(__file__).resolve()), command]
-
-
-def start_dashboard(root: Path) -> None:
-    if port_open():
-        print("Dashboard 已在运行：http://127.0.0.1:8888", flush=True)
-        if os.environ.get("OKX_TRADER_NO_BROWSER") != "1":
-            webbrowser.open("http://127.0.0.1:8888")
-        return
-    log_path = root / "dashboard" / "dashboard.log"
-    pid_path = root / "dashboard" / "dashboard.pid"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_handle = log_path.open("a", encoding="utf-8")
-    child_env = os.environ.copy()
-    # A detached Windows process otherwise inherits the active OEM/GBK encoding.
-    # The dashboard prints Unicode status markers during startup, so force UTF-8.
-    child_env["PYTHONIOENCODING"] = "utf-8"
-    kwargs: dict = {"cwd": root, "stdout": log_handle, "stderr": subprocess.STDOUT,
-                    "stdin": subprocess.DEVNULL, "env": child_env}
-    if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-    else:
-        kwargs["start_new_session"] = True
-    process = subprocess.Popen(_launcher_command("dashboard"), **kwargs)
-    log_handle.close()
-    pid_path.write_text(str(process.pid), encoding="utf-8")
-    for _ in range(30):
-        if port_open():
-            break
-        if process.poll() is not None:
-            raise LauncherError(f"Dashboard 启动失败，请查看 {log_path}")
-        time.sleep(0.2)
-    else:
-        raise LauncherError(f"Dashboard 启动超时，请查看 {log_path}")
-    print("Dashboard 已启动：http://127.0.0.1:8888", flush=True)
-    if os.environ.get("OKX_TRADER_NO_BROWSER") != "1":
-        webbrowser.open("http://127.0.0.1:8888")
-
-
-def stop_dashboard(root: Path) -> None:
-    pid_path = root / "dashboard" / "dashboard.pid"
-    if not pid_path.is_file():
-        return
-    try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        else:
-            os.kill(pid, signal.SIGTERM)
-    except (OSError, ValueError):
-        pass
-    pid_path.unlink(missing_ok=True)
-
-
 def start_bot() -> int:
     root = prepare()
-    # Keep the local control surface available while Docker starts and while the
-    # strategy warms up.  Previously any Docker/readiness failure prevented the
-    # dashboard from being started at all.
-    start_dashboard(root)
     docker = ensure_docker()
     env = load_environment(root)
     password = env.get("HBOT_PASSWORD", "")
@@ -281,7 +210,6 @@ def stop_bot() -> int:
         stopped = run([docker, "exec", "hummingbot", "hbot", "stop"], root, check=False)
         if stopped.returncode not in (0, 2, 3):
             raise LauncherError("机器人停止失败，请检查 Docker Desktop。")
-    stop_dashboard(root)
     print("OKX Quant Trader 已停止。", flush=True)
     return 0
 
@@ -308,17 +236,10 @@ def replace_keys() -> int:
     return 0
 
 
-def dashboard_server() -> int:
-    prepare()
-    from dashboard.dashboard import main as dashboard_main
-    dashboard_main()
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="okx-quant-trader")
     parser.add_argument("command", nargs="?", default="start",
-                        choices=("start", "stop", "status", "logs", "replace-keys", "dashboard"))
+                        choices=("start", "stop", "status", "logs", "replace-keys"))
     args = parser.parse_args(argv)
     commands = {
         "start": start_bot,
@@ -326,7 +247,6 @@ def main(argv: list[str] | None = None) -> int:
         "status": status_bot,
         "logs": logs_bot,
         "replace-keys": replace_keys,
-        "dashboard": dashboard_server,
     }
     try:
         return commands[args.command]()
