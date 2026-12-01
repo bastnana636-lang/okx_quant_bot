@@ -54,6 +54,7 @@ class PMMSimpleController(ControllerBase):
     def __init__(self, config: PMMSimpleConfig, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
         self._snapshot = None
+        self._chop_snapshot = None
         self._last_entry_candle = None
         self._cooldown_until = 0.0
         self.market_data_provider.initialize_rate_sources([
@@ -62,9 +63,10 @@ class PMMSimpleController(ControllerBase):
 
     def get_candles_config(self):
         if self.config.signal_mode == "human_swing":
+            min_5m = max(310, int(self.config.chop_mr_window) + 2) if self.config.chop_mr_enabled else 310
             configs = [
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
-                              interval="5m", max_records=310),
+                              interval="5m", max_records=min_5m),
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
                               interval="15m", max_records=max(self.config.atr_length + 10, 32)),
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
@@ -72,7 +74,7 @@ class PMMSimpleController(ControllerBase):
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
                               interval="4h", max_records=72),
             ]
-            if self.config.require_btc_4h and self.config.trading_pair != "BTC-USDT":
+            if (self.config.require_btc_4h or self.config.chop_mr_enabled) and self.config.trading_pair != "BTC-USDT":
                 configs.extend([
                     CandlesConfig(connector=self.config.connector_name, trading_pair="BTC-USDT",
                                   interval="1h", max_records=40),
@@ -345,7 +347,8 @@ class PMMSimpleController(ControllerBase):
 
     async def update_processed_data(self):
         self._snapshot = None
-        self.processed_data = {"strategy": self.config.signal_mode, "signal": 0, "reason": "waiting_for_data"}
+        self._chop_snapshot = None
+        self.processed_data = {"strategy": self.config.signal_mode, "signal": 0, "chop_mr_signal": 0, "reason": "waiting_for_data"}
         try:
             if not self.market_data_provider.ready:
                 self.processed_data["reason"] = self._data_readiness_reason()
@@ -353,30 +356,25 @@ class PMMSimpleController(ControllerBase):
             mid = Decimal(str(self.market_data_provider.get_price_by_type(
                 self.config.connector_name, self.config.trading_pair, PriceType.MidPrice)))
             if self.config.signal_mode == "human_swing":
-                from controllers.market_making.human_swing import human_swing_snapshot
+                from controllers.market_making.human_swing import chop_mr_snapshot, human_swing_snapshot
 
-                c5 = self.market_data_provider.get_candles_df(
-                    connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
-                    interval="5m", max_records=310)
-                c15 = self.market_data_provider.get_candles_df(
-                    connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
-                    interval="15m", max_records=max(self.config.atr_length + 10, 32))
-                c1h = self.market_data_provider.get_candles_df(
-                    connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
-                    interval="1h", max_records=40)
-                c4h = self.market_data_provider.get_candles_df(
-                    connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
-                    interval="4h", max_records=72)
+                now = self.market_data_provider.time()
+                min_5m = max(310, int(self.config.chop_mr_window) + 2) if self.config.chop_mr_enabled else 310
+                c5 = self._get_candle_source(self.config.trading_pair, "5m", min_5m)
+                c15 = self._get_candle_source(self.config.trading_pair, "15m", max(self.config.atr_length + 10, 32))
+                c1h = self._get_candle_source(self.config.trading_pair, "1h", 40)
+                c4h = self._get_candle_source(self.config.trading_pair, "4h", 72)
+                shared_btc_4h, shared_breadth = self._get_shared_human_swing_regime(now)
                 btc4h = None
-                if self.config.require_btc_4h:
+                if (shared_btc_4h is None and self.config.require_btc_4h) or self.config.chop_mr_enabled:
                     btc4h = (c4h if self.config.trading_pair == "BTC-USDT"
-                             else self.market_data_provider.get_candles_df(
-                                 connector_name=self.config.connector_name, trading_pair="BTC-USDT",
-                                 interval="4h", max_records=72))
-                peer_feeds = self._collect_peer_regime_feeds()
+                             else self._get_candle_source("BTC-USDT", "4h", 72))
+                peer_feeds = None if shared_breadth is not None else self._collect_peer_regime_feeds()
                 self._snapshot = human_swing_snapshot(
-                    c5, c15, c1h, c4h, self.market_data_provider.time(), mid, self.config,
-                    btc_candles_4h=btc4h, peer_feeds=peer_feeds,
+                    c5, c15, c1h, c4h, now, mid, self.config,
+                    btc_candles_4h=btc4h if self.config.require_btc_4h else None,
+                    peer_feeds=peer_feeds,
+                    precomputed_btc_4h=shared_btc_4h, precomputed_breadth=shared_breadth,
                 )
                 snap = self._snapshot
                 self.processed_data.update({
@@ -385,6 +383,25 @@ class PMMSimpleController(ControllerBase):
                     "regime_dir": snap.regime_dir, "candle_timestamp": snap.candle_timestamp,
                     "reason": snap.reason,
                 })
+                if self.config.chop_mr_enabled and snap.signal == 0 and snap.regime_dir == 0:
+                    cache = getattr(self.market_data_provider, "_human_swing_regime_cache", None)
+                    shared_btc_state = cache.get("btc_state") if isinstance(cache, dict) else None
+                    try:
+                        mr_snap = chop_mr_snapshot(
+                            c5, c15, c4h, now, mid, self.config,
+                            regime_dir=snap.regime_dir,
+                            btc_candles_4h=btc4h,
+                            precomputed_btc_state=shared_btc_state,
+                        )
+                        self._chop_snapshot = mr_snap
+                        self.processed_data.update({
+                            "chop_mr_signal": mr_snap.signal,
+                            "chop_mr_z": mr_snap.z_score,
+                            "chop_mr_reason": mr_snap.reason,
+                            "reason": mr_snap.reason if mr_snap.signal else snap.reason,
+                        })
+                    except ValueError as mr_err:
+                        self.processed_data["chop_mr_reason"] = str(mr_err)
                 return
             candles = self.market_data_provider.get_candles_df(
                 connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
@@ -434,20 +451,40 @@ class PMMSimpleController(ControllerBase):
     def stop_actions_proposal(self):
         now = self.market_data_provider.time()
         signal = self.processed_data.get("signal", 0)
+        chop_signal = self.processed_data.get("chop_mr_signal", 0)
+        regime_dir = self.processed_data.get("regime_dir", 0)
         stops = []
         for executor in self.executors_info:
             if not executor.is_active:
+                continue
+            level_id = getattr(getattr(executor, "config", None), "level_id", "") or ""
+            is_chop_mr = level_id in ("chop_mr_buy", "chop_mr_sell")
+            if is_chop_mr and regime_dir != 0:
+                stops.append(StopExecutorAction(
+                    controller_id=self.config.id,
+                    executor_id=executor.id,
+                    keep_position=False,
+                ))
                 continue
             # Do not cancel partially filled exposure as if it were an empty order.
             if executor.is_trading or executor.filled_amount_quote > 0:
                 continue
             side = 1 if executor.config.side == TradeType.BUY else -1
-            if signal != side or now - executor.timestamp >= self.config.executor_refresh_time:
+            expected_sig = chop_signal if is_chop_mr else signal
+            if expected_sig != side or now - executor.timestamp >= self.config.executor_refresh_time:
                 stops.append(StopExecutorAction(controller_id=self.config.id, executor_id=executor.id))
         return stops
 
+    def _active_entry_candle_timestamp(self):
+        if self._chop_snapshot is not None and self._chop_snapshot.signal:
+            return self._chop_snapshot.candle_timestamp
+        if self._snapshot is not None:
+            return self._snapshot.candle_timestamp
+        return None
+
     def _can_enter(self):
         now = self.market_data_provider.time()
+        active_candle_ts = self._active_entry_candle_timestamp()
         for executor in self.executors_info:
             # A shutting-down executor can still hold exposure. Wait until it is terminated.
             if not executor.is_done:
@@ -466,7 +503,7 @@ class PMMSimpleController(ControllerBase):
                     # An unfilled order was stopped/cancelled without filling any volume.
                     # Reset _last_entry_candle after 5s grace period so we don't lock out the candle
                     # if the signal is still valid.
-                    if self._snapshot and self._snapshot.candle_timestamp == self._last_entry_candle:
+                    if active_candle_ts is not None and active_candle_ts == self._last_entry_candle:
                         if now >= executor.close_timestamp + 5:
                             self._last_entry_candle = None
         if any(position.amount != 0 for position in self.positions_held):
@@ -484,10 +521,95 @@ class PMMSimpleController(ControllerBase):
         if now < self._cooldown_until:
             self.processed_data["reason"] = "cooldown"
             return False
-        if self._snapshot.candle_timestamp == self._last_entry_candle:
+        if active_candle_ts == self._last_entry_candle:
             self.processed_data["reason"] = "already_attempted_this_candle"
             return False
         return True
+
+    def _get_candle_source(self, trading_pair: str, interval: str, max_records: int):
+        """Read raw deque array directly when backed by a real CandlesBase feed, else fallback to get_candles_df."""
+        from collections import deque
+        import numpy as np
+
+        feeds = getattr(self.market_data_provider, "candles_feeds", None)
+        if isinstance(feeds, dict):
+            key = f"{self.config.connector_name}_{trading_pair}_{interval}"
+            feed = feeds.get(key)
+            raw_candles = getattr(feed, "_candles", None)
+            if isinstance(raw_candles, deque):
+                rows = list(raw_candles)[-max_records:]
+                if not rows:
+                    return np.empty((0, 5), dtype=np.float64)
+                return np.asarray(rows, dtype=np.float64)[:, :5]
+        return self.market_data_provider.get_candles_df(
+            connector_name=self.config.connector_name,
+            trading_pair=trading_pair,
+            interval=interval,
+            max_records=max_records,
+        )
+
+    def _get_shared_human_swing_regime(self, now: float):
+        """Cache BTC 4H and 11-coin market breadth across controllers on the same MarketDataProvider."""
+        from collections import deque
+        import numpy as np
+        from controllers.market_making.human_swing import compute_btc_4h_state, compute_market_breadth
+
+        feeds = getattr(self.market_data_provider, "candles_feeds", None)
+        if not isinstance(feeds, dict) or not feeds:
+            return None, None
+        prefix = f"{self.config.connector_name}_"
+        by_pair = {}
+        sig_parts = []
+        for key, feed in sorted(feeds.items()):
+            if not key.startswith(prefix):
+                continue
+            raw_candles = getattr(feed, "_candles", None)
+            if not isinstance(raw_candles, deque):
+                return None, None
+            rest = key[len(prefix):]
+            if rest.endswith("_1h"):
+                pair = rest[:-3]
+                rows = list(raw_candles)
+                last_ts = float(rows[-1][0]) if rows else 0.0
+                sig_parts.append((key, len(rows), last_ts))
+                if rows:
+                    by_pair.setdefault(pair, {})["1h"] = np.asarray(rows, dtype=np.float64)[:, :5]
+            elif rest.endswith("_4h"):
+                pair = rest[:-3]
+                rows = list(raw_candles)
+                last_ts = float(rows[-1][0]) if rows else 0.0
+                sig_parts.append((key, len(rows), last_ts))
+                if rows:
+                    by_pair.setdefault(pair, {})["4h"] = np.asarray(rows, dtype=np.float64)[:, :5]
+
+        peer_arrays = {
+            pair: (pair_map["1h"], pair_map["4h"])
+            for pair, pair_map in by_pair.items()
+            if "1h" in pair_map and "4h" in pair_map
+        }
+        cache_key = (int(now // 60), bool(self.config.require_btc_4h), tuple(sig_parts))
+        cache = getattr(self.market_data_provider, "_human_swing_regime_cache", None)
+        if isinstance(cache, dict) and cache.get("key") == cache_key:
+            return cache["btc_4h"], cache["breadth"]
+
+        btc_state = None
+        if "BTC-USDT" in by_pair and "4h" in by_pair["BTC-USDT"]:
+            try:
+                btc_state = compute_btc_4h_state(by_pair["BTC-USDT"]["4h"], now)
+            except ValueError:
+                btc_state = None
+        btc_4h = (btc_state[0], btc_state[1]) if (self.config.require_btc_4h and btc_state is not None) else None
+        breadth = compute_market_breadth(peer_arrays, now)
+        try:
+            self.market_data_provider._human_swing_regime_cache = {
+                "key": cache_key,
+                "btc_4h": btc_4h,
+                "btc_state": btc_state,
+                "breadth": breadth,
+            }
+        except Exception:
+            pass
+        return btc_4h, breadth
 
     def _collect_peer_regime_feeds(self):
         """Collect 1h/4h candle frames across all initialized feeds for cross-sectional breadth."""
@@ -664,16 +786,25 @@ class PMMSimpleController(ControllerBase):
         return [CreateExecutorAction(controller_id=config.id, executor_config=executor_config)]
 
     def _human_swing_entry(self):
-        if self.config.manual_kill_switch or self._snapshot is None or not self._snapshot.signal:
+        if self.config.manual_kill_switch:
+            return []
+        swing_sig = self._snapshot.signal if self._snapshot is not None else 0
+        use_chop_mr = (
+            swing_sig == 0
+            and bool(self.config.chop_mr_enabled)
+            and self._chop_snapshot is not None
+            and bool(self._chop_snapshot.signal)
+        )
+        if not swing_sig and not use_chop_mr:
             return []
         if not self._can_enter():
             return []
-        from controllers.market_making.human_swing import human_swing_notional
+        from controllers.market_making.human_swing import chop_mr_notional, human_swing_notional
 
         config = self.config
         provider = self.market_data_provider
         connector = provider.get_connector(config.connector_name)
-        is_buy = self._snapshot.signal == 1
+        is_buy = (swing_sig == 1) if swing_sig else (self._chop_snapshot.signal == 1)
         if is_buy is False and config.long_only:
             return []
 
@@ -705,17 +836,47 @@ class PMMSimpleController(ControllerBase):
             if price <= 0 or (is_buy and price >= ask) or (not is_buy and price <= bid):
                 raise ValueError("Quantized price would cross the book")
 
-            stop_pct = self._snapshot.stop_pct
             effective_equity = usable_equity if usable_equity is not None else config.total_amount_quote
-            notional = human_swing_notional(
-                cap=config.total_amount_quote,
-                equity=effective_equity,
-                leverage=config.leverage,
-                eff_risk_frac=self._snapshot.eff_risk_frac,
-                stop_pct=stop_pct,
-                margin_ratio=config.margin_ratio,
-                max_margin_cap=config.max_margin_cap,
-            )
+            if use_chop_mr:
+                stop_pct = self._chop_snapshot.stop_pct
+                tp_pct = self._chop_snapshot.take_profit_pct
+                notional = chop_mr_notional(
+                    cap=config.total_amount_quote,
+                    equity=effective_equity,
+                    chop_leverage=config.chop_mr_leverage,
+                    margin_ratio=config.chop_mr_margin_ratio,
+                    max_margin_cap=config.chop_mr_max_margin_cap,
+                )
+                trailing = None
+                time_limit = config.chop_mr_time_limit
+                level_id = "chop_mr_buy" if is_buy else "chop_mr_sell"
+                candle_ts = self._chop_snapshot.candle_timestamp
+                reason_tag = "chop_mr_entry_submitted"
+                extra_info = {"chop_mr_z": self._chop_snapshot.z_score}
+            else:
+                stop_pct = self._snapshot.stop_pct
+                tp_pct = config.swing_tp_pct
+                notional = human_swing_notional(
+                    cap=config.total_amount_quote,
+                    equity=effective_equity,
+                    leverage=config.leverage,
+                    eff_risk_frac=self._snapshot.eff_risk_frac,
+                    stop_pct=stop_pct,
+                    margin_ratio=config.margin_ratio,
+                    max_margin_cap=config.max_margin_cap,
+                )
+                trailing = TrailingStop(
+                    activation_price=self._snapshot.trail_trig,
+                    trailing_delta=self._snapshot.trail_pb,
+                )
+                time_limit = config.time_limit
+                level_id = "buy_0" if is_buy else "sell_0"
+                candle_ts = self._snapshot.candle_timestamp
+                reason_tag = "entry_submitted"
+                extra_info = {
+                    "trail_trig": self._snapshot.trail_trig,
+                    "trail_pb": self._snapshot.trail_pb,
+                }
             if max_avail_notional is not None:
                 notional = min(notional, max_avail_notional)
             amount = provider.quantize_order_amount(config.connector_name, config.trading_pair, notional / price)
@@ -731,7 +892,7 @@ class PMMSimpleController(ControllerBase):
 
         executor_config = PositionExecutorConfig(
             timestamp=provider.time(),
-            level_id="buy_0" if is_buy else "sell_0",
+            level_id=level_id,
             connector_name=config.connector_name,
             trading_pair=config.trading_pair,
             entry_price=price,
@@ -739,27 +900,23 @@ class PMMSimpleController(ControllerBase):
             leverage=config.leverage,
             side=TradeType.BUY if is_buy else TradeType.SELL,
             triple_barrier_config=TripleBarrierConfig(
-                take_profit=config.swing_tp_pct,
+                take_profit=tp_pct,
                 stop_loss=stop_pct,
                 take_profit_quote=None,
-                time_limit=config.time_limit,
-                trailing_stop=TrailingStop(
-                    activation_price=self._snapshot.trail_trig,
-                    trailing_delta=self._snapshot.trail_pb,
-                ),
+                time_limit=time_limit,
+                trailing_stop=trailing,
                 open_order_type=OrderType.LIMIT_MAKER,
                 take_profit_order_type=OrderType.LIMIT,
                 stop_loss_order_type=OrderType.MARKET,
                 time_limit_order_type=OrderType.MARKET,
             ),
         )
-        self._last_entry_candle = self._snapshot.candle_timestamp
+        self._last_entry_candle = candle_ts
         self.processed_data.update({
-            "reason": "entry_submitted",
+            "reason": reason_tag,
             "stop_loss": stop_pct,
             "notional": notional,
-            "trail_trig": self._snapshot.trail_trig,
-            "trail_pb": self._snapshot.trail_pb,
+            **extra_info,
         })
         return [CreateExecutorAction(controller_id=config.id, executor_config=executor_config)]
 

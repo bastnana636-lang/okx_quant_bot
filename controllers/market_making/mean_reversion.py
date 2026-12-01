@@ -61,12 +61,29 @@ class MeanReversionSettings(BaseModel):
     unprot_3rd_scale: Decimal = Field(default=Decimal("0.40"), gt=0, le=1)
     daily_loss_limit: Decimal = Field(default=Decimal("0.02"), ge=0, lt=1)
 
+    # Regime-isolated local mean reversion (strictly gated to er4h < chop_mr_er_max & BTC 4H non-trending)
+    chop_mr_enabled: bool = False
+    chop_mr_er_max: Decimal = Field(default=Decimal("0.18"), gt=0, le=1)
+    chop_mr_window: int = Field(default=96, ge=20, le=500)
+    chop_mr_long_z: Decimal = Field(default=Decimal("1.8"), gt=0, le=10)
+    chop_mr_short_z: Decimal = Field(default=Decimal("2.5"), gt=0, le=10)
+    chop_mr_allow_short: bool = True
+    chop_mr_sl_mult: Decimal = Field(default=Decimal("5.0"), gt=0)
+    chop_mr_min_stop_pct: Decimal = Field(default=Decimal("0.015"), gt=0, lt=1)
+    chop_mr_max_stop_pct: Decimal = Field(default=Decimal("0.08"), gt=0, lt=1)
+    chop_mr_margin_ratio: Decimal = Field(default=Decimal("0.05"), gt=0, le=1)
+    chop_mr_max_margin_cap: Decimal = Field(default=Decimal("800"), gt=0)
+    chop_mr_leverage: int = Field(default=3, ge=1, le=20)
+    chop_mr_time_limit: int = Field(default=28800, ge=300)
+
     @model_validator(mode="after")
     def validate_relationships(self):
         if not self.exit_z_score < self.entry_z_score < self.max_entry_z_score:
             raise ValueError("Require exit_z_score < entry_z_score < max_entry_z_score")
         if self.min_stop_loss > self.max_stop_loss:
             raise ValueError("min_stop_loss must not exceed max_stop_loss")
+        if self.chop_mr_min_stop_pct > self.chop_mr_max_stop_pct:
+            raise ValueError("chop_mr_min_stop_pct must not exceed chop_mr_max_stop_pct")
         if self.stop_loss_cooldown_time < self.cooldown_time:
             raise ValueError("Stop-loss cooldown must be at least the normal cooldown")
         if self.executor_refresh_time >= self.time_limit:

@@ -186,3 +186,46 @@ def compute_regime_masks(
             short_ok = short_ok & er_ok
         masks[s] = (long_ok, short_ok)
     return masks
+
+
+def compute_chop_masks(
+    regime_features: Dict[str, Dict[str, np.ndarray]],
+    symbols: List[str],
+    regime_masks: Dict[str, Tuple[np.ndarray, np.ndarray]],
+    *,
+    chop_er_max: float = 0.18,
+    div_low: float = 0.35,
+    div_high: float = 0.65,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
+    """Compute strictly causal non-trending chop masks isolated from SWING trend regimes.
+
+    Returns:
+        any_swing_regime: (n_bars,) bool array, True when any symbol allows SWING trend entry.
+        chop_pair_mask: (n_bars,) bool array, True when regime_dir==0 and breadth is in [div_low, div_high].
+        chop_mr_masks: per-symbol (n_bars,) bool array, True when not in SWING regime,
+            BTC 4H is non-trending, and both BTC & symbol 4H ER < chop_er_max.
+    """
+    first_sym = symbols[0]
+    n_bars = len(regime_features[first_sym]["er4h_18"])
+    any_swing_regime = np.zeros(n_bars, dtype=bool)
+    for s in symbols:
+        lo, sh = regime_masks[s]
+        any_swing_regime |= (lo | sh)
+
+    btc_sym = "BTC-USDT-SWAP" if "BTC-USDT-SWAP" in regime_features else first_sym
+    btc_rf = regime_features[btc_sym]
+    btc_non_trend = (~btc_rf["btc_bull_4h"]) & (~btc_rf["btc_bear_4h"])
+    btc_er_low = btc_rf["er4h_18"] < chop_er_max
+
+    bf = btc_rf["univ_bull_frac"]
+    sf = btc_rf["univ_bear_frac"]
+    div_ok = ((bf >= div_low) & (bf <= div_high)) | ((sf >= div_low) & (sf <= div_high))
+    chop_pair_mask = (~any_swing_regime) & div_ok
+
+    base_mr = (~any_swing_regime) & btc_non_trend & btc_er_low
+    chop_mr_masks: Dict[str, np.ndarray] = {}
+    for s in symbols:
+        sym_er_low = regime_features[s]["er4h_18"] < chop_er_max
+        chop_mr_masks[s] = base_mr & sym_er_low
+
+    return any_swing_regime, chop_pair_mask, chop_mr_masks

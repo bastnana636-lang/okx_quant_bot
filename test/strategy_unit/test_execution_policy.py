@@ -553,4 +553,90 @@ def test_reversion_caps_notional_by_available_margin(controller):
     assert D("1") <= notional <= D("8.1")
 
 
+def test_human_swing_chop_mr_entry_and_regime_exit_flatten(policy):
+    from controllers.market_making.human_swing import ChopMRSnapshot, HumanSwingSnapshot
+
+    provider = MagicMock()
+    provider.time.return_value = 1800000000
+    provider.ready = True
+    connector = provider.get_connector.return_value
+    connector.account_positions = {}
+    connector.in_flight_orders = {}
+    connector.get_leverage.return_value = 10
+    connector.get_balance.return_value = D("10000")
+    connector.get_available_balance.return_value = D("9000")
+    provider.get_price_by_type.side_effect = lambda c, p, kind: {
+        PriceType.BestBid: D("99.95"), PriceType.BestAsk: D("100.05"), PriceType.MidPrice: D("100.00"),
+    }[kind]
+    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
+    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
+    provider.get_trading_rules.return_value = SimpleNamespace(
+        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0"))
+
+    config = policy.PMMSimpleConfig(
+        id="test_chop_mr", trading_pair="SOL-USDT", total_amount_quote="25000", leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.045",
+        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=86400, executor_refresh_time=300,
+        chop_mr_enabled=True, chop_mr_leverage=3, chop_mr_margin_ratio="0.05",
+        chop_mr_max_margin_cap="800", chop_mr_time_limit=28800,
+    )
+    controller = policy.PMMSimpleController(config, provider)
+
+    # 1. Active trending SWING entry stays prioritized and untouched (`buy_0`, trailing enabled)
+    controller._snapshot = HumanSwingSnapshot(
+        candle_timestamp=1799999700, signal=1, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
+        rsi9=D("48.0"), er4h=D("0.35"), eff_risk_frac=D("0.015"),
+        regime_dir=1, reason="human_swing_long",
+    )
+    controller._chop_snapshot = ChopMRSnapshot(
+        candle_timestamp=1799999700, signal=1, stop_pct=D("0.03"), take_profit_pct=D("0.15"),
+        z_score=D("-2.2"), ema288=D("98.0"), atr15=D("0.75"), er4h=D("0.10"),
+        btc_er4h=D("0.10"), regime_dir=1, reason="chop_mr_blocked_swing_regime",
+    )
+    swing_actions = controller.create_actions_proposal()
+    assert len(swing_actions) == 1
+    assert swing_actions[0].executor_config.level_id == "buy_0"
+    assert swing_actions[0].executor_config.triple_barrier_config.trailing_stop is not None
+
+    # 2. Neutral regime + flat SWING -> chop MR entry (`chop_mr_buy`, bounded by 3x * 5% = $1500)
+    controller._last_entry_candle = None
+    controller._snapshot = HumanSwingSnapshot(
+        candle_timestamp=1800000000, signal=0, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
+        rsi9=D("35.0"), er4h=D("0.12"), eff_risk_frac=D("0.015"),
+        regime_dir=0, reason="regime_neutral",
+    )
+    controller._chop_snapshot = ChopMRSnapshot(
+        candle_timestamp=1800000000, signal=1, stop_pct=D("0.03"), take_profit_pct=D("0.15"),
+        z_score=D("-2.1"), ema288=D("98.0"), atr15=D("0.75"), er4h=D("0.12"),
+        btc_er4h=D("0.11"), regime_dir=0, reason="chop_mr_long_dip",
+    )
+    chop_actions = controller.create_actions_proposal()
+    assert len(chop_actions) == 1
+    chop_cfg = chop_actions[0].executor_config
+    assert chop_cfg.level_id == "chop_mr_buy"
+    assert chop_cfg.triple_barrier_config.trailing_stop is None
+    assert chop_cfg.triple_barrier_config.time_limit == 28800
+    # usable_equity = min(10000, 9000) = 9000 -> 9000 * 0.05 * 3 = 1350 USDT cap
+    assert D("1300") <= chop_cfg.amount * chop_cfg.entry_price <= D("1350")
+
+    # 3. When trending regime resumes, filled chop_mr position is flattened immediately, while buy_0 stays intact
+    controller.processed_data = {"signal": 1, "chop_mr_signal": 0, "regime_dir": 1}
+    filled_chop = SimpleNamespace(
+        id="ex_chop", is_active=True, is_trading=True, filled_amount_quote=D("1400"),
+        timestamp=1800000000, config=SimpleNamespace(level_id="chop_mr_buy", side=TradeType.BUY),
+    )
+    filled_swing = SimpleNamespace(
+        id="ex_swing", is_active=True, is_trading=True, filled_amount_quote=D("2000"),
+        timestamp=1800000000, config=SimpleNamespace(level_id="buy_0", side=TradeType.BUY),
+    )
+    controller.executors_info = [filled_chop, filled_swing]
+    stops = controller.stop_actions_proposal()
+    assert len(stops) == 1
+    assert stops[0].executor_id == "ex_chop"
+    assert stops[0].keep_position is False
+
+
+
 

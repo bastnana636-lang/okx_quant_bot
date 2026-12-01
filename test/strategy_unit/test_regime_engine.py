@@ -5,7 +5,12 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from regime_engine import RegimeConfig, compute_regime_masks, precompute_regime_features
+from regime_engine import (
+    RegimeConfig,
+    compute_chop_masks,
+    compute_regime_masks,
+    precompute_regime_features,
+)
 
 
 def _make_synthetic_market(n_bars: int = 2500, seed: int = 42):
@@ -193,3 +198,91 @@ def test_zec_retained_in_portfolio_and_loader_splicing(tmp_path, monkeypatch):
     df_1y = oht._load_symbol_candles("ZEC-USDT-SWAP", "1year", "{s}_5m_1year.csv")
     assert len(df_1y) == 3
     assert list(df_1y["c"]) == [999, 50, 60]
+
+
+def test_zero_lookahead_and_mutual_exclusivity_chop_masks():
+    """Chop masks must be strictly causal and mutually exclusive with active SWING regime."""
+    ts, symbols, data_orig = _make_synthetic_market(n_bars=2600, seed=321)
+    feat_orig = precompute_regime_features(ts, data_orig, symbols)
+    cfg = RegimeConfig(require_btc_4h=True, min_breadth_frac=0.60)
+    masks_orig = compute_regime_masks(feat_orig, symbols, cfg)
+    any_sw_orig, pair_orig, mr_orig = compute_chop_masks(feat_orig, symbols, masks_orig, chop_er_max=0.18)
+
+    for sym in symbols:
+        assert not bool((any_sw_orig & mr_orig[sym]).any())
+    assert not bool((any_sw_orig & pair_orig).any())
+
+    for cut in [1500, 1727, 2000]:
+        data_pert = {}
+        for sym in symbols:
+            sd = {k: v.copy() for k, v in data_orig[sym].items()}
+            for k in ("o", "h", "l", "c"):
+                sd[k][cut + 1 :] *= 3.5
+            data_pert[sym] = sd
+        feat_pert = precompute_regime_features(ts, data_pert, symbols)
+        masks_pert = compute_regime_masks(feat_pert, symbols, cfg)
+        any_sw_pert, pair_pert, mr_pert = compute_chop_masks(feat_pert, symbols, masks_pert, chop_er_max=0.18)
+
+        assert np.array_equal(any_sw_orig[: cut + 1], any_sw_pert[: cut + 1])
+        assert np.array_equal(pair_orig[: cut + 1], pair_pert[: cut + 1])
+        for sym in symbols:
+            assert np.array_equal(mr_orig[sym][: cut + 1], mr_pert[sym][: cut + 1])
+
+
+def test_simulation_chop_engines_and_ranking_accounting():
+    """Combined chop engines + signal ranking preserve exact PnL accounting and swing isolation."""
+    from okx_human_trader import SYMBOLS, run_human_trading_simulation
+
+    ts, _, base_data = _make_synthetic_market(n_bars=2400, seed=77)
+    full_data = {}
+    for idx, sym in enumerate(SYMBOLS):
+        src = base_data[list(base_data.keys())[idx % len(base_data)]]
+        full_data[sym] = {k: v.copy() for k, v in src.items()}
+        c = pd.Series(full_data[sym]["c"])
+        diff = c.diff()
+        up = diff.clip(lower=0)
+        dn = -diff.clip(upper=0)
+        ma_up = up.ewm(alpha=1.0 / 9, adjust=False).mean()
+        ma_dn = dn.ewm(alpha=1.0 / 9, adjust=False).mean()
+        full_data[sym]["rsi9"] = (100.0 - (100.0 / (1.0 + ma_up / (ma_dn + 1e-9)))).to_numpy()
+        macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+        full_data[sym]["macd_hist"] = (macd - macd.ewm(span=9, adjust=False).mean()).to_numpy()
+        full_data[sym]["ema200"] = c.ewm(span=200, adjust=False).mean().to_numpy()
+
+    cash_base, trades_base, _ = run_human_trading_simulation(
+        period="2years",
+        enable_chop_pair=False,
+        enable_chop_mr=False,
+        signal_ranking="none",
+        preloaded_data=(ts, full_data),
+    )
+    cash_iso, trades_iso, eq_iso = run_human_trading_simulation(
+        period="2years",
+        enable_chop_pair=True,
+        enable_chop_mr=True,
+        signal_ranking="none",
+        isolate_swing_equity=True,
+        preloaded_data=(ts, full_data),
+    )
+    cash_uni, trades_uni, eq_uni = run_human_trading_simulation(
+        period="2years",
+        enable_chop_pair=True,
+        enable_chop_mr=True,
+        signal_ranking="causal_roe",
+        isolate_swing_equity=False,
+        preloaded_data=(ts, full_data),
+    )
+
+    for cash_val, tdf, eqdf in ((cash_base, trades_base, None), (cash_iso, trades_iso, eq_iso), (cash_uni, trades_uni, eq_uni)):
+        pnl_sum = float(tdf["net_pnl"].sum()) if len(tdf) else 0.0
+        assert abs((10000.0 + pnl_sum) - cash_val) < 0.05
+        if eqdf is not None:
+            assert abs(float(eqdf["equity"].iloc[-1]) - cash_val) < 0.05
+
+    sw_base = trades_base[trades_base["mode"] == "SWING"].reset_index(drop=True)
+    sw_iso = trades_iso[trades_iso["mode"] == "SWING"].reset_index(drop=True)
+    assert len(sw_base) == len(sw_iso)
+    if len(sw_base) > 0:
+        assert (sw_base["symbol"].values == sw_iso["symbol"].values).all()
+        assert (sw_base["entry_time"].values == sw_iso["entry_time"].values).all()
+        assert np.allclose(sw_base["net_pnl"].to_numpy(), sw_iso["net_pnl"].to_numpy(), atol=1e-6)
