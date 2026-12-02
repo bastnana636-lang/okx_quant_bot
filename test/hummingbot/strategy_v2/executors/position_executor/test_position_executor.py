@@ -956,3 +956,161 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(executor.status, RunnableStatus.TERMINATED)
         held_ids = {order["client_order_id"] for order in executor._held_position_orders}
         self.assertEqual(held_ids, {"OID-ENTRY"})
+
+    @patch.object(PositionExecutor, "get_trading_rules")
+    @patch("hummingbot.strategy_v2.executors.position_executor.position_executor.PositionExecutor.get_price",
+           return_value=Decimal("6.613"))
+    async def test_control_take_profit_renews_on_additional_open_fills(self, _, trading_rules_mock):
+        trading_rules = MagicMock(spec=TradingRule)
+        trading_rules.min_order_size = Decimal("0.1")
+        trading_rules.min_notional_size = Decimal("1")
+        trading_rules_mock.return_value = trading_rules
+
+        config = PositionExecutorConfig(
+            id="avax-tp-sync", timestamp=1234567890, trading_pair="AVAX-USDT", connector_name="binance",
+            side=TradeType.SELL, entry_price=Decimal("6.613"), amount=Decimal("2.9"),
+            triple_barrier_config=TripleBarrierConfig(
+                stop_loss=Decimal("0.02"), take_profit=Decimal("0.03"), time_limit=86400,
+                open_order_type=OrderType.LIMIT_MAKER, take_profit_order_type=OrderType.LIMIT,
+                stop_loss_order_type=OrderType.MARKET, time_limit_order_type=OrderType.MARKET,
+            ),
+        )
+        executor = self.get_position_executor_running_from_config(config)
+        open_order = InFlightOrder(
+            client_order_id="OID-SELL-1",
+            exchange_order_id="EOID-OPEN",
+            trading_pair="AVAX-USDT",
+            order_type=OrderType.LIMIT_MAKER,
+            trade_type=TradeType.SELL,
+            amount=Decimal("2.9"),
+            price=Decimal("6.613"),
+            creation_timestamp=1640001112.0,
+            initial_state=OrderState.PARTIALLY_FILLED,
+        )
+        open_order.update_with_trade_update(TradeUpdate(
+            trade_id="t1", client_order_id="OID-SELL-1", exchange_order_id="EOID-OPEN",
+            trading_pair="AVAX-USDT", fill_price=Decimal("6.613"),
+            fill_base_amount=Decimal("1.6"), fill_quote_amount=Decimal("10.5808"),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(token="USDT", amount=Decimal("0.002"))]),
+            fill_timestamp=10,
+        ))
+        executor._open_order = TrackedOrder("OID-SELL-1")
+        executor._open_order.order = open_order
+
+        # 1. First partial fill (1.6) places a 1.6 TP limit order.
+        self.strategy.connectors["binance"].quantize_order_amount.return_value = Decimal("1.6")
+        await executor.control_task()
+        self.assertEqual(executor._take_profit_limit_order.order_id, "OID-BUY-1")
+        self.assertEqual(self.strategy.buy.call_args.args[2], Decimal("1.6"))
+
+        tp_order_1 = InFlightOrder(
+            client_order_id="OID-BUY-1", exchange_order_id="EOID-TP-1",
+            trading_pair="AVAX-USDT", order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY, amount=Decimal("1.6"), price=Decimal("6.414"),
+            creation_timestamp=1640001113.0, initial_state=OrderState.OPEN,
+        )
+        executor._take_profit_limit_order.order = tp_order_1
+
+        # 2. Remaining open fills arrive (1.6 -> 2.9): stale 1.6 TP must be cancelled once.
+        open_order.update_with_trade_update(TradeUpdate(
+            trade_id="t2", client_order_id="OID-SELL-1", exchange_order_id="EOID-OPEN",
+            trading_pair="AVAX-USDT", fill_price=Decimal("6.613"),
+            fill_base_amount=Decimal("1.3"), fill_quote_amount=Decimal("8.5969"),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(token="USDT", amount=Decimal("0.0018"))]),
+            fill_timestamp=12,
+        ))
+        open_order.current_state = OrderState.FILLED
+        self.strategy.connectors["binance"].quantize_order_amount.return_value = Decimal("2.9")
+        await executor.control_task()
+        self.strategy.cancel.assert_called_once_with(
+            connector_name="binance", trading_pair="AVAX-USDT", order_id="OID-BUY-1"
+        )
+
+        # While pending cancel confirmation, do not issue duplicate cancels.
+        tp_order_1.current_state = OrderState.PENDING_CANCEL
+        await executor.control_task()
+        self.strategy.cancel.assert_called_once()
+
+        # 3. Once cancelled, next tick places the full 2.9 TP limit order.
+        executor.process_order_canceled_event(
+            None, None, OrderCancelledEvent(timestamp=13, order_id="OID-BUY-1", exchange_order_id="EOID-TP-1")
+        )
+        self.assertIsNone(executor._take_profit_limit_order)
+        self.strategy.buy.return_value = "OID-BUY-2"
+        await executor.control_task()
+        self.assertEqual(executor._take_profit_limit_order.order_id, "OID-BUY-2")
+        self.assertEqual(self.strategy.buy.call_args.args[2], Decimal("2.9"))
+
+    @patch.object(PositionExecutor, "_sleep")
+    @patch.object(PositionExecutor, "get_trading_rules")
+    @patch("hummingbot.strategy_v2.executors.position_executor.position_executor.PositionExecutor.get_price",
+           return_value=Decimal("6.414"))
+    async def test_partial_tp_fill_triggers_close_for_remaining_position(self, _, trading_rules_mock, __):
+        trading_rules = MagicMock(spec=TradingRule)
+        trading_rules.min_order_size = Decimal("0.1")
+        trading_rules.min_notional_size = Decimal("1")
+        trading_rules_mock.return_value = trading_rules
+
+        config = PositionExecutorConfig(
+            id="avax-tp-partial-close", timestamp=1234567890, trading_pair="AVAX-USDT", connector_name="binance",
+            side=TradeType.SELL, entry_price=Decimal("6.613"), amount=Decimal("2.9"),
+            triple_barrier_config=TripleBarrierConfig(
+                stop_loss=Decimal("0.02"), take_profit=Decimal("0.03"), time_limit=86400,
+                open_order_type=OrderType.LIMIT_MAKER, take_profit_order_type=OrderType.LIMIT,
+                stop_loss_order_type=OrderType.MARKET, time_limit_order_type=OrderType.MARKET,
+            ),
+        )
+        executor = self.get_position_executor_running_from_config(config)
+        open_order = InFlightOrder(
+            client_order_id="OID-SELL-1", exchange_order_id="EOID-OPEN",
+            trading_pair="AVAX-USDT", order_type=OrderType.LIMIT_MAKER,
+            trade_type=TradeType.SELL, amount=Decimal("2.9"), price=Decimal("6.613"),
+            creation_timestamp=1640001112.0, initial_state=OrderState.FILLED,
+        )
+        open_order.update_with_trade_update(TradeUpdate(
+            trade_id="t1", client_order_id="OID-SELL-1", exchange_order_id="EOID-OPEN",
+            trading_pair="AVAX-USDT", fill_price=Decimal("6.613"),
+            fill_base_amount=Decimal("2.9"), fill_quote_amount=Decimal("19.1777"),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(token="USDT", amount=Decimal("0.0038"))]),
+            fill_timestamp=10,
+        ))
+        executor._open_order = TrackedOrder("OID-SELL-1")
+        executor._open_order.order = open_order
+
+        tp_order = InFlightOrder(
+            client_order_id="OID-BUY-1", exchange_order_id="EOID-TP-1",
+            trading_pair="AVAX-USDT", order_type=OrderType.LIMIT,
+            trade_type=TradeType.BUY, amount=Decimal("1.6"), price=Decimal("6.414"),
+            creation_timestamp=1640001113.0, initial_state=OrderState.FILLED,
+        )
+        tp_order.update_with_trade_update(TradeUpdate(
+            trade_id="t2", client_order_id="OID-BUY-1", exchange_order_id="EOID-TP-1",
+            trading_pair="AVAX-USDT", fill_price=Decimal("6.414"),
+            fill_base_amount=Decimal("1.6"), fill_quote_amount=Decimal("10.2624"),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(token="USDT", amount=Decimal("0.0020"))]),
+            fill_timestamp=12,
+        ))
+        executor._take_profit_limit_order = TrackedOrder("OID-BUY-1")
+        executor._take_profit_limit_order.order = tp_order
+        executor._close_order = executor._take_profit_limit_order
+        executor.close_type = CloseType.TAKE_PROFIT
+        executor._status = RunnableStatus.SHUTTING_DOWN
+
+        self.strategy.connectors["binance"].quantize_order_amount.side_effect = (
+            lambda trading_pair, amount: amount
+        )
+        self.strategy.connectors["binance"].quantize_order_price.side_effect = (
+            lambda trading_pair, price: price
+        )
+        self.assertFalse(executor.open_and_close_volume_match())
+
+        # First shutdown tick archives filled 1.6 TP order; second places close for remaining 1.3.
+        await executor.control_task()
+        self.assertIsNone(executor._close_order)
+        self.assertEqual(executor.close_filled_amount, Decimal("1.6"))
+        self.assertEqual(executor.amount_to_close, Decimal("1.3"))
+
+        await executor.control_task()
+        self.strategy.buy.assert_called_once()
+        self.assertEqual(self.strategy.buy.call_args.args[2], Decimal("1.3"))
+

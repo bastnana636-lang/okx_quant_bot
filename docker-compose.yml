@@ -59,6 +59,7 @@ services:
       - ./hummingbot/core/web_assistant/connections/connections_factory.py:/home/hummingbot/hummingbot/core/web_assistant/connections/connections_factory.py:ro
       - ./hummingbot/cli/engine.py:/home/hummingbot/hummingbot/cli/engine.py:ro
       - ./hummingbot/cli/commands/start.py:/home/hummingbot/hummingbot/cli/commands/start.py:ro
+      - ./hummingbot/cli/commands/status.py:/home/hummingbot/hummingbot/cli/commands/status.py:ro
     logging:
       driver: "json-file"
       options:

@@ -264,6 +264,182 @@ class StatusCommandTest(unittest.TestCase):
         self.assertTrue(payload["running"])
         self.assertEqual(payload["config"], "test01.yml")
 
+    def test_running_structured_v2_compact_tables(self):
+        now = time.time()
+        snapshot = {
+            "updated_at": now - 2,
+            "engine": {
+                "strategy_name": "v2_with_controllers",
+                "kill_switch_enabled": False,
+                "connectors": {
+                    "okx_perpetual": {
+                        "ready": True,
+                        "trading_pairs": ["BTC-USDT", "AVAX-USDT"],
+                    }
+                },
+            },
+            "balances": {
+                "okx_perpetual": {
+                    "USDT": 476.20,
+                    "USDC": 0.00239,
+                    "BTC": 2.6e-9,
+                }
+            },
+            "account_positions": {
+                "okx_perpetual": [
+                    {
+                        "connector": "okx_perpetual",
+                        "trading_pair": "AVAX-USDT",
+                        "side": "SHORT",
+                        "amount": 2.9,
+                        "entry_price": 6.613,
+                        "unrealized_pnl": 0.4118,
+                        "leverage": 10.0,
+                    }
+                ]
+            },
+            "strategy_data": {
+                "performance": [
+                    {
+                        "controller": "okx_pmm_btc",
+                        "realized": -0.20,
+                        "unrealized": 0.0,
+                        "global": -0.20,
+                        "global_pct": "-0.55%",
+                        "volume": 36.05,
+                        "close_type_counts": {"TIME_LIMIT": 1},
+                    },
+                    {
+                        "controller": "okx_pmm_avax",
+                        "realized": 0.0,
+                        "unrealized": 0.0,
+                        "global": 0.0,
+                        "global_pct": "0.00%",
+                        "volume": 0.0,
+                        "close_type_counts": {"EARLY_STOP": 1},
+                    },
+                ],
+                "positions_held": [],
+                "executors": [
+                    {
+                        "controller": "okx_pmm_avax",
+                        "side": "SELL",
+                        "status": "RUNNING",
+                        "net_pnl_pct": 0.0211,
+                        "net_pnl": 0.405,
+                        "volume": 19.18,
+                        "is_trading": True,
+                        "close_type": "",
+                        "age": 3720.0,
+                    }
+                ],
+                "orders": [
+                    {
+                        "connector": "okx_perpetual",
+                        "pair": "AVAX-USDT",
+                        "side": "BUY",
+                        "price": 6.41461,
+                        "amount": 1.6,
+                        "age": 3720.0,
+                    }
+                ],
+                "signals": {
+                    "okx_pmm_btc": {
+                        "strategy": "human_swing",
+                        "signal": 0,
+                        "chop_mr_signal": 0,
+                        "chop_funding_signal": 0,
+                        "reason": "regime_neutral",
+                        "reference_price": "59879.25",
+                        "rsi9": "56.25",
+                        "er4h": "0.0338",
+                        "regime_dir": 0,
+                        "chop_mr_z": "-0.5059",
+                        "chop_mr_reason": "chop_mr_blocked_btc_trend",
+                        "chop_funding_z": "0.7835",
+                    },
+                    "okx_pmm_avax": {
+                        "strategy": "human_swing",
+                        "signal": -1,
+                        "chop_mr_signal": 0,
+                        "chop_funding_signal": 0,
+                        "reason": "held_position_present",
+                        "reference_price": "6.4715",
+                        "rsi9": "53.02",
+                        "er4h": "0.0295",
+                        "regime_dir": 0,
+                        "chop_mr_z": "-0.9152",
+                        "chop_mr_reason": "chop_mr_blocked_btc_trend",
+                        "chop_funding_z": "-0.5050",
+                    },
+                },
+            },
+            "format_status": "RAW FALLBACK TEXT",
+        }
+        meta = {
+            "name": "conf_okx_multi",
+            "file": "conf_okx_multi.yml",
+            "type": "v2-script",
+            "started_at": now - 40471,
+        }
+        errors = {"count": 2, "messages": ["sample error", "sample error"], "window": 600}
+        patches = self._running_patches(snapshot, meta, errors)
+        echo_mock = MagicMock()
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], \
+                patch("hummingbot.cli.commands.status.echo", echo_mock):
+            status(as_json=False, plain=True)
+        self.assertEqual(echo_mock.call_count, 1)
+        out = echo_mock.call_args.args[0]
+        self.assertNotIn("\x1b[", out)
+        self.assertNotIn("## ", out)
+        self.assertIn("● RUNNING", out)
+        self.assertIn("11h 14m", out)
+        self.assertIn("476.20 USDT (+2 dust)", out)
+        self.assertIn("POSITIONS (1)", out)
+        self.assertIn("AVAX-USDT", out)
+        self.assertIn("▼ SHORT", out)
+        self.assertIn("+21.5%", out)
+        self.assertIn("ORDERS (1)", out)
+        self.assertIn("6.41461", out)
+        self.assertIn("CONTROLLERS & SIGNALS (2)", out)
+        self.assertIn("▼2.9", out)
+        self.assertIn("+0.41", out)
+        self.assertIn("TOTAL (2)", out)
+        self.assertIn("ES:1 TL:1", out)
+        self.assertIn("SIG(-1)", out)
+        self.assertIn("RECENT EXECUTORS (1)", out)
+        self.assertIn("+2.11%", out)
+        self.assertIn("RECENT ERRORS (2 in last 600 lines)", out)
+        self.assertIn("x2 sample error", out)
+        self.assertNotIn("RAW FALLBACK TEXT", out)
+
+        # Default mode emits ANSI colors unless plain=True or NO_COLOR is set
+        echo_ansi = MagicMock()
+        patches_ansi = self._running_patches(snapshot, meta, errors)
+        with patches_ansi[0], patches_ansi[1], patches_ansi[2], patches_ansi[3], \
+                patches_ansi[4], patches_ansi[5], patches_ansi[6], \
+                patch("hummingbot.cli.commands.status.echo", echo_ansi):
+            status(as_json=False)
+        self.assertIn("\x1b[", echo_ansi.call_args.args[0])
+
+    def test_running_raw_flag_falls_back_to_format_status(self):
+        now = time.time()
+        snapshot = {
+            "updated_at": now - 1,
+            "engine": {"strategy_name": "v2_with_controllers"},
+            "strategy_data": {"performance": [], "signals": {"c1": {"strategy": "human_swing"}}},
+            "format_status": "RAW TEXT",
+        }
+        meta = {"name": "bot1", "file": "c.yml", "type": "v2-script", "started_at": now - 30}
+        errors = {"count": 0, "messages": [], "window": 600}
+        patches = self._running_patches(snapshot, meta, errors)
+        echo_mock = MagicMock()
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], \
+                patch("hummingbot.cli.commands.status.echo", echo_mock):
+            status(as_json=False, raw=True)
+        self.assertEqual(echo_mock.call_count, 2)
+        self.assertIn("RAW TEXT", echo_mock.call_args_list[1].args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -395,8 +395,14 @@ class PositionExecutor(ExecutorBase):
     def open_and_close_volume_match(self):
         if self.open_filled_amount == Decimal("0"):
             return True
-        else:
-            return self._close_order and self._close_order.is_filled
+        if not (self._close_order and self._close_order.is_filled):
+            return False
+        # Guard against a partial-size TP order filling after additional open fills arrived.
+        min_size = getattr(getattr(self, "trading_rules", None), "min_order_size", Decimal("0"))
+        min_close = min_size if isinstance(min_size, Decimal) else Decimal("0")
+        if self.close_filled_amount > Decimal("0") and self.amount_to_close >= min_close and self.amount_to_close > Decimal("0"):
+            return False
+        return True
 
     async def control_close_order(self):
         """
@@ -405,6 +411,16 @@ class PositionExecutor(ExecutorBase):
         is not filled, it waits for the close order to be filled and requests the order information to the connector.
         """
         if self._close_order:
+            min_size = getattr(getattr(self, "trading_rules", None), "min_order_size", Decimal("0"))
+            min_close = min_size if isinstance(min_size, Decimal) else Decimal("0")
+            if (self._close_order.is_filled and self.close_filled_amount > Decimal("0")
+                    and self.amount_to_close >= min_close and self.amount_to_close > Decimal("0")):
+                self._cum_close_filled_amount += self._close_order.executed_amount_base
+                self._failed_orders.append(self._close_order)
+                if self._take_profit_limit_order and self._take_profit_limit_order.order_id == self._close_order.order_id:
+                    self._take_profit_limit_order = None
+                self._close_order = None
+                return
             in_flight_order = self.get_in_flight_order(self.config.connector_name,
                                                        self._close_order.order_id) if not self._close_order.order else self._close_order.order
             if in_flight_order:
@@ -606,12 +622,23 @@ class PositionExecutor(ExecutorBase):
             if self.net_pnl_pct <= -self.config.triple_barrier_config.stop_loss:
                 self.place_close_order_and_cancel_open_orders(close_type=CloseType.STOP_LOSS)
 
+    def _quantized_amount_to_close(self) -> Decimal:
+        """Return remaining close amount quantized to exchange lot rules."""
+        amount = self.amount_to_close
+        if amount <= Decimal("0") or self.close_filled_amount == Decimal("0"):
+            return amount
+        quantized = self.connectors[self.config.connector_name].quantize_order_amount(
+            trading_pair=self.config.trading_pair,
+            amount=amount,
+        )
+        return quantized if isinstance(quantized, Decimal) else amount
+
     def control_take_profit(self):
         """
         This method is responsible for controlling the take profit. If the net pnl percentage is greater than the take
         profit percentage, it places the close order and cancels the open orders. If the take profit order type is limit,
         it places the take profit limit order. If the amount of the take profit order is different than the total amount
-        executed in the open order, it renews the take profit order (can happen with partial fills).
+        executed in the open order, it cancels the stale take profit order so it can be replaced once cancelled.
 
         :return: None
         """
@@ -620,12 +647,22 @@ class PositionExecutor(ExecutorBase):
                 is_within_activation_bounds = self._is_within_activation_bounds(
                     self.take_profit_price, self.close_order_side,
                     self.config.triple_barrier_config.take_profit_order_type)
+                target_amount = self._quantized_amount_to_close()
+                min_size = getattr(getattr(self, "trading_rules", None), "min_order_size", Decimal("0"))
+                has_valid_close_amount = not isinstance(min_size, Decimal) or target_amount >= min_size
                 if not self._take_profit_limit_order:
-                    if is_within_activation_bounds:
+                    if is_within_activation_bounds and has_valid_close_amount:
                         self.place_take_profit_limit_order()
-                else:
-                    if self._take_profit_limit_order.is_open and not self._take_profit_limit_order.is_filled and \
-                            not is_within_activation_bounds:
+                elif self._take_profit_limit_order.is_open and not self._take_profit_limit_order.is_filled:
+                    tp_order = self._take_profit_limit_order.order
+                    amount_mismatch = (
+                        has_valid_close_amount
+                        and tp_order is not None
+                        and getattr(tp_order, "amount", None) != target_amount
+                    )
+                    # Identity check (`is True`) avoids MagicMock truthiness in mocked unit tests.
+                    pending_cancel = getattr(tp_order, "is_pending_cancel_confirmation", False) is True
+                    if (not is_within_activation_bounds or amount_mismatch) and not pending_cancel:
                         self.cancel_take_profit()
             elif self.net_pnl_pct >= self.config.triple_barrier_config.take_profit:
                 self.place_close_order_and_cancel_open_orders(close_type=CloseType.TAKE_PROFIT)
@@ -649,7 +686,7 @@ class PositionExecutor(ExecutorBase):
         order_id = self.place_order(
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
-            amount=self.amount_to_close,
+            amount=self._quantized_amount_to_close(),
             price=self.take_profit_price,
             order_type=self.config.triple_barrier_config.take_profit_order_type,
             position_action=self.close_position_action,
@@ -778,6 +815,7 @@ class PositionExecutor(ExecutorBase):
             self._failed_orders.append(self._open_order)
             self._open_order = None
         if self._take_profit_limit_order and event.order_id == self._take_profit_limit_order.order_id:
+            self._cum_close_filled_amount += self._take_profit_limit_order.executed_amount_base
             self._failed_orders.append(self._take_profit_limit_order)
             self._take_profit_limit_order = None
 
@@ -803,6 +841,7 @@ class PositionExecutor(ExecutorBase):
             self.logger().error(f"Close order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
             self._current_retries += 1
         elif self._take_profit_limit_order and event.order_id == self._take_profit_limit_order.order_id:
+            self._cum_close_filled_amount += self._take_profit_limit_order.executed_amount_base
             self._failed_orders.append(self._take_profit_limit_order)
             self._take_profit_limit_order = None
             self.logger().error(f"Take profit order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
