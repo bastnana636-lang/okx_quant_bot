@@ -361,3 +361,40 @@ def test_chop_mr_notional_bounds():
     assert chop_mr_notional(Decimal("2500"), Decimal("50000"), 3, Decimal("0.05"), Decimal("800")) == Decimal("2400")
     assert chop_mr_notional(Decimal("900"), Decimal("50000"), 3, Decimal("0.05"), Decimal("800")) == Decimal("900")
     assert chop_mr_notional(Decimal("2500"), Decimal("0"), 3, Decimal("0.05"), Decimal("800")) == Decimal("0")
+
+
+def test_dynamic_margin_cap_and_causal_corr_and_eq_state(tmp_path):
+    from controllers.market_making.human_swing import (
+        compute_corr_btc_7d,
+        human_swing_notional,
+        update_equity_curve_state,
+    )
+
+    # Pure equity ratio (max_margin_cap=None) allows compounding beyond 2500 margin
+    assert human_swing_notional(
+        cap=Decimal("200000"), equity=Decimal("40000"), leverage=10,
+        eff_risk_frac=Decimal("0.015"), stop_pct=Decimal("0.008"),
+        margin_ratio=Decimal("0.20"), max_margin_cap=None,
+    ) == Decimal("75000")
+
+    # Causal 7d BTC correlation ignores unclosed future 1H bar
+    c1h_btc = _make_ohlcv_df(180, 3600, NOW, 50000.0, 10.0, 7)
+    c1h_alt = c1h_btc.copy()
+    c1h_alt["close"] = c1h_alt["close"] * 0.01 + np.sin(np.arange(len(c1h_alt))) * 0.1
+    corr_clean = compute_corr_btc_7d(c1h_alt, c1h_btc, NOW)
+    c1h_future = pd.concat([
+        c1h_alt,
+        pd.DataFrame({"timestamp": [NOW], "open": [1.0], "high": [100.0], "low": [0.5], "close": [99.0]}),
+    ], ignore_index=True)
+    assert abs(compute_corr_btc_7d(c1h_future, c1h_btc, NOW) - corr_clean) < 1e-12
+    assert 0.0 <= corr_clean <= 1.0
+
+    # Equity curve state keeps prior days strictly before current UTC day and persists atomically
+    state_file = tmp_path / "eq_state.json"
+    st = {"peak_equity": 10000.0, "daily_close": {"2026-12-01": 9900.0}, "last_day": "2026-12-01"}
+    ts_day2 = pd.Timestamp("2026-12-02 12:00:00+00:00").timestamp()
+    st2, peak, prior = update_equity_curve_state(st, ts_day2, 10500.0, eq_ma_days=30, state_path=state_file)
+    assert peak == 10500.0
+    assert prior == [9900.0]
+    assert state_file.exists()
+    assert st2["daily_close"]["2026-12-02"] == 10500.0

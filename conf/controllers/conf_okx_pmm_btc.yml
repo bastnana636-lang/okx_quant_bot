@@ -4,7 +4,7 @@ controller_name: pmm_simple
 controller_type: market_making
 connector_name: okx_perpetual
 trading_pair: BTC-USDT
-total_amount_quote: 37500
+total_amount_quote: 300000
 leverage: 15
 position_mode: ONEWAY
 candles_interval: 5m
@@ -46,7 +46,13 @@ trail_pb_min: 0.0045
 trail_pb_max: 0.0065
 max_positions: 3
 margin_ratio: 0.20
-max_margin_cap: 2500
+max_margin_cap: null
+max_open_risk_pct: 0.032
+corr_risk_budget: true
+dd_derisk_thresh: 0.08
+dd_derisk_scale: 0.50
+eq_ma_days: 30
+equity_state_file: data/bot/equity_curve_state.json
 unprot_2nd_scale: 0.60
 unprot_3rd_scale: 0.40
 daily_loss_limit: 0.02

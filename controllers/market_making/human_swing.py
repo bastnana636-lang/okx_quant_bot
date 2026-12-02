@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Dict, Optional, Tuple, Union
+import json
+import os
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
 from controllers.market_making.mean_reversion import MeanReversionSettings
+from regime_engine import compute_dd_derisk_multiplier, solve_corr_factor_risk_cap
 
 
 @dataclass(frozen=True)
@@ -401,15 +406,297 @@ def human_swing_notional(
     eff_risk_frac: Decimal,
     stop_pct: Decimal,
     margin_ratio: Decimal,
-    max_margin_cap: Decimal,
+    max_margin_cap: Optional[Decimal] = None,
 ) -> Decimal:
     """Compute equal-risk notional bounded by live equity margin cap and controller notional cap."""
     if stop_pct <= 0 or cap <= 0 or eff_risk_frac <= 0 or equity <= 0 or leverage <= 0:
         return Decimal("0")
     risk_notional = (equity * eff_risk_frac) / stop_pct
-    max_margin = min(equity * margin_ratio, max_margin_cap)
+    if max_margin_cap is not None and max_margin_cap > 0:
+        max_margin = min(equity * margin_ratio, max_margin_cap)
+    else:
+        max_margin = equity * margin_ratio
     margin_notional = max_margin * Decimal(leverage)
     return min(cap, risk_notional, margin_notional)
+
+
+def compute_corr_btc_7d(
+    candles_1h: Optional[CandleSource],
+    btc_candles_1h: Optional[CandleSource],
+    now: float,
+    window_hours: int = 168,
+    min_periods: int = 48,
+) -> float:
+    """Compute strictly causal 7-day rolling return correlation vs BTC on completed 1H bars."""
+    if candles_1h is None or btc_candles_1h is None:
+        return 0.75
+    try:
+        ts_s, _, _, _, c_s = _extract_completed_ohlcv(candles_1h, 3600, now, min_periods + 2)
+        ts_b, _, _, _, c_b = _extract_completed_ohlcv(btc_candles_1h, 3600, now, min_periods + 2)
+    except ValueError:
+        return 0.75
+
+    if len(ts_s) == len(ts_b) and np.array_equal(ts_s, ts_b) and np.allclose(c_s, c_b):
+        return 1.0
+
+    _, idx_s, idx_b = np.intersect1d(ts_s, ts_b, assume_unique=False, return_indices=True)
+    if len(idx_s) < min_periods + 1:
+        return 0.75
+
+    cs = c_s[idx_s]
+    cb = c_b[idx_b]
+    # Enforce contiguous matching timestamps across return pairs where possible
+    ts_common = ts_s[idx_s]
+    rs = np.diff(cs) / np.maximum(cs[:-1], 1e-12)
+    rb = np.diff(cb) / np.maximum(cb[:-1], 1e-12)
+    valid = (np.diff(ts_common) == 3600) & np.isfinite(rs) & np.isfinite(rb)
+    rs = rs[valid][-window_hours:]
+    rb = rb[valid][-window_hours:]
+    if len(rs) < min_periods:
+        return 0.75
+    sd_s = float(np.std(rs, ddof=1))
+    sd_b = float(np.std(rb, ddof=1))
+    if sd_s <= 1e-12 or sd_b <= 1e-12:
+        return 0.75
+    corr = float(np.corrcoef(rs, rb)[0, 1])
+    if not np.isfinite(corr):
+        return 0.75
+    return float(np.clip(corr, 0.0, 1.0))
+
+
+def estimate_open_swing_risk_items(
+    account_positions: dict,
+    in_flight_orders: dict,
+    open_risk_meta: dict,
+    pair_corrs: dict,
+    equity: float,
+    exclude_pair: str = "",
+    fallback_stop_pct: float = 0.02,
+) -> List[Tuple[float, float, float]]:
+    """Build (side_sign, rem_risk_frac, corr_btc) list for live open/pending SWING exposure."""
+    if equity <= 0.0:
+        return []
+    items: List[Tuple[float, float, float]] = []
+    seen_pairs = set()
+
+    for pos in (account_positions or {}).values():
+        pair = getattr(pos, "trading_pair", "") or ""
+        if not pair or pair == exclude_pair:
+            continue
+        amt = float(getattr(pos, "amount", 0) or 0)
+        if abs(amt) <= 1e-12:
+            continue
+        seen_pairs.add(pair)
+        meta = (open_risk_meta or {}).get(pair)
+        if isinstance(meta, dict) and meta.get("mode") in ("CHOP_MR", "CHOP_B3"):
+            continue
+        sgn = 1.0 if amt > 0 else -1.0
+        qty = abs(amt)
+        rem_loss: Optional[float] = None
+        if isinstance(meta, dict) and meta.get("side") == (1 if sgn > 0 else -1):
+            entry_px = float(meta.get("entry_price") or getattr(pos, "entry_price", 0) or 0)
+            sl_px = float(meta.get("stop_loss") or 0)
+            if entry_px > 0 and sl_px > 0:
+                trail_trig = float(meta.get("trail_trig") or 0.016)
+                trail_pb = float(meta.get("trail_pb") or 0.006)
+                if sgn > 0:
+                    peak = max(entry_px, float(meta.get("peak") or entry_px))
+                    eff_sl = sl_px
+                    if (peak - entry_px) / entry_px >= trail_trig:
+                        eff_sl = max(eff_sl, peak * (1.0 - trail_pb))
+                    rem_loss = max(0.0, (entry_px - eff_sl) * qty)
+                else:
+                    trough = min(entry_px, float(meta.get("trough") or entry_px))
+                    eff_sl = sl_px
+                    if (entry_px - trough) / entry_px >= trail_trig:
+                        eff_sl = min(eff_sl, trough * (1.0 + trail_pb))
+                    rem_loss = max(0.0, (eff_sl - entry_px) * qty)
+        if rem_loss is None:
+            ref_px = float(getattr(pos, "entry_price", 0) or getattr(pos, "mark_price", 0) or 0)
+            rem_loss = qty * ref_px * fallback_stop_pct if ref_px > 0 else 0.0
+        if rem_loss > 0.0:
+            items.append((sgn, rem_loss / equity, float((pair_corrs or {}).get(pair, 0.75))))
+
+    for order in (in_flight_orders or {}).values():
+        if getattr(order, "is_done", True):
+            continue
+        pair = getattr(order, "trading_pair", "") or ""
+        if not pair or pair == exclude_pair or pair in seen_pairs:
+            continue
+        meta = (open_risk_meta or {}).get(pair)
+        if not isinstance(meta, dict) or meta.get("mode", "SWING") != "SWING":
+            continue
+        seen_pairs.add(pair)
+        sgn = float(meta.get("side") or 1)
+        entry_px = float(meta.get("entry_price") or 0)
+        sl_px = float(meta.get("stop_loss") or 0)
+        amt = float(meta.get("amount") or getattr(order, "amount", 0) or 0)
+        if entry_px > 0 and sl_px > 0 and amt > 0:
+            rem_loss = abs(entry_px - sl_px) * amt
+            if rem_loss > 0.0:
+                items.append((sgn, rem_loss / equity, float((pair_corrs or {}).get(pair, 0.75))))
+
+    return items
+
+
+def update_equity_curve_state(
+    state: Optional[dict],
+    now: float,
+    curr_equity: float,
+    eq_ma_days: int = 30,
+    state_path: Optional[Union[str, Path]] = None,
+) -> Tuple[dict, float, List[float]]:
+    """Update peak equity and strictly prior-day daily equity closes with optional atomic persistence."""
+    utc_day = datetime.fromtimestamp(float(now), tz=timezone.utc).strftime("%Y-%m-%d")
+    cur_state = dict(state) if isinstance(state, dict) else {}
+    daily_close = dict(cur_state.get("daily_close") or {})
+
+    if not cur_state and state_path is not None:
+        p = Path(state_path)
+        if p.exists():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cur_state = loaded
+                    daily_close = dict(loaded.get("daily_close") or {})
+            except Exception:
+                pass
+
+    prev_peak = float(cur_state.get("peak_equity") or 0.0)
+    peak_equity = max(prev_peak, float(curr_equity)) if curr_equity > 0 else prev_peak
+    prev_day_saved = cur_state.get("last_day")
+    last_flush = float(cur_state.get("last_flush_ts") or 0.0)
+
+    if curr_equity > 0:
+        daily_close[utc_day] = round(float(curr_equity), 2)
+    keep_n = max(int(eq_ma_days) + 5, 45)
+    if len(daily_close) > keep_n:
+        for old_k in sorted(daily_close.keys())[:-keep_n]:
+            del daily_close[old_k]
+
+    prior_days = [float(v) for k, v in sorted(daily_close.items()) if k < utc_day]
+    new_state = {
+        "peak_equity": round(peak_equity, 2),
+        "daily_close": daily_close,
+        "last_day": utc_day,
+        "last_flush_ts": last_flush,
+    }
+    if state_path is not None and curr_equity > 0:
+        should_flush = (prev_day_saved != utc_day) or (peak_equity > prev_peak + 1e-6) or ((now - last_flush) >= 300.0)
+        if should_flush:
+            new_state["last_flush_ts"] = float(now)
+            p = Path(state_path)
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_suffix(".tmp")
+                tmp.write_text(json.dumps(new_state, sort_keys=True), encoding="utf-8")
+                os.replace(tmp, p)
+            except Exception:
+                pass
+
+    return new_state, peak_equity, prior_days
+
+
+def compute_live_dd_risk_mult(
+    state: Optional[dict],
+    now: float,
+    curr_equity: float,
+    settings: MeanReversionSettings,
+) -> Tuple[dict, float]:
+    """Update shared equity state and compute drawdown + equity-MA de-risk multiplier."""
+    dd_thresh = float(getattr(settings, "dd_derisk_thresh", Decimal("0.08")))
+    dd_scale = float(getattr(settings, "dd_derisk_scale", Decimal("0.50")))
+    eq_ma_days = int(getattr(settings, "eq_ma_days", 30))
+    eq_ma_min_days = int(getattr(settings, "eq_ma_min_days", 10))
+    state_path = getattr(settings, "equity_state_file", None)
+
+    new_state, peak_eq, prior_days = update_equity_curve_state(
+        state=state,
+        now=now,
+        curr_equity=curr_equity,
+        eq_ma_days=eq_ma_days,
+        state_path=state_path,
+    )
+    mult = compute_dd_derisk_multiplier(
+        curr_equity=curr_equity,
+        peak_equity=peak_eq,
+        daily_eq_history=prior_days,
+        dd_thresh=dd_thresh,
+        dd_scale=dd_scale,
+        eq_ma_days=eq_ma_days,
+        eq_ma_min_days=eq_ma_min_days,
+    )
+    return new_state, mult
+
+
+def cap_swing_risk_fraction(
+    base_eff_risk: Decimal,
+    candidate_sign: float,
+    candidate_corr: float,
+    account_positions: dict,
+    in_flight_orders: dict,
+    open_risk_meta: dict,
+    pair_corrs: dict,
+    equity: float,
+    settings: MeanReversionSettings,
+    exclude_pair: str = "",
+) -> Optional[Decimal]:
+    """Apply concurrent unprotected scaling and correlation/open-risk budget to SWING risk."""
+    eff_risk = float(base_eff_risk)
+    if eff_risk <= 0.0:
+        return None
+    items = estimate_open_swing_risk_items(
+        account_positions=account_positions,
+        in_flight_orders=in_flight_orders,
+        open_risk_meta=open_risk_meta,
+        pair_corrs=pair_corrs,
+        equity=equity,
+        exclude_pair=exclude_pair,
+    )
+    same_side_items = [it for it in items if it[0] == candidate_sign]
+    if same_side_items:
+        unprot_2 = float(getattr(settings, "unprot_2nd_scale", Decimal("0.60")))
+        unprot_3 = float(getattr(settings, "unprot_3rd_scale", Decimal("0.40")))
+        if unprot_2 < 1.0 or unprot_3 < 1.0:
+            has_prot = False
+            for pos in (account_positions or {}).values():
+                pair = getattr(pos, "trading_pair", "") or ""
+                if pair in ("", exclude_pair):
+                    continue
+                if float(getattr(pos, "amount", 0) or 0) * candidate_sign <= 0:
+                    continue
+                meta = (open_risk_meta or {}).get(pair)
+                if isinstance(meta, dict) and meta.get("mode", "SWING") != "SWING":
+                    continue
+                upnl = getattr(pos, "unrealized_pnl", None)
+                if upnl is not None and float(upnl) >= 0.0:
+                    has_prot = True
+                    break
+            if not has_prot:
+                eff_risk *= (unprot_2 if len(same_side_items) == 1 else unprot_3)
+
+    max_open = getattr(settings, "max_open_risk_pct", None)
+    if max_open is not None and float(max_open) > 0.0:
+        max_open_f = float(max_open)
+        if bool(getattr(settings, "corr_risk_budget", True)):
+            capped = solve_corr_factor_risk_cap(
+                open_risk_items=items,
+                candidate_sign=candidate_sign,
+                candidate_corr=candidate_corr,
+                desired_risk=eff_risk,
+                max_factor_risk=max_open_f,
+                min_rem_budget=0.003,
+            )
+            if capped is None:
+                return None
+            eff_risk = capped
+        else:
+            rem_budget = max_open_f - sum(r for _, r, _ in items)
+            if rem_budget < 0.003:
+                return None
+            eff_risk = min(eff_risk, rem_budget)
+
+    return Decimal(f"{eff_risk:.6f}")
 
 
 @dataclass(frozen=True)

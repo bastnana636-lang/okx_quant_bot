@@ -25,7 +25,7 @@
 1. **主引擎：多周期共振双向波段 (`SWING` / `human_swing`)**
    - **因果多周期体制过滤**：仅读取已收盘的高周期 K 线（`4h`、`1h`、`15m`、`5m`），跨控制器共享缓存市场状态。做多需同时满足本币种 `4H Close > EMA20 > EMA50` 且 `EMA20` 上行、BTC 4H 同向共振（`require_btc_4h: true`）、11 币种全市场广度 `>= 60%`（`Close_1h > EMA20_1h` 且 `Close_4h > EMA20_4h`）及 12h 截面中位收益为正（做空反之）。
    - **5m 顺势回踩动能入场**：在趋势体制放行后，捕捉 5m K 线在 `EMA144 / EMA288` 趋势排列下回踩 `EMA12 / EMA36` 企稳收阳（或承压收阴）、配合 `MACD` 柱线与 `RSI(9)` 动能的信号，通过 `LIMIT_MAKER` 挂单入场；同时拦截偏离 `EMA144` 超过 `1.2 * ATR(15m)` 的过度追尾单。
-   - **等风险定仓与软降仓**：单笔风险预算为可用权益的 `1.5%`（`risk_frac: 0.015`），单笔保证金受限于 `min(权益 20%, 2,500 USDT)` 及各交易对名义上限；当 4H 72h 路径效率 `er4h < 0.22` 时自动半仓缩容（`0.5x`）。
+   - **等风险定仓、相关性风险预算与动态降仓**：单笔风险预算为可用权益的 `1.5%`（`risk_frac: 0.015`），单笔保证金按纯权益 `20%` 比例动态放大（取消固定 `$2,500` 上限，释放复利空间）；启用 7 天 BTC 相关性单因子风险预算（`max_open_risk_pct: 0.032`、`corr_risk_budget: true`）与净值曲线自适应降仓（当回撤 `>= 8%` 且低于 `30d` 权益均线时自动降仓至 `0.50x`，恢复后自动回升）；当 4H 72h 路径效率 `er4h < 0.22` 时自动半仓缩容（`0.5x`）。
    - **自适应 ATR 止损与追踪止盈**：15m Wilder ATR(14) 止损 `max(2.0 * ATR_15m, 0.8%)`（上限 `15%`），目标止盈 `+4.5%`，并启用波动率自适应追踪止盈（激活阈值 `1.2% ~ 1.8%`，回撤阈值 `0.45% ~ 0.65%`），最长持仓 `24 小时`（`86,400s`）。
 
 2. **震荡引擎 A：局部均值回归 (`CHOP_MR`)**
@@ -94,20 +94,20 @@ quant_okx_trader/
 
 | 交易对 | 控制器配置 | 最大名义上限 (USDT) | 杠杆 | 单笔风险 (`risk_frac`) | 止盈目标 | ATR 止损倍数 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **BTC-USDT** | `conf_okx_pmm_btc.yml` | 37,500 | 15x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **ETH-USDT** | `conf_okx_pmm_eth.yml` | 37,500 | 15x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **SOL-USDT** | `conf_okx_pmm_sol.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **DOGE-USDT** | `conf_okx_pmm_doge.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **XRP-USDT** | `conf_okx_pmm_xrp.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **ADA-USDT** | `conf_okx_pmm_ada.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **SUI-USDT** | `conf_okx_pmm_sui.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **LINK-USDT** | `conf_okx_pmm_link.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **LTC-USDT** | `conf_okx_pmm_ltc.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **AVAX-USDT** | `conf_okx_pmm_avax.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
-| **ZEC-USDT** | `conf_okx_pmm_zec.yml` | 25,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **BTC-USDT** | `conf_okx_pmm_btc.yml` | 300,000 | 15x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **ETH-USDT** | `conf_okx_pmm_eth.yml` | 300,000 | 15x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **SOL-USDT** | `conf_okx_pmm_sol.yml` | 200,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **DOGE-USDT** | `conf_okx_pmm_doge.yml` | 200,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **XRP-USDT** | `conf_okx_pmm_xrp.yml` | 200,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **ADA-USDT** | `conf_okx_pmm_ada.yml` | 200,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **SUI-USDT** | `conf_okx_pmm_sui.yml` | 200,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **LINK-USDT** | `conf_okx_pmm_link.yml` | 200,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **LTC-USDT** | `conf_okx_pmm_ltc.yml` | 200,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **AVAX-USDT** | `conf_okx_pmm_avax.yml` | 200,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
+| **ZEC-USDT** | `conf_okx_pmm_zec.yml` | 200,000 | 10x | 1.5% | 4.5%（含自适应追踪） | 2.0x (15m ATR, 0.8%~15%) |
 
 其它统一核心参数（位于 `conf/controllers/conf_okx_pmm_*.yml`）：
-- **仓位与并发上限**：`max_positions: 3`、`margin_ratio: 0.20`、`max_margin_cap: 2500`、`long_only: false`
+- **仓位与风险预算**：`max_positions: 3`、`margin_ratio: 0.20`、`max_margin_cap: null`（纯权益比例）、`max_open_risk_pct: 0.032`、`corr_risk_budget: true`、`dd_derisk_thresh: 0.08`、`dd_derisk_scale: 0.50`、`eq_ma_days: 30`、`long_only: false`
 - **冷却与时效**：`executor_refresh_time: 300`（5 分钟未成交重报）、`cooldown_time: 3600`、`stop_loss_cooldown_time: 3600`、`time_limit: 86400`
 - **广度与追踪细节**：`min_breadth_frac: 0.60`、`er4h_soft_thresh: 0.22`、`er4h_soft_scale: 0.50`、`max_dist_e144_atr15: 1.2`、`trail_atr_mult: 3.2`（`0.012~0.018` 激活，`0.375` 比例回撤 `0.0045~0.0065`）
 
@@ -254,7 +254,7 @@ python3 -m pytest -q test/strategy_unit
 当前运行结果：
 
 ```text
-140 passed, 2 warnings
+144 passed, 2 warnings
 ```
 
 > 若需运行 `test/hummingbot/` 下的连接器集成测试（如 `test_okx_stability_fixes.py`），需先安装完整 Hummingbot 环境依赖（例如通过 `make install` 或在 `hummingbot` 容器内执行）。

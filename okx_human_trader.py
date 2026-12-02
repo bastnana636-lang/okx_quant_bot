@@ -6,7 +6,7 @@ OKX Perpetual Trend-Regime Swing Trader (Holding Period <= 1 Day)
 严格遵循实盘时序因果律：绝对无任何未来函数 (Zero Lookahead Bias)
 - 初始本金: 10,000 USDT
 - 杠杆上限: 主流币(BTC, ETH) 15x; 山寨币(SOL, DOGE, XRP, ADA, SUI, LINK, LTC, AVAX, ZEC) 10x
-- 等风险资金管理: 按单笔最大风险权益 1.5% 结合 15m ATR 止损距离反算名义仓位 (单笔保证金不超过权益 20% 与 2,500 USDT 上限)，最多同时持仓 3 笔
+- 等风险资金管理: 按单笔最大风险权益 1.5% 结合 15m ATR 止损距离反算名义仓位 (单笔保证金按纯权益 20% 比例动态放大，支持可选硬上限，搭配 7 天 BTC 相关性因子风险预算 <= 3.2% 与回撤>=8% 且跌破 30d 净值均线半仓降险)
 - 真实交易摩擦建模: 入场采用 Post-Only Maker 挂单 (0.02% 手续费, 0 滑点); 主动/被动市价离场 (SL_ATR / TRAILING_STOP / TIME_LIMIT) 按 Taker 0.05% + 0.02% 滑点结算, 固定目标限价止盈 (TP_TARGET) 按 Maker 0.02% 结算
 - 资金费率建模: 每 8 小时 (00/08/16 UTC) 按名义价值结算资金费 (默认 0.01%/8h, 多头付费、空头收取)
 - 强平风险建模: 按逐仓保证金与维持保证金率推算强平价，K 线穿越强平价按损失全部保证金结算
@@ -40,8 +40,10 @@ import pandas as pd
 from regime_engine import (
     RegimeConfig,
     compute_chop_masks,
+    compute_dd_derisk_multiplier,
     compute_regime_masks,
     precompute_regime_features,
+    solve_corr_factor_risk_cap,
 )
 
 DATA_DIR = Path("data/okx_candles")
@@ -98,25 +100,27 @@ def _compute_trail_params(
     return trig, pb
 
 
+def _position_rem_risk(ap: Position, current_mtm_equity: float) -> float:
+    """Compute remaining downside risk-to-stop for a single open position as a fraction of equity."""
+    if ap.side == "LONG":
+        eff_sl = ap.stop_loss
+        if (ap.peak - ap.entry_price) / ap.entry_price >= ap.trail_trig:
+            eff_sl = max(eff_sl, ap.peak * (1.0 - ap.trail_pb))
+        rem_loss = max(0.0, (ap.entry_price - eff_sl) * ap.quantity)
+    else:
+        eff_sl = ap.stop_loss
+        if (ap.entry_price - ap.trough) / ap.entry_price >= ap.trail_trig:
+            eff_sl = min(eff_sl, ap.trough * (1.0 + ap.trail_pb))
+        rem_loss = max(0.0, (eff_sl - ap.entry_price) * ap.quantity)
+    return rem_loss / max(current_mtm_equity, 1e-9)
+
+
 def _compute_open_portfolio_risk(
     active_positions: Dict[str, Position],
     current_mtm_equity: float,
 ) -> float:
     """Compute remaining downside risk-to-stop across open positions as a fraction of equity."""
-    open_risk = 0.0
-    for ap in active_positions.values():
-        if ap.side == "LONG":
-            eff_sl = ap.stop_loss
-            if (ap.peak - ap.entry_price) / ap.entry_price >= ap.trail_trig:
-                eff_sl = max(eff_sl, ap.peak * (1.0 - ap.trail_pb))
-            rem_loss = max(0.0, (ap.entry_price - eff_sl) * ap.quantity)
-        else:
-            eff_sl = ap.stop_loss
-            if (ap.entry_price - ap.trough) / ap.entry_price >= ap.trail_trig:
-                eff_sl = min(eff_sl, ap.trough * (1.0 + ap.trail_pb))
-            rem_loss = max(0.0, (eff_sl - ap.entry_price) * ap.quantity)
-        open_risk += rem_loss / max(current_mtm_equity, 1e-9)
-    return open_risk
+    return sum(_position_rem_risk(ap, current_mtm_equity) for ap in active_positions.values())
 
 
 def _precompute_chop_features(
@@ -540,7 +544,7 @@ def run_human_trading_simulation(
     initial_capital: float = 10000.0,
     max_positions: int = 3,
     margin_ratio: float = 0.20,
-    max_margin_cap: float = 2500.0,
+    max_margin_cap: Optional[float] = None,
     btc_eth_lev: float = 15.0,
     alt_lev: float = 10.0,
     swing_tp: float = 0.045,
@@ -570,11 +574,17 @@ def run_human_trading_simulation(
     trail_pb_ratio: float = 0.375,
     trail_pb_min: float = 0.0045,
     trail_pb_max: float = 0.0065,
-    # Idea 2: Concurrent same-side unprotected scaling & open-risk cap
+    # Idea 2: Concurrent same-side unprotected scaling & 7d BTC correlation factor risk budget
     unprot_2nd_scale: float = 0.60,
     unprot_3rd_scale: float = 0.40,
     prot_profit_thresh: float = 0.0,
-    max_open_risk_pct: Optional[float] = None,
+    max_open_risk_pct: Optional[float] = 0.032,
+    corr_risk_budget: bool = True,
+    # Drawdown + Equity Curve MA adaptive de-risking
+    dd_derisk_thresh: float = 0.08,
+    dd_derisk_scale: float = 0.50,
+    eq_ma_days: int = 30,
+    eq_ma_min_days: int = 10,
     # Idea 3: 4H path efficiency & whipsaw regime scaling/gating
     er4h_soft_thresh: float = 0.22,
     er4h_soft_scale: float = 0.50,
@@ -752,6 +762,9 @@ def run_human_trading_simulation(
     day_start_chop_pnl = 0.0
     swing_cum_pnl = 0.0
     chop_cum_pnl = 0.0
+    peak_eq = initial_capital
+    daily_eq_history: List[float] = []
+    prev_day_equity: Optional[float] = None
 
     start_bar = 288 if start_bar_override is None else max(288, start_bar_override)
     end_bar = (n_bars - 1) if end_bar_override is None else min(n_bars - 1, end_bar_override)
@@ -1021,11 +1034,25 @@ def run_human_trading_simulation(
 
         bar_day = bar_dates[i]
         if bar_day != day_key:
+            if prev_day_equity is not None:
+                daily_eq_history.append(prev_day_equity)
             day_key = bar_day
             day_start_swing_equity = swing_only_equity
             day_start_chop_pnl = chop_only_pnl
 
         swing_equity_ref = swing_only_equity if isolate_swing_equity else current_mtm_equity
+        prev_day_equity = swing_equity_ref
+        if swing_equity_ref > peak_eq:
+            peak_eq = swing_equity_ref
+        dd_risk_mult = compute_dd_derisk_multiplier(
+            curr_equity=swing_equity_ref,
+            peak_equity=peak_eq,
+            daily_eq_history=daily_eq_history,
+            dd_thresh=dd_derisk_thresh,
+            dd_scale=dd_derisk_scale,
+            eq_ma_days=eq_ma_days,
+            eq_ma_min_days=eq_ma_min_days,
+        )
 
         # --- 步骤 2A: 行情研判 + 候选竞争打分 + SWING 顺势开仓 ---
         if len(active_positions) < max_positions and cash > 500:
@@ -1101,6 +1128,7 @@ def run_human_trading_simulation(
 
                 eff_risk_pct = risk_per_trade_pct
                 if eff_risk_pct is not None and eff_risk_pct > 0:
+                    eff_risk_pct *= dd_risk_mult
                     if whipsaw_hit and whipsaw_soft_scale > 0.0:
                         eff_risk_pct *= whipsaw_soft_scale
                     if er4h_soft_thresh > 0.0 and precomputed_regime is not None and "er4h_18" in precomputed_regime[sym]:
@@ -1124,14 +1152,46 @@ def run_human_trading_simulation(
                             eff_risk_pct *= scale
 
                     if max_open_risk_pct is not None and max_open_risk_pct > 0.0:
-                        open_risk = _compute_open_portfolio_risk(active_positions, swing_equity_ref)
-                        rem_budget = max_open_risk_pct - open_risk
-                        if rem_budget < 0.003:
-                            continue
-                        eff_risk_pct = min(eff_risk_pct, rem_budget)
+                        if corr_risk_budget and precomputed_regime is not None:
+                            open_risk_items = [
+                                (
+                                    1.0 if p.side == "LONG" else -1.0,
+                                    _position_rem_risk(p, swing_equity_ref),
+                                    float(precomputed_regime[p.symbol]["corr_btc_7d"][i])
+                                    if "corr_btc_7d" in precomputed_regime.get(p.symbol, {})
+                                    else 0.75,
+                                )
+                                for p in active_positions.values()
+                            ]
+                            cand_corr = (
+                                float(precomputed_regime[sym]["corr_btc_7d"][i])
+                                if "corr_btc_7d" in precomputed_regime.get(sym, {})
+                                else 0.75
+                            )
+                            capped_risk = solve_corr_factor_risk_cap(
+                                open_risk_items=open_risk_items,
+                                candidate_sign=1.0 if side == "LONG" else -1.0,
+                                candidate_corr=cand_corr,
+                                desired_risk=eff_risk_pct,
+                                max_factor_risk=max_open_risk_pct,
+                                min_rem_budget=0.003,
+                            )
+                            if capped_risk is None:
+                                continue
+                            eff_risk_pct = capped_risk
+                        else:
+                            open_risk = _compute_open_portfolio_risk(active_positions, swing_equity_ref)
+                            rem_budget = max_open_risk_pct - open_risk
+                            if rem_budget < 0.003:
+                                continue
+                            eff_risk_pct = min(eff_risk_pct, rem_budget)
 
                 lev = btc_eth_lev if ("BTC" in sym or "ETH" in sym) else alt_lev
-                max_allowed_margin = min(swing_equity_ref * margin_ratio, max_margin_cap)
+                max_allowed_margin = (
+                    swing_equity_ref * margin_ratio
+                    if (max_margin_cap is None or max_margin_cap <= 0.0)
+                    else min(swing_equity_ref * margin_ratio, max_margin_cap)
+                )
                 if eff_risk_pct is not None and eff_risk_pct > 0:
                     target_nominal = (swing_equity_ref * eff_risk_pct) / max(stop_pct, 1e-6)
                     if max_nominal_cap is not None and max_nominal_cap > 0.0:
@@ -1328,7 +1388,13 @@ def generate_outputs(
     er4h_soft_scale: float = 0.50,
     max_dist_e144_atr15: Optional[float] = 1.2,
     btc_eth_lev: float = 15.0,
+    max_margin_cap: Optional[float] = None,
     max_nominal_cap: Optional[float] = None,
+    max_open_risk_pct: Optional[float] = 0.032,
+    corr_risk_budget: bool = True,
+    dd_derisk_thresh: float = 0.08,
+    dd_derisk_scale: float = 0.50,
+    eq_ma_days: int = 30,
     enable_chop_mr: bool = True,
     enable_chop_b3: bool = True,
     signal_ranking: str = "causal_roe",
@@ -1358,7 +1424,13 @@ def generate_outputs(
         er4h_soft_scale=er4h_soft_scale,
         max_dist_e144_atr15=max_dist_e144_atr15,
         btc_eth_lev=btc_eth_lev,
+        max_margin_cap=max_margin_cap,
         max_nominal_cap=max_nominal_cap,
+        max_open_risk_pct=max_open_risk_pct,
+        corr_risk_budget=corr_risk_budget,
+        dd_derisk_thresh=dd_derisk_thresh,
+        dd_derisk_scale=dd_derisk_scale,
+        eq_ma_days=eq_ma_days,
         enable_chop_mr=enable_chop_mr,
         enable_chop_b3=enable_chop_b3,
         signal_ranking=signal_ranking,
@@ -1564,6 +1636,11 @@ def generate_outputs(
         enh_parts.append(f"过滤偏离 EMA144 > `{max_dist_e144_atr15:.1f}*ATR15` 追尾单")
     if unprot_2nd_scale < 1.0 or unprot_3rd_scale < 1.0:
         enh_parts.append(f"同向未浮盈并发降仓 `{unprot_2nd_scale:.1f}x/{unprot_3rd_scale:.1f}x`")
+    if max_open_risk_pct is not None and max_open_risk_pct > 0:
+        budget_kind = "7d BTC 相关性因子风险预算" if corr_risk_budget else "组合未保护下行风险预算"
+        enh_parts.append(f"{budget_kind} `<= {max_open_risk_pct*100:.1f}%`")
+    if dd_derisk_thresh > 0 and dd_derisk_scale < 1.0:
+        enh_parts.append(f"净值回撤 `>={dd_derisk_thresh*100:.0f}%` 且跌破 `{eq_ma_days}d` 均线降仓 `{dd_derisk_scale:.2f}x`")
     if signal_ranking != "none":
         enh_parts.append(f"横截面候选排序 `{signal_ranking}`")
     if enable_chop_mr:
@@ -1575,12 +1652,13 @@ def generate_outputs(
     def _fmt_pnl(v: float) -> str:
         return f"+${v:,.2f}" if v >= 0 else f"-${abs(v):,.2f}"
 
+    margin_cap_str = "纯权益 20% 比例" if (max_margin_cap is None or max_margin_cap <= 0) else f"min(权益 20%, ${max_margin_cap:,.0f})"
     md_content = f"""# OKX 永续合约多引擎正交组合策略回测报告（{period_title}）
 
 > **测试标的**: OKX 永续合约 {len(SYMBOLS)} 大主流与高波币种 (`{sym_labels}`)  
 > **覆盖时间**: **{date_range_str}**  
 > **执行与成本模型**: **绝对零未来函数**。信号在第 $i$ 根 K 线收盘产生，次根开盘执行；{exec_desc}。  
-{regime_line}{enh_line}> **风控与定仓**: 单边 `SWING` 采用 15m ATR 止损 `max(2.0*ATR_15m, 0.8%)` + 等风险 1.5% 定仓；震荡期严格隔离独立风控，单笔保证金 ≤ 权益 `{chop_margin_ratio*100:.1f}%`（上限 `${chop_max_margin_cap:,.0f}`）、低杠杆 `{chop_leverage:.0f}x`，趋势恢复立即清仓让位。
+{regime_line}{enh_line}> **风控与定仓**: 单边 `SWING` 采用 15m ATR 止损 `max(2.0*ATR_15m, 0.8%)` + 等风险 1.5% 定仓（单笔保证金上限 `{margin_cap_str}`）；震荡期严格隔离独立风控，单笔保证金 ≤ 权益 `{chop_margin_ratio*100:.1f}%`（上限 `${chop_max_margin_cap:,.0f}`）、低杠杆 `{chop_leverage:.0f}x`，趋势恢复立即清仓让位。
 
 ---
 
@@ -1703,7 +1781,14 @@ if __name__ == "__main__":
     parser.add_argument("--er4h-soft-scale", type=float, default=0.50, help="Risk scale when 4H ER < threshold (default: 0.50)")
     parser.add_argument("--max-dist-e144-atr15", type=float, default=1.2, help="Max EMA144 stretch in 15m ATR units (<=0=off)")
     parser.add_argument("--btc-eth-lev", type=float, default=15.0, help="BTC/ETH leverage cap (default: 15.0)")
+    parser.add_argument("--max-margin-cap", type=float, default=0.0, help="Optional hard margin cap per SWING trade (<=0=pure 20%% equity ratio)")
     parser.add_argument("--max-nominal-cap", type=float, default=0.0, help="Optional hard nominal cap per trade (<=0=off)")
+    parser.add_argument("--max-open-risk-pct", type=float, default=0.032, help="Open portfolio risk budget fraction (<=0=off, default: 0.032)")
+    parser.add_argument("--no-corr-risk-budget", dest="corr_risk_budget", action="store_false", help="Use unweighted linear open risk instead of 7d BTC correlation factor risk")
+    parser.add_argument("--dd-derisk-thresh", type=float, default=0.08, help="Drawdown threshold for adaptive risk scaling (<=0=off, default: 0.08)")
+    parser.add_argument("--dd-derisk-scale", type=float, default=0.50, help="Risk multiplier when drawdown >= thresh and equity < MA (default: 0.50)")
+    parser.add_argument("--eq-ma-days", type=int, default=30, help="Daily equity MA window for drawdown de-risking (default: 30)")
+    parser.set_defaults(corr_risk_budget=True)
     parser.add_argument("--no-chop-mr", dest="enable_chop_mr", action="store_false", help="Disable regime-isolated local mean reversion engine")
     parser.add_argument("--no-chop-b3", dest="enable_chop_b3", action="store_false", help="Disable funding-rate extremes carry engine (B3)")
     parser.set_defaults(enable_chop_mr=True, enable_chop_b3=True)
@@ -1729,7 +1814,13 @@ if __name__ == "__main__":
         er4h_soft_scale=args.er4h_soft_scale,
         max_dist_e144_atr15=args.max_dist_e144_atr15 if args.max_dist_e144_atr15 > 0 else None,
         btc_eth_lev=args.btc_eth_lev,
+        max_margin_cap=args.max_margin_cap if args.max_margin_cap > 0 else None,
         max_nominal_cap=args.max_nominal_cap if args.max_nominal_cap > 0 else None,
+        max_open_risk_pct=args.max_open_risk_pct if args.max_open_risk_pct > 0 else None,
+        corr_risk_budget=args.corr_risk_budget,
+        dd_derisk_thresh=args.dd_derisk_thresh,
+        dd_derisk_scale=args.dd_derisk_scale,
+        eq_ma_days=args.eq_ma_days,
         enable_chop_mr=args.enable_chop_mr,
         enable_chop_b3=args.enable_chop_b3,
         signal_ranking=args.signal_ranking,

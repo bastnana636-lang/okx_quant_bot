@@ -20,7 +20,7 @@ Retained Optimal Regime Combination:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -99,6 +99,7 @@ def precompute_regime_features(
 
         ema20_1h = df1h["c"].ewm(span=20, adjust=False).mean()
         df1h["ema20"] = ema20_1h
+        df1h["ret1h"] = df1h["c"].pct_change()
         df1h["ret12"] = df1h["c"] / df1h["c"].shift(12) - 1.0
         sym_1h[s] = df1h
 
@@ -118,6 +119,16 @@ def precompute_regime_features(
             "bear_4h": _align(bear_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "er4h_18": _align(er4h_18, fill_val=0.0, dtype=np.float64),
         }
+
+    # Causal 7-day (168h) rolling return correlation with BTC on completed 1H bars
+    btc_sym = "BTC-USDT-SWAP" if "BTC-USDT-SWAP" in features else symbols[0]
+    btc_ret1h = sym_1h[btc_sym]["ret1h"]
+    for s in symbols:
+        if s == btc_sym:
+            features[s]["corr_btc_7d"] = np.ones(n_bars, dtype=np.float64)
+        else:
+            corr_1h = sym_1h[s]["ret1h"].rolling(168, min_periods=48).corr(btc_ret1h)
+            features[s]["corr_btc_7d"] = np.clip(_align(corr_1h, fill_val=0.75, dtype=np.float64), 0.0, 1.0)
 
     # Cross-sectional 10-symbol breadth on aligned completed 1H grid
     common_1h_idx = sym_1h[symbols[0]].index
@@ -147,7 +158,6 @@ def precompute_regime_features(
     bear_frac_5m = _align(bear_frac_1h, fill_val=0.0, dtype=np.float64)
     med_ret12_5m = _align(med_ret12_1h, fill_val=0.0, dtype=np.float64)
 
-    btc_sym = "BTC-USDT-SWAP" if "BTC-USDT-SWAP" in features else symbols[0]
     btc_bull_4h = features[btc_sym]["bull_4h"]
     btc_bear_4h = features[btc_sym]["bear_4h"]
 
@@ -229,3 +239,92 @@ def compute_chop_masks(
         chop_mr_masks[s] = base_mr & sym_er_low
 
     return any_swing_regime, chop_pair_mask, chop_mr_masks
+
+
+def _corr_factor_moments(
+    open_risk_items: Iterable[Tuple[float, float, float]],
+) -> Tuple[float, float]:
+    """Return (systematic_signed_sum, idiosyncratic_variance) for single-factor BTC correlation risk."""
+    sys_sum = 0.0
+    idio_var = 0.0
+    for sgn, rem_risk, rho in open_risk_items:
+        if rem_risk <= 0.0:
+            continue
+        rho_c = float(np.clip(rho, 0.0, 1.0))
+        sys_sum += float(sgn) * float(rem_risk) * rho_c
+        idio_var += float(rem_risk) * float(rem_risk) * max(0.0, 1.0 - rho_c * rho_c)
+    return sys_sum, idio_var
+
+
+def compute_corr_factor_open_risk(
+    open_risk_items: Iterable[Tuple[float, float, float]],
+    extra_item: Optional[Tuple[float, float, float]] = None,
+) -> float:
+    """Compute single-factor BTC-correlation-adjusted open downside risk.
+
+    Each item is ``(side_sign, rem_risk_frac, corr_btc)`` with ``side_sign`` in
+    ``{+1.0, -1.0}``, ``rem_risk_frac >= 0``, and ``corr_btc`` in ``[0, 1]``.
+    """
+    items = list(open_risk_items)
+    if extra_item is not None:
+        items.append(extra_item)
+    sys_sum, idio_var = _corr_factor_moments(items)
+    return float(np.sqrt(sys_sum * sys_sum + idio_var))
+
+
+def solve_corr_factor_risk_cap(
+    open_risk_items: Sequence[Tuple[float, float, float]],
+    candidate_sign: float,
+    candidate_corr: float,
+    desired_risk: float,
+    max_factor_risk: Optional[float],
+    min_rem_budget: float = 0.003,
+) -> Optional[float]:
+    """Return max allowed per-trade risk <= desired_risk under correlation factor budget, or None if blocked."""
+    if desired_risk <= 0.0:
+        return None
+    if max_factor_risk is None or max_factor_risk <= 0.0:
+        return desired_risk
+
+    sys_sum, idio_var = _corr_factor_moments(open_risk_items)
+    cur_risk_sq = sys_sum * sys_sum + idio_var
+    cur_risk = float(np.sqrt(cur_risk_sq))
+    if cur_risk >= max_factor_risk - min_rem_budget:
+        return None
+
+    rho_k = float(np.clip(candidate_corr, 0.0, 1.0))
+    proj = sys_sum * float(candidate_sign) * rho_k
+    full_risk = float(np.sqrt(cur_risk_sq + 2.0 * proj * desired_risk + desired_risk * desired_risk))
+    if full_risk <= max_factor_risk:
+        return desired_risk
+
+    # Exact positive root of r^2 + 2 * proj * r - (B^2 - cur_risk^2) = 0
+    disc = proj * proj + (max_factor_risk * max_factor_risk - cur_risk_sq)
+    if disc <= 0.0:
+        return None
+    r_star = min(desired_risk, -proj + float(np.sqrt(disc)))
+    if r_star < min_rem_budget:
+        return None
+    return r_star
+
+
+def compute_dd_derisk_multiplier(
+    curr_equity: float,
+    peak_equity: float,
+    daily_eq_history: Sequence[float],
+    dd_thresh: float = 0.08,
+    dd_scale: float = 0.50,
+    eq_ma_days: int = 30,
+    eq_ma_min_days: int = 10,
+) -> float:
+    """Scale down risk when drawdown >= dd_thresh and equity < its trailing daily MA."""
+    if peak_equity <= 0.0 or curr_equity <= 0.0 or dd_thresh <= 0.0 or dd_scale >= 1.0:
+        return 1.0
+    curr_dd = (peak_equity - curr_equity) / peak_equity
+    if curr_dd < dd_thresh:
+        return 1.0
+    if eq_ma_days > 0 and len(daily_eq_history) >= eq_ma_min_days:
+        eq_ma = float(np.mean(daily_eq_history[-eq_ma_days:]))
+        if curr_equity >= eq_ma:
+            return 1.0
+    return float(dd_scale)

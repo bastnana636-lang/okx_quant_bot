@@ -317,3 +317,28 @@ def test_arbitrary_date_range_loader_and_simulation(tmp_path, monkeypatch):
     assert eq["dt"].iloc[0] >= pd.Timestamp("2026-01-13 00:00:00+00:00")
     assert eq["dt"].iloc[-1] <= pd.Timestamp("2026-01-15 23:59:59+00:00")
     assert isinstance(trades, pd.DataFrame)
+
+
+def test_corr_factor_risk_and_dd_derisk_helpers():
+    """Verify exact single-factor BTC correlation risk solver and DD+MA multiplier."""
+    from regime_engine import (
+        compute_corr_factor_open_risk,
+        compute_dd_derisk_multiplier,
+        solve_corr_factor_risk_cap,
+    )
+
+    # Identical correlation=1.0 sums linearly; lower correlation provides extra budget
+    r_high = solve_corr_factor_risk_cap([(1.0, 0.015, 0.90), (1.0, 0.009, 0.85)], 1.0, 0.90, 0.006, 0.028)
+    r_low = solve_corr_factor_risk_cap([(1.0, 0.015, 0.90), (1.0, 0.009, 0.85)], 1.0, 0.40, 0.006, 0.028)
+    assert r_high is not None and r_low is not None and r_low >= r_high
+    eff_low = compute_corr_factor_open_risk([(1.0, 0.015, 0.90), (1.0, 0.009, 0.85)], (1.0, r_low, 0.40))
+    assert eff_low <= 0.028 + 1e-9
+    # Full budget blocks additional correlated trade
+    assert solve_corr_factor_risk_cap([(1.0, 0.030, 1.0)], 1.0, 0.90, 0.015, 0.032) is None
+
+    # Drawdown + MA de-risking checks
+    hist = [10000.0] * 15
+    assert compute_dd_derisk_multiplier(9500.0, 10000.0, hist, 0.08, 0.50, 30, 10) == 1.0  # < 8% DD
+    assert compute_dd_derisk_multiplier(9100.0, 10000.0, hist, 0.08, 0.50, 30, 10) == 0.50  # >= 8% DD and < MA
+    hist_low = [8800.0] * 15
+    assert compute_dd_derisk_multiplier(9100.0, 10000.0, hist_low, 0.08, 0.50, 30, 10) == 1.0  # recovered above MA

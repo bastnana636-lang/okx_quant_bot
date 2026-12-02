@@ -254,17 +254,17 @@ def test_unready_shared_candle_feed_shows_warmup_progress(controller):
 def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
     script = yaml.safe_load((ROOT / 'conf/scripts/conf_okx_multi.yml').read_text())
     expected = {
-        'conf_okx_pmm_btc.yml': (15, D('37500')),
-        'conf_okx_pmm_eth.yml': (15, D('37500')),
-        'conf_okx_pmm_sol.yml': (10, D('25000')),
-        'conf_okx_pmm_doge.yml': (10, D('25000')),
-        'conf_okx_pmm_xrp.yml': (10, D('25000')),
-        'conf_okx_pmm_ada.yml': (10, D('25000')),
-        'conf_okx_pmm_sui.yml': (10, D('25000')),
-        'conf_okx_pmm_link.yml': (10, D('25000')),
-        'conf_okx_pmm_ltc.yml': (10, D('25000')),
-        'conf_okx_pmm_avax.yml': (10, D('25000')),
-        'conf_okx_pmm_zec.yml': (10, D('25000')),
+        'conf_okx_pmm_btc.yml': (15, D('300000')),
+        'conf_okx_pmm_eth.yml': (15, D('300000')),
+        'conf_okx_pmm_sol.yml': (10, D('200000')),
+        'conf_okx_pmm_doge.yml': (10, D('200000')),
+        'conf_okx_pmm_xrp.yml': (10, D('200000')),
+        'conf_okx_pmm_ada.yml': (10, D('200000')),
+        'conf_okx_pmm_sui.yml': (10, D('200000')),
+        'conf_okx_pmm_link.yml': (10, D('200000')),
+        'conf_okx_pmm_ltc.yml': (10, D('200000')),
+        'conf_okx_pmm_avax.yml': (10, D('200000')),
+        'conf_okx_pmm_zec.yml': (10, D('200000')),
     }
     assert set(script['controllers_config']) == set(expected)
     for name, (lev, cap) in expected.items():
@@ -277,6 +277,12 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.atr_stop_multiplier == D('2.0')
         assert runtime.min_stop_loss == D('0.008')
         assert runtime.risk_frac == D('0.015')
+        assert runtime.max_margin_cap is None
+        assert runtime.max_open_risk_pct == D('0.032')
+        assert runtime.corr_risk_budget is True
+        assert runtime.dd_derisk_thresh == D('0.08')
+        assert runtime.dd_derisk_scale == D('0.50')
+        assert runtime.eq_ma_days == 30
         assert runtime.swing_tp_pct == D('0.045')
         assert runtime.adaptive_trail is True
         assert runtime.require_btc_4h is True
@@ -598,6 +604,114 @@ def test_human_swing_chop_mr_entry_and_regime_exit_flatten(policy):
     assert len(stops) == 1
     assert stops[0].executor_id == "ex_chop"
     assert stops[0].keep_position is False
+
+
+def test_human_swing_corr_budget_and_dd_derisking(policy):
+    from controllers.market_making.human_swing import HumanSwingSnapshot
+
+    provider = MagicMock()
+    provider.time.return_value = 1800000000  # 2027-01-15 UTC
+    provider.ready = True
+    provider._human_swing_regime_cache = {
+        "pair_corrs": {"BTC-USDT": 1.0, "ETH-USDT": 0.90, "SOL-USDT": 0.90, "ZEC-USDT": 0.40}
+    }
+    # BTC: 12,000 notional * 1.5% stop = $180 (1.80%); ETH: 6,000 notional * 1.5% = $90 (0.90%)
+    # cur_factor_risk = ~2.61% (< 2.90%) -> ZEC (corr=0.40) gets larger budget than SOL (corr=0.90)
+    provider._human_swing_open_risk_meta = {
+        "BTC-USDT": {
+            "mode": "SWING", "side": 1, "entry_price": 100.0, "stop_loss": 98.5,
+            "trail_trig": 0.016, "trail_pb": 0.006, "peak": 100.0, "trough": 100.0, "amount": 120.0,
+        },
+        "ETH-USDT": {
+            "mode": "SWING", "side": 1, "entry_price": 100.0, "stop_loss": 98.5,
+            "trail_trig": 0.016, "trail_pb": 0.006, "peak": 100.0, "trough": 100.0, "amount": 60.0,
+        },
+    }
+    prior_hist = {f"2027-01-{d:02d}": 9800.0 for d in range(3, 15)}
+    provider._human_swing_equity_state = {"peak_equity": 10000.0, "daily_close": prior_hist}
+
+    connector = provider.get_connector.return_value
+    connector.in_flight_orders = {}
+    connector.get_leverage.return_value = 10
+    connector.get_balance.return_value = D("10000")
+    connector.get_available_balance.return_value = D("9000")
+    connector.account_positions = {
+        "btc": SimpleNamespace(trading_pair="BTC-USDT", amount=D("120"), entry_price=D("100"), unrealized_pnl=D("0")),
+        "eth": SimpleNamespace(trading_pair="ETH-USDT", amount=D("60"), entry_price=D("100"), unrealized_pnl=D("0")),
+    }
+    provider.get_price_by_type.side_effect = lambda c, p, kind: {
+        PriceType.BestBid: D("99.95"), PriceType.BestAsk: D("100.05"), PriceType.MidPrice: D("100.00"),
+    }[kind]
+    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
+    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
+    provider.get_trading_rules.return_value = SimpleNamespace(
+        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0")
+    )
+
+    snap = HumanSwingSnapshot(
+        candle_timestamp=1799999700, signal=1, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
+        rsi9=D("42.0"), er4h=D("0.35"), eff_risk_frac=D("0.015"),
+        regime_dir=1, reason="human_swing_long",
+    )
+
+    sol_cfg = policy.PMMSimpleConfig(
+        id="test_sol", trading_pair="SOL-USDT", total_amount_quote="200000", leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.045",
+        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=86400, executor_refresh_time=300,
+        max_margin_cap=None, max_open_risk_pct="0.032", corr_risk_budget=True,
+        dd_derisk_thresh="0.08", dd_derisk_scale="0.50", eq_ma_days=30,
+    )
+    sol_ctrl = policy.PMMSimpleController(sol_cfg, provider)
+    sol_ctrl._snapshot = snap
+    sol_actions = sol_ctrl.create_actions_proposal()
+    assert len(sol_actions) == 1
+
+    zec_cfg = policy.PMMSimpleConfig(
+        id="test_zec", trading_pair="ZEC-USDT", total_amount_quote="200000", leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.045",
+        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=86400, executor_refresh_time=300,
+        max_margin_cap=None, max_open_risk_pct="0.032", corr_risk_budget=True,
+        dd_derisk_thresh="0.08", dd_derisk_scale="0.50", eq_ma_days=30,
+    )
+    controller = policy.PMMSimpleController(zec_cfg, provider)
+    controller._snapshot = snap
+    zec_actions = controller.create_actions_proposal()
+    assert len(zec_actions) == 1
+    assert controller.processed_data["dd_risk_mult"] == D("1.0000")
+    # Low-correlation ZEC (0.40) receives strictly higher risk budget & notional than high-corr SOL (0.90)
+    assert controller.processed_data["eff_risk_frac"] > sol_ctrl.processed_data["eff_risk_frac"]
+    assert zec_actions[0].executor_config.amount > sol_actions[0].executor_config.amount
+
+    # When open factor risk exceeds max_open_risk_pct - 0.003 (e.g. ~3.10% >= 2.90%), entry is blocked
+    sol_ctrl._last_entry_candle = None
+    provider._human_swing_open_risk_meta["BTC-USDT"]["amount"] = 150.0
+    connector.account_positions["btc"].amount = D("150")
+    assert sol_ctrl.create_actions_proposal() == []
+    assert sol_ctrl.processed_data["reason"] == "corr_risk_budget_exhausted"
+
+    # Simulate 10%+ drawdown below peak & 30d MA -> dd_risk_mult drops to 0.5000
+    controller._last_entry_candle = None
+    connector.account_positions = {}
+    provider._human_swing_open_risk_meta = {}
+    connector.get_balance.return_value = D("8900")
+    connector.get_available_balance.return_value = D("8900")
+    actions_dd = controller.create_actions_proposal()
+    assert len(actions_dd) == 1
+    assert controller.processed_data["dd_risk_mult"] == D("0.5000")
+    assert controller.processed_data["eff_risk_frac"] == D("0.007500")
+    assert D("4400") <= actions_dd[0].executor_config.amount * actions_dd[0].executor_config.entry_price <= D("4455")
+
+    # When equity recovers above its 30d MA (even while still < peak), risk restores to 1.0000
+    controller._last_entry_candle = None
+    provider._human_swing_equity_state = {
+        "peak_equity": 10000.0,
+        "daily_close": {f"2027-01-{d:02d}": 8500.0 for d in range(3, 15)},
+    }
+    actions_rec = controller.create_actions_proposal()
+    assert len(actions_rec) == 1
+    assert controller.processed_data["dd_risk_mult"] == D("1.0000")
+    assert controller.processed_data["eff_risk_frac"] == D("0.015000")
 
 
 

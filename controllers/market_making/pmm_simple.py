@@ -72,14 +72,14 @@ class PMMSimpleController(ControllerBase):
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
                               interval="15m", max_records=max(self.config.atr_length + 10, 32)),
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
-                              interval="1h", max_records=40),
+                              interval="1h", max_records=180),
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
                               interval="4h", max_records=72),
             ]
             if (self.config.require_btc_4h or self.config.chop_mr_enabled or self.config.chop_funding_enabled) and self.config.trading_pair != "BTC-USDT":
                 configs.extend([
                     CandlesConfig(connector=self.config.connector_name, trading_pair="BTC-USDT",
-                                  interval="1h", max_records=40),
+                                  interval="1h", max_records=180),
                     CandlesConfig(connector=self.config.connector_name, trading_pair="BTC-USDT",
                                   interval="4h", max_records=72),
                 ])
@@ -348,6 +348,7 @@ class PMMSimpleController(ControllerBase):
                 c1h = self._get_candle_source(self.config.trading_pair, "1h", 40)
                 c4h = self._get_candle_source(self.config.trading_pair, "4h", 72)
                 shared_btc_4h, shared_breadth = self._get_shared_human_swing_regime(now)
+                self._update_shared_open_risk_meta(mid)
                 btc4h = None
                 if (shared_btc_4h is None and self.config.require_btc_4h) or self.config.chop_mr_enabled or self.config.chop_funding_enabled:
                     btc4h = (c4h if self.config.trading_pair == "BTC-USDT"
@@ -563,7 +564,11 @@ class PMMSimpleController(ControllerBase):
         """Cache BTC 4H and 11-coin market breadth across controllers on the same MarketDataProvider."""
         from collections import deque
         import numpy as np
-        from controllers.market_making.human_swing import compute_btc_4h_state, compute_market_breadth
+        from controllers.market_making.human_swing import (
+            compute_btc_4h_state,
+            compute_corr_btc_7d,
+            compute_market_breadth,
+        )
 
         feeds = getattr(self.market_data_provider, "candles_feeds", None)
         if not isinstance(feeds, dict) or not feeds:
@@ -611,16 +616,101 @@ class PMMSimpleController(ControllerBase):
                 btc_state = None
         btc_4h = (btc_state[0], btc_state[1]) if (self.config.require_btc_4h and btc_state is not None) else None
         breadth = compute_market_breadth(peer_arrays, now)
+        btc_1h = by_pair.get("BTC-USDT", {}).get("1h")
+        pair_corrs = {}
+        for pair, pair_map in by_pair.items():
+            if pair == "BTC-USDT":
+                pair_corrs[pair] = 1.0
+            elif "1h" in pair_map and btc_1h is not None:
+                pair_corrs[pair] = compute_corr_btc_7d(pair_map["1h"], btc_1h, now)
         try:
             self.market_data_provider._human_swing_regime_cache = {
                 "key": cache_key,
                 "btc_4h": btc_4h,
                 "btc_state": btc_state,
                 "breadth": breadth,
+                "pair_corrs": pair_corrs,
             }
         except Exception:
             pass
         return btc_4h, breadth
+
+    def _update_shared_open_risk_meta(self, mid: Decimal, pending_meta: Optional[dict] = None) -> None:
+        """Maintain shared per-pair open risk metadata across controllers on MarketDataProvider."""
+        meta_map = getattr(self.market_data_provider, "_human_swing_open_risk_meta", None)
+        if not isinstance(meta_map, dict):
+            meta_map = {}
+            try:
+                self.market_data_provider._human_swing_open_risk_meta = meta_map
+            except Exception:
+                return
+        if pending_meta is not None:
+            meta_map[self.config.trading_pair] = pending_meta
+            return
+
+        active_exec = next((ex for ex in getattr(self, "executors_info", []) if not getattr(ex, "is_done", True)), None)
+        if active_exec is None:
+            meta_map.pop(self.config.trading_pair, None)
+            return
+        ex_cfg = getattr(active_exec, "config", None)
+        level_id = getattr(ex_cfg, "level_id", "") or ""
+        mode = "CHOP_MR" if level_id.startswith("chop_mr") else ("CHOP_B3" if level_id.startswith("chop_b3") else "SWING")
+        entry_px = float(getattr(ex_cfg, "entry_price", 0) or 0)
+        tb = getattr(ex_cfg, "triple_barrier_config", None)
+        sl_pct = float(getattr(tb, "stop_loss", 0) or 0)
+        ts_cfg = getattr(tb, "trailing_stop", None)
+        side_int = 1 if getattr(ex_cfg, "side", None) == TradeType.BUY else -1
+        sl_px = entry_px * (1.0 - sl_pct) if side_int > 0 else entry_px * (1.0 + sl_pct)
+        prev = meta_map.get(self.config.trading_pair) or {}
+        mid_f = float(mid)
+        peak = max(entry_px, mid_f, float(prev.get("peak") or entry_px)) if entry_px > 0 else mid_f
+        trough = min(entry_px, mid_f, float(prev.get("trough") or entry_px)) if entry_px > 0 else mid_f
+        meta_map[self.config.trading_pair] = {
+            "mode": mode,
+            "side": side_int,
+            "entry_price": entry_px,
+            "stop_loss": sl_px,
+            "trail_trig": float(getattr(ts_cfg, "activation_price", 0.016) or 0.016),
+            "trail_pb": float(getattr(ts_cfg, "trailing_delta", 0.006) or 0.006),
+            "peak": peak,
+            "trough": trough,
+            "amount": float(getattr(ex_cfg, "amount", 0) or 0),
+        }
+
+    def _resolve_total_account_equity(self, connector) -> Optional[Decimal]:
+        """Return total USDT account equity (wallet balance + unrealized PnL) for drawdown tracking."""
+        total = self._read_decimal_balance(connector, "get_balance")
+        if total is None or total <= 0:
+            return None
+        unreal = Decimal("0")
+        for pos in (getattr(connector, "account_positions", None) or {}).values():
+            raw_upnl = getattr(pos, "unrealized_pnl", None)
+            if isinstance(raw_upnl, (int, float, Decimal, str)) and not isinstance(raw_upnl, bool):
+                try:
+                    val = Decimal(str(raw_upnl))
+                    if val.is_finite():
+                        unreal += val
+                except (InvalidOperation, ValueError):
+                    pass
+        eq = total + unreal
+        return eq if eq > 0 else total
+
+    def _get_live_dd_risk_mult(self, connector, now: float) -> Decimal:
+        """Compute shared drawdown + 30d equity MA risk scaling factor."""
+        from controllers.market_making.human_swing import compute_live_dd_risk_mult
+
+        total_eq = self._resolve_total_account_equity(connector)
+        if total_eq is None:
+            return Decimal("1")
+        state = getattr(self.market_data_provider, "_human_swing_equity_state", None)
+        if not isinstance(state, dict):
+            state = None
+        new_state, mult = compute_live_dd_risk_mult(state, now, float(total_eq), self.config)
+        try:
+            self.market_data_provider._human_swing_equity_state = new_state
+        except Exception:
+            pass
+        return Decimal(f"{mult:.4f}")
 
     def _collect_peer_regime_feeds(self):
         """Collect 1h/4h candle frames across all initialized feeds for cross-sectional breadth."""
@@ -817,7 +907,11 @@ class PMMSimpleController(ControllerBase):
             return []
         if not self._can_enter():
             return []
-        from controllers.market_making.human_swing import chop_mr_notional, human_swing_notional
+        from controllers.market_making.human_swing import (
+            cap_swing_risk_fraction,
+            chop_mr_notional,
+            human_swing_notional,
+        )
 
         config = self.config
         provider = self.market_data_provider
@@ -897,11 +991,32 @@ class PMMSimpleController(ControllerBase):
             else:
                 stop_pct = self._snapshot.stop_pct
                 tp_pct = config.swing_tp_pct
+                now = float(provider.time())
+                dd_mult = self._get_live_dd_risk_mult(connector, now)
+                regime_cache = getattr(provider, "_human_swing_regime_cache", None)
+                pair_corrs = regime_cache.get("pair_corrs", {}) if isinstance(regime_cache, dict) else {}
+                meta_map = getattr(provider, "_human_swing_open_risk_meta", None)
+                total_eq_ref = self._resolve_total_account_equity(connector) or effective_equity
+                capped_risk = cap_swing_risk_fraction(
+                    base_eff_risk=self._snapshot.eff_risk_frac * dd_mult,
+                    candidate_sign=1.0 if is_buy else -1.0,
+                    candidate_corr=float(pair_corrs.get(config.trading_pair, 1.0 if config.trading_pair == "BTC-USDT" else 0.75)),
+                    account_positions=getattr(connector, "account_positions", {}) or {},
+                    in_flight_orders=getattr(connector, "in_flight_orders", {}) or {},
+                    open_risk_meta=meta_map if isinstance(meta_map, dict) else {},
+                    pair_corrs=pair_corrs,
+                    equity=float(total_eq_ref),
+                    settings=config,
+                    exclude_pair=config.trading_pair,
+                )
+                if capped_risk is None:
+                    self.processed_data["reason"] = "corr_risk_budget_exhausted"
+                    return []
                 notional = human_swing_notional(
                     cap=config.total_amount_quote,
                     equity=effective_equity,
                     leverage=config.leverage,
-                    eff_risk_frac=self._snapshot.eff_risk_frac,
+                    eff_risk_frac=capped_risk,
                     stop_pct=stop_pct,
                     margin_ratio=config.margin_ratio,
                     max_margin_cap=config.max_margin_cap,
@@ -917,6 +1032,8 @@ class PMMSimpleController(ControllerBase):
                 extra_info = {
                     "trail_trig": self._snapshot.trail_trig,
                     "trail_pb": self._snapshot.trail_pb,
+                    "dd_risk_mult": dd_mult,
+                    "eff_risk_frac": capped_risk,
                 }
             if max_avail_notional is not None:
                 notional = min(notional, max_avail_notional)
@@ -952,6 +1069,23 @@ class PMMSimpleController(ControllerBase):
                 time_limit_order_type=OrderType.MARKET,
             ),
         )
+        if not (use_chop_mr or use_chop_b3):
+            sl_f = float(stop_pct)
+            px_f = float(price)
+            self._update_shared_open_risk_meta(
+                mid,
+                pending_meta={
+                    "mode": "SWING",
+                    "side": 1 if is_buy else -1,
+                    "entry_price": px_f,
+                    "stop_loss": px_f * (1.0 - sl_f) if is_buy else px_f * (1.0 + sl_f),
+                    "trail_trig": float(trailing.activation_price) if trailing is not None else 0.016,
+                    "trail_pb": float(trailing.trailing_delta) if trailing is not None else 0.006,
+                    "peak": px_f,
+                    "trough": px_f,
+                    "amount": float(amount),
+                },
+            )
         self._last_entry_candle = candle_ts
         self.processed_data.update({
             "reason": reason_tag,

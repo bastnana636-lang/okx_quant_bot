@@ -2,11 +2,11 @@
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, Optional
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 INTERVAL_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600}
 
@@ -56,10 +56,24 @@ class MeanReversionSettings(BaseModel):
     trail_pb_max: Decimal = Field(default=Decimal("0.0065"), gt=0, lt=1)
     max_positions: int = Field(default=3, ge=1, le=20)
     margin_ratio: Decimal = Field(default=Decimal("0.20"), gt=0, le=1)
-    max_margin_cap: Decimal = Field(default=Decimal("2500"), gt=0)
+    max_margin_cap: Optional[Decimal] = Field(default=None, gt=0)
+    max_open_risk_pct: Optional[Decimal] = Field(default=Decimal("0.032"), gt=0, lt=1)
+    corr_risk_budget: bool = True
+    dd_derisk_thresh: Decimal = Field(default=Decimal("0.08"), ge=0, lt=1)
+    dd_derisk_scale: Decimal = Field(default=Decimal("0.50"), gt=0, le=1)
+    eq_ma_days: int = Field(default=30, ge=0, le=365)
+    eq_ma_min_days: int = Field(default=10, ge=1, le=365)
+    equity_state_file: Optional[str] = None
     unprot_2nd_scale: Decimal = Field(default=Decimal("0.60"), gt=0, le=1)
     unprot_3rd_scale: Decimal = Field(default=Decimal("0.40"), gt=0, le=1)
     daily_loss_limit: Decimal = Field(default=Decimal("0.02"), ge=0, lt=1)
+
+    @field_validator("max_margin_cap", "max_open_risk_pct", mode="before")
+    @classmethod
+    def _validate_optional_positive_decimal(cls, value):
+        if value is None or value == "" or value == "null" or value == "None":
+            return None
+        return value
 
     # Regime-isolated local mean reversion (strictly gated to er4h < chop_mr_er_max & BTC 4H non-trending)
     chop_mr_enabled: bool = False
