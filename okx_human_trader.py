@@ -22,7 +22,11 @@ OKX Perpetual Trend-Regime Swing Trader (Holding Period <= 1 Day)
   5) 主流币名义仓位与杠杆对齐开关 (Idea 5): 支持 max_nominal_cap 与 btc_eth_lev 配置对齐.
 - 顺势双向波段执行:
   - 在满足行情研判的前提下, 5m K 线回踩 1h/3h 均线 (EMA12/EMA36) 企稳收阳/承压收阴配合 MACD 与 RSI9 动能开仓;
-  - 止损: max(2.0 * ATR14_15m, 0.8%); 自适应追踪止盈 (低波 ~1.2%/0.45%, 高波 ~1.8%/0.65%); 目标止盈: +4.5%; 最长持仓 <= 24 小时 (288 根 5m K 线).
+  - 止损: max(2.0 * ATR14_15m, 0.8%) (支持可选 15m 结构 Swing Low/High 兜底);
+  - 三阶梯对称/非对称退出架构:
+    1) 软保本 (SoftBE): 浮盈达 +0.8% 时将止损收紧至 -0.8 * ATR_15m, 抑制“浮盈转全损”而不误杀正常回踩;
+    2) 分批锁利 (Two-Stage TP1): 浮盈达 +2.0% 时 Maker 限价平仓 50% 锁利, 余仓止损上移至 +0.5% 保本微利线;
+    3) 1h Chandelier 结构追踪: 余仓由 1.5 * ATR_1h 追踪 (地板锁定 +0.5%), 目标止盈 +8.0%, 最长持仓 72 小时 (864 根 5m K 线).
 ========================================================================================
 """
 
@@ -39,6 +43,7 @@ import pandas as pd
 
 from regime_engine import (
     RegimeConfig,
+    _resample_completed,
     compute_chop_masks,
     compute_dd_derisk_multiplier,
     compute_regime_masks,
@@ -78,6 +83,20 @@ class Position:
     funding_paid: float = 0.0
     trail_trig: float = 0.016
     trail_pb: float = 0.006
+    init_margin: float = 0.0
+    init_nominal: float = 0.0
+    init_quantity: float = 0.0
+    orig_stop_loss: float = 0.0
+    entry_atr15: float = 0.0
+    entry_atr1h: float = 0.0
+    tp1_price: float = 0.0
+    tp1_done: bool = False
+    be_done: bool = False
+    be2_done: bool = False
+    trail_stop_px: Optional[float] = None
+    realized_pnl_partial: float = 0.0
+    realized_fees_partial: float = 0.0
+    realized_funding_partial: float = 0.0
 
 
 def _compute_trail_params(
@@ -100,27 +119,90 @@ def _compute_trail_params(
     return trig, pb
 
 
-def _position_rem_risk(ap: Position, current_mtm_equity: float) -> float:
+def _position_rem_risk(
+    ap: Position,
+    current_mtm_equity: float,
+    trail_mode: str = "pct",
+) -> float:
     """Compute remaining downside risk-to-stop for a single open position as a fraction of equity."""
     if ap.side == "LONG":
         eff_sl = ap.stop_loss
-        if (ap.peak - ap.entry_price) / ap.entry_price >= ap.trail_trig:
+        if trail_mode == "pct" and (ap.peak - ap.entry_price) / ap.entry_price >= ap.trail_trig:
             eff_sl = max(eff_sl, ap.peak * (1.0 - ap.trail_pb))
+        if ap.trail_stop_px is not None:
+            eff_sl = max(eff_sl, ap.trail_stop_px)
         rem_loss = max(0.0, (ap.entry_price - eff_sl) * ap.quantity)
     else:
         eff_sl = ap.stop_loss
-        if (ap.entry_price - ap.trough) / ap.entry_price >= ap.trail_trig:
+        if trail_mode == "pct" and (ap.entry_price - ap.trough) / ap.entry_price >= ap.trail_trig:
             eff_sl = min(eff_sl, ap.trough * (1.0 + ap.trail_pb))
+        if ap.trail_stop_px is not None:
+            eff_sl = min(eff_sl, ap.trail_stop_px)
         rem_loss = max(0.0, (eff_sl - ap.entry_price) * ap.quantity)
     return rem_loss / max(current_mtm_equity, 1e-9)
+
+
+def _compute_trail_stop_level(
+    pos: Position,
+    peak_or_trough: float,
+    atr15_val: float,
+    atr1h_val: float,
+    hh15_val: float,
+    ll15_val: float,
+    hh1h_val: float,
+    ll1h_val: float,
+    trail_mode: str,
+    trail_atr_pb_mult: float,
+    trail_floor_pct: float,
+) -> float:
+    """Compute strictly causal trailing stop price for the configured trailing architecture."""
+    a15 = atr15_val if (np.isfinite(atr15_val) and atr15_val > 0) else pos.entry_atr15
+    a1h = atr1h_val if (np.isfinite(atr1h_val) and atr1h_val > 0) else pos.entry_atr1h
+    if pos.side == "LONG":
+        if trail_mode == "pct":
+            lvl = peak_or_trough * (1.0 - pos.trail_pb)
+        elif trail_mode == "atr15_live":
+            lvl = peak_or_trough - trail_atr_pb_mult * a15
+        elif trail_mode == "chand_15m_roll":
+            ref_h = min(peak_or_trough, hh15_val) if np.isfinite(hh15_val) else peak_or_trough
+            lvl = ref_h - trail_atr_pb_mult * a15
+        elif trail_mode == "chand_1h_live":
+            lvl = peak_or_trough - trail_atr_pb_mult * a1h
+        elif trail_mode == "chand_1h_roll":
+            ref_h = min(peak_or_trough, hh1h_val) if np.isfinite(hh1h_val) else peak_or_trough
+            lvl = ref_h - trail_atr_pb_mult * a1h
+        else:
+            lvl = peak_or_trough * (1.0 - pos.trail_pb)
+        if trail_floor_pct > -0.99:
+            lvl = max(lvl, pos.entry_price * (1.0 + trail_floor_pct))
+        return lvl
+
+    if trail_mode == "pct":
+        lvl = peak_or_trough * (1.0 + pos.trail_pb)
+    elif trail_mode == "atr15_live":
+        lvl = peak_or_trough + trail_atr_pb_mult * a15
+    elif trail_mode == "chand_15m_roll":
+        ref_l = max(peak_or_trough, ll15_val) if np.isfinite(ll15_val) else peak_or_trough
+        lvl = ref_l + trail_atr_pb_mult * a15
+    elif trail_mode == "chand_1h_live":
+        lvl = peak_or_trough + trail_atr_pb_mult * a1h
+    elif trail_mode == "chand_1h_roll":
+        ref_l = max(peak_or_trough, ll1h_val) if np.isfinite(ll1h_val) else peak_or_trough
+        lvl = ref_l + trail_atr_pb_mult * a1h
+    else:
+        lvl = peak_or_trough * (1.0 + pos.trail_pb)
+    if trail_floor_pct > -0.99:
+        lvl = min(lvl, pos.entry_price * (1.0 - trail_floor_pct))
+    return lvl
 
 
 def _compute_open_portfolio_risk(
     active_positions: Dict[str, Position],
     current_mtm_equity: float,
+    trail_mode: str = "pct",
 ) -> float:
     """Compute remaining downside risk-to-stop across open positions as a fraction of equity."""
-    return sum(_position_rem_risk(ap, current_mtm_equity) for ap in active_positions.values())
+    return sum(_position_rem_risk(ap, current_mtm_equity, trail_mode=trail_mode) for ap in active_positions.values())
 
 
 def _precompute_chop_features(
@@ -209,6 +291,10 @@ def _build_closed_trade_record(
     """Compute realized PnL and build the standardized completed-trade log entry."""
     hold_bars = exit_bar - pos.entry_bar + 1
     hold_mins = hold_bars * 5
+    init_nom = pos.init_nominal if pos.init_nominal > 0 else pos.nominal_size
+    init_mrg = pos.init_margin if pos.init_margin > 0 else pos.margin
+    init_qty = pos.init_quantity if pos.init_quantity > 0 else pos.quantity
+
     gross_pnl = (
         (exit_price - pos.entry_price) * pos.quantity
         if pos.side == "LONG"
@@ -218,41 +304,51 @@ def _build_closed_trade_record(
     exit_nominal = exit_price * pos.quantity
     used_exit_fee = fee_rate if is_tp_exit else exit_fee_rate
     exit_fee = exit_nominal * used_exit_fee
-    total_fees = round(entry_fee + exit_fee, 2)
-    net_pnl = -round(pos.margin, 2) if liquidated else round(gross_pnl - total_fees - pos.funding_paid, 2)
+    rem_fees = round(entry_fee + exit_fee, 2)
+    rem_net = -round(pos.margin, 2) if liquidated else round(gross_pnl - rem_fees - pos.funding_paid, 2)
+
+    total_net = round(pos.realized_pnl_partial + rem_net, 2)
+    total_fees = round(pos.realized_fees_partial + rem_fees, 2)
+    total_funding = round(pos.realized_funding_partial + pos.funding_paid, 2)
+
+    if pos.tp1_done and init_qty > 0:
+        tp1_qty = max(0.0, init_qty - pos.quantity)
+        eff_exit_px = (pos.tp1_price * tp1_qty + exit_price * pos.quantity) / init_qty
+    else:
+        eff_exit_px = exit_price
     price_ret = (
-        (exit_price - pos.entry_price) / pos.entry_price
+        (eff_exit_px - pos.entry_price) / pos.entry_price
         if pos.side == "LONG"
-        else (pos.entry_price - exit_price) / pos.entry_price
+        else (pos.entry_price - eff_exit_px) / pos.entry_price
     )
-    roe_pct = round((net_pnl / max(pos.margin, 1e-9)) * 100.0, 2)
+    roe_pct = round((total_net / max(init_mrg, 1e-9)) * 100.0, 2)
     record = {
         "trade_id": pos.trade_id,
         "symbol": pos.symbol,
         "side": pos.side,
         "mode": pos.mode,
         "leverage": f"{pos.leverage:.0f}x",
-        "margin": round(pos.margin, 2),
-        "nominal_size": round(pos.nominal_size, 2),
+        "margin": round(init_mrg, 2),
+        "nominal_size": round(init_nom, 2),
         "entry_time": pos.entry_time.strftime("%Y-%m-%d %H:%M UTC"),
         "entry_price": round(pos.entry_price, 4),
         "exit_time": bar_end_dt.strftime("%Y-%m-%d %H:%M UTC"),
-        "exit_price": round(exit_price, 4),
-        "stop_loss": round(pos.stop_loss, 4),
+        "exit_price": round(eff_exit_px, 4),
+        "stop_loss": round(pos.orig_stop_loss if pos.orig_stop_loss > 0 else pos.stop_loss, 4),
         "take_profit": round(pos.take_profit, 4),
         "hold_bars": hold_bars,
         "hold_mins": hold_mins,
         "total_fees": total_fees,
         "price_ret_pct": round(price_ret * 100.0, 3),
-        "net_pnl": net_pnl,
+        "net_pnl": total_net,
         "roe_pct": roe_pct,
-        "funding_paid": round(pos.funding_paid, 2),
+        "funding_paid": total_funding,
         "liq_price": round(pos.liq_price, 4),
         "account_equity": total_equity,
         "exit_reason": exit_reason,
         "entry_reason": pos.entry_reason,
     }
-    return record, net_pnl
+    return record, rem_net
 
 
 def next_funding_time(ts: pd.Timestamp, interval_hours: int = 8) -> pd.Timestamp:
@@ -547,11 +643,36 @@ def run_human_trading_simulation(
     max_margin_cap: Optional[float] = None,
     btc_eth_lev: float = 15.0,
     alt_lev: float = 10.0,
-    swing_tp: float = 0.045,
+    swing_tp: float = 0.08,
     swing_sl_mult: float = 2.0,
     swing_trail_trig: float = 0.016,
     swing_trail_pb: float = 0.006,
-    max_hold_bars: int = 288,
+    max_hold_bars: int = 864,
+    # Exit Asymmetry Upgrade: SoftBE + Two-Stage Partial TP1 + 1h Chandelier + Optional Structure SL
+    be_trig_pct: float = 0.008,
+    be_trig_atr_mult: float = 0.0,
+    be_lock_pct: float = 0.0015,
+    be_lock_atr_mult: float = -0.8,
+    be_half_sl: bool = False,
+    be2_trig_pct: float = 0.0,
+    be2_lock_pct: float = 0.005,
+    tp1_frac: float = 0.50,
+    tp1_pct: float = 0.020,
+    tp1_atr_mult: float = 0.0,
+    tp1_is_maker: bool = True,
+    tp1_move_be: bool = True,
+    tp1_be_lock_pct: Optional[float] = 0.005,
+    trail_mode: str = "chand_1h_live",
+    trail_arm_mode: str = "tp1",
+    trail_atr_pb_mult: float = 1.5,
+    trail_floor_pct: float = 0.005,
+    chand_lookback: int = 20,
+    exit_on_regime_flip_after_bars: int = 0,
+    struct_sl_tf: str = "none",
+    struct_sl_lookback: int = 8,
+    struct_sl_atr_buf: float = 0.5,
+    struct_sl_cap_pct: float = 0.05,
+    legacy_exit: bool = False,
     fee_rate: Optional[float] = None,
     slippage: Optional[float] = None,
     funding_rate: float = 0.0001,
@@ -624,6 +745,21 @@ def run_human_trading_simulation(
     end_date: Optional[str] = None,
     auto_fetch: bool = True,
 ):
+    if legacy_exit:
+        swing_tp = 0.045
+        max_hold_bars = 288
+        be_trig_pct = 0.0
+        be_trig_atr_mult = 0.0
+        be_lock_atr_mult = -99.0
+        be_half_sl = False
+        be2_trig_pct = 0.0
+        tp1_frac = 0.0
+        trail_mode = "pct"
+        trail_arm_mode = "trig"
+        trail_floor_pct = -1.0
+        exit_on_regime_flip_after_bars = 0
+        struct_sl_tf = "none"
+
     if execution == "taker":
         fee_rate = 0.0005 if fee_rate is None else fee_rate
         slippage = 0.0002 if slippage is None else slippage
@@ -649,8 +785,56 @@ def run_human_trading_simulation(
         )
     n_bars = len(common_ts)
 
-    if (regime_filter or stop_tf == "15m" or enable_chop_mr or enable_chop_b3 or chop_cfg is not None) and precomputed_regime is None:
+    if (
+        regime_filter
+        or stop_tf == "15m"
+        or enable_chop_mr
+        or enable_chop_b3
+        or chop_cfg is not None
+        or trail_mode != "pct"
+        or be_lock_atr_mult > -90.0
+        or struct_sl_tf == "15m"
+    ) and precomputed_regime is None:
         precomputed_regime = precompute_regime_features(common_ts, data, SYMBOLS)
+
+    struct_ext: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None
+    chand_15m_ext: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None
+    chand_1h_ext: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None
+    if struct_sl_tf in ("15m", "5m") or trail_mode in ("chand_15m_roll", "chand_1h_roll"):
+        bar_start_idx = pd.DatetimeIndex(common_ts)
+        bar_end_idx = bar_start_idx + pd.Timedelta(minutes=5)
+        if struct_sl_tf == "15m":
+            struct_ext = {}
+            for s in SYMBOLS:
+                sd = data[s]
+                df15 = _resample_completed(sd["o"], sd["h"], sd["l"], sd["c"], sd["v"], bar_start_idx, "15min")
+                lo = df15["l"].rolling(struct_sl_lookback, min_periods=1).min().reindex(bar_end_idx, method="ffill").to_numpy(dtype=np.float64)
+                hi = df15["h"].rolling(struct_sl_lookback, min_periods=1).max().reindex(bar_end_idx, method="ffill").to_numpy(dtype=np.float64)
+                struct_ext[s] = (lo, hi)
+        elif struct_sl_tf == "5m":
+            struct_ext = {
+                s: (
+                    pd.Series(data[s]["l"]).rolling(struct_sl_lookback, min_periods=1).min().to_numpy(dtype=np.float64),
+                    pd.Series(data[s]["h"]).rolling(struct_sl_lookback, min_periods=1).max().to_numpy(dtype=np.float64),
+                )
+                for s in SYMBOLS
+            }
+        if trail_mode == "chand_15m_roll":
+            chand_15m_ext = {}
+            for s in SYMBOLS:
+                sd = data[s]
+                df15 = _resample_completed(sd["o"], sd["h"], sd["l"], sd["c"], sd["v"], bar_start_idx, "15min")
+                lo = df15["l"].rolling(chand_lookback, min_periods=1).min().reindex(bar_end_idx, method="ffill").to_numpy(dtype=np.float64)
+                hi = df15["h"].rolling(chand_lookback, min_periods=1).max().reindex(bar_end_idx, method="ffill").to_numpy(dtype=np.float64)
+                chand_15m_ext[s] = (lo, hi)
+        elif trail_mode == "chand_1h_roll":
+            chand_1h_ext = {}
+            for s in SYMBOLS:
+                sd = data[s]
+                df1h = _resample_completed(sd["o"], sd["h"], sd["l"], sd["c"], sd["v"], bar_start_idx, "1h")
+                lo = df1h["l"].rolling(chand_lookback, min_periods=1).min().reindex(bar_end_idx, method="ffill").to_numpy(dtype=np.float64)
+                hi = df1h["h"].rolling(chand_lookback, min_periods=1).max().reindex(bar_end_idx, method="ffill").to_numpy(dtype=np.float64)
+                chand_1h_ext[s] = (lo, hi)
 
     regime_masks = None
     btc_had_short_ws = None
@@ -838,6 +1022,41 @@ def run_human_trading_simulation(
         completed_trades.append(rec)
         return net_val
 
+    def _settle_tp1(pos: Position) -> float:
+        nonlocal cash
+        frac = tp1_frac
+        close_qty = pos.quantity * frac
+        close_mrg = pos.margin * frac
+        close_nom = pos.nominal_size * frac
+        close_fund = pos.funding_paid * frac
+
+        px = pos.tp1_price
+        if not tp1_is_maker:
+            px = px * (1.0 - exit_slippage) if pos.side == "LONG" else px * (1.0 + exit_slippage)
+        gross_1 = (px - pos.entry_price) * close_qty if pos.side == "LONG" else (pos.entry_price - px) * close_qty
+        entry_fee_1 = close_nom * fee_rate
+        exit_fee_1 = (px * close_qty) * (fee_rate if tp1_is_maker else exit_fee_rate)
+        fees_1 = round(entry_fee_1 + exit_fee_1, 2)
+        net_1 = round(gross_1 - fees_1 - close_fund, 2)
+
+        cash += close_mrg + net_1
+        pos.quantity -= close_qty
+        pos.margin -= close_mrg
+        pos.nominal_size -= close_nom
+        pos.funding_paid -= close_fund
+        pos.realized_pnl_partial += net_1
+        pos.realized_fees_partial += fees_1
+        pos.realized_funding_partial += close_fund
+        pos.tp1_done = True
+        return net_1
+
+    def _is_trail_armed(pos: Position, gain: float) -> bool:
+        if trail_arm_mode == "tp1":
+            return pos.tp1_done
+        if trail_arm_mode == "trig_or_tp1":
+            return pos.tp1_done or (gain >= pos.trail_trig)
+        return gain >= pos.trail_trig
+
     for i in range(start_bar, end_bar):
         curr_dt = common_ts[i]
         next_dt = common_ts[i + 1]
@@ -858,6 +1077,16 @@ def run_human_trading_simulation(
                 pos.funding_paid += funding_cost if pos.side == "LONG" else -funding_cost
                 pos.next_funding_dt = pos.next_funding_dt + pd.Timedelta(hours=funding_interval_hours)
 
+            # Strictly causal higher-TF indicators known BEFORE bar `i` opens (`i-1`)
+            prev_idx = max(0, i - 1)
+            reg_sym = precomputed_regime.get(sym, {}) if precomputed_regime is not None else {}
+            atr15_prev = float(reg_sym["atr15m"][prev_idx]) if "atr15m" in reg_sym else float(sd["atr14"][prev_idx])
+            atr1h_prev = float(reg_sym["atr1h"][prev_idx]) if "atr1h" in reg_sym else (atr15_prev * 2.0)
+            hh15_prev = float(chand_15m_ext[sym][1][prev_idx]) if chand_15m_ext is not None else float("nan")
+            ll15_prev = float(chand_15m_ext[sym][0][prev_idx]) if chand_15m_ext is not None else float("nan")
+            hh1h_prev = float(chand_1h_ext[sym][1][prev_idx]) if chand_1h_ext is not None else float("nan")
+            ll1h_prev = float(chand_1h_ext[sym][0][prev_idx]) if chand_1h_ext is not None else float("nan")
+
             exit_price = None
             exit_reason = ""
             liquidated = False
@@ -871,15 +1100,28 @@ def run_human_trading_simulation(
                 prior_peak = pos.peak
                 gain_prior = (prior_peak - pos.entry_price) / pos.entry_price
                 trail_hit = False
-                if gain_prior >= pos.trail_trig:
-                    trail_px = prior_peak * (1.0 - pos.trail_pb)
+                trail_exit = pos.stop_loss
+                if _is_trail_armed(pos, gain_prior):
+                    trail_px = _compute_trail_stop_level(
+                        pos=pos, peak_or_trough=prior_peak, atr15_val=atr15_prev, atr1h_val=atr1h_prev,
+                        hh15_val=hh15_prev, ll15_val=ll15_prev, hh1h_val=hh1h_prev, ll1h_val=ll1h_prev,
+                        trail_mode=trail_mode, trail_atr_pb_mult=trail_atr_pb_mult, trail_floor_pct=trail_floor_pct,
+                    )
+                    if pos.trail_stop_px is not None:
+                        trail_px = max(pos.trail_stop_px, trail_px)
                     if l <= trail_px:
                         trail_hit = True
                         trail_exit = max(trail_px, pos.stop_loss)
                 if not trail_hit and h > pos.peak:
                     gain_new = (h - pos.entry_price) / pos.entry_price
-                    if gain_new >= pos.trail_trig:
-                        trail_px = h * (1.0 - pos.trail_pb)
+                    if _is_trail_armed(pos, gain_new):
+                        trail_px = _compute_trail_stop_level(
+                            pos=pos, peak_or_trough=h, atr15_val=atr15_prev, atr1h_val=atr1h_prev,
+                            hh15_val=hh15_prev, ll15_val=ll15_prev, hh1h_val=hh1h_prev, ll1h_val=ll1h_prev,
+                            trail_mode=trail_mode, trail_atr_pb_mult=trail_atr_pb_mult, trail_floor_pct=trail_floor_pct,
+                        )
+                        if pos.trail_stop_px is not None:
+                            trail_px = max(pos.trail_stop_px, trail_px)
                         if c <= trail_px:
                             trail_hit = True
                             trail_exit = max(trail_px, pos.stop_loss)
@@ -889,6 +1131,8 @@ def run_human_trading_simulation(
                     exit_price = pos.liq_price
                     exit_reason = f"LIQUIDATION (强平 {pos.liq_price:.4f})"
                 elif tp_hit and not sl_hit:
+                    if tp1_frac > 0.0 and not pos.tp1_done and h >= pos.tp1_price:
+                        swing_cum_pnl += _settle_tp1(pos)
                     is_tp_exit = True
                     exit_price = pos.take_profit
                     exit_reason = f"TP_TARGET (+{pos.tp_pct*100:.1f}%)"
@@ -897,7 +1141,15 @@ def run_human_trading_simulation(
                     exit_reason = "TRAILING_STOP"
                 elif sl_hit:
                     exit_price = pos.stop_loss * (1.0 - exit_slippage)
-                    exit_reason = f"SL_ATR ({swing_sl_mult:.1f}*ATR_{stop_tf})"
+                    exit_reason = "BE_SL" if pos.be_done else f"SL_ATR ({swing_sl_mult:.1f}*ATR_{stop_tf})"
+                elif (
+                    exit_on_regime_flip_after_bars > 0
+                    and hold_bars >= exit_on_regime_flip_after_bars
+                    and regime_masks is not None
+                    and not regime_masks[sym][0][i]
+                ):
+                    exit_price = c * (1.0 - exit_slippage)
+                    exit_reason = "REGIME_FLIP_EXIT"
                 elif hold_bars >= max_hold_bars:
                     exit_price = c * (1.0 - exit_slippage)
                     exit_reason = f"TIME_LIMIT_1D ({hold_mins}m)"
@@ -909,15 +1161,28 @@ def run_human_trading_simulation(
                 prior_trough = pos.trough
                 gain_prior = (pos.entry_price - prior_trough) / pos.entry_price
                 trail_hit = False
-                if gain_prior >= pos.trail_trig:
-                    trail_px = prior_trough * (1.0 + pos.trail_pb)
+                trail_exit = pos.stop_loss
+                if _is_trail_armed(pos, gain_prior):
+                    trail_px = _compute_trail_stop_level(
+                        pos=pos, peak_or_trough=prior_trough, atr15_val=atr15_prev, atr1h_val=atr1h_prev,
+                        hh15_val=hh15_prev, ll15_val=ll15_prev, hh1h_val=hh1h_prev, ll1h_val=ll1h_prev,
+                        trail_mode=trail_mode, trail_atr_pb_mult=trail_atr_pb_mult, trail_floor_pct=trail_floor_pct,
+                    )
+                    if pos.trail_stop_px is not None:
+                        trail_px = min(pos.trail_stop_px, trail_px)
                     if h >= trail_px:
                         trail_hit = True
                         trail_exit = min(trail_px, pos.stop_loss)
                 if not trail_hit and l < pos.trough:
                     gain_new = (pos.entry_price - l) / pos.entry_price
-                    if gain_new >= pos.trail_trig:
-                        trail_px = l * (1.0 + pos.trail_pb)
+                    if _is_trail_armed(pos, gain_new):
+                        trail_px = _compute_trail_stop_level(
+                            pos=pos, peak_or_trough=l, atr15_val=atr15_prev, atr1h_val=atr1h_prev,
+                            hh15_val=hh15_prev, ll15_val=ll15_prev, hh1h_val=hh1h_prev, ll1h_val=ll1h_prev,
+                            trail_mode=trail_mode, trail_atr_pb_mult=trail_atr_pb_mult, trail_floor_pct=trail_floor_pct,
+                        )
+                        if pos.trail_stop_px is not None:
+                            trail_px = min(pos.trail_stop_px, trail_px)
                         if c >= trail_px:
                             trail_hit = True
                             trail_exit = min(trail_px, pos.stop_loss)
@@ -927,6 +1192,8 @@ def run_human_trading_simulation(
                     exit_price = pos.liq_price
                     exit_reason = f"LIQUIDATION (强平 {pos.liq_price:.4f})"
                 elif tp_hit and not sl_hit:
+                    if tp1_frac > 0.0 and not pos.tp1_done and l <= pos.tp1_price:
+                        swing_cum_pnl += _settle_tp1(pos)
                     is_tp_exit = True
                     exit_price = pos.take_profit
                     exit_reason = f"TP_TARGET (+{pos.tp_pct*100:.1f}%)"
@@ -935,22 +1202,100 @@ def run_human_trading_simulation(
                     exit_reason = "TRAILING_STOP"
                 elif sl_hit:
                     exit_price = pos.stop_loss * (1.0 + exit_slippage)
-                    exit_reason = f"SL_ATR ({swing_sl_mult:.1f}*ATR_{stop_tf})"
+                    exit_reason = "BE_SL" if pos.be_done else f"SL_ATR ({swing_sl_mult:.1f}*ATR_{stop_tf})"
+                elif (
+                    exit_on_regime_flip_after_bars > 0
+                    and hold_bars >= exit_on_regime_flip_after_bars
+                    and regime_masks is not None
+                    and not regime_masks[sym][1][i]
+                ):
+                    exit_price = c * (1.0 + exit_slippage)
+                    exit_reason = "REGIME_FLIP_EXIT"
                 elif hold_bars >= max_hold_bars:
                     exit_price = c * (1.0 + exit_slippage)
                     exit_reason = f"TIME_LIMIT_1D ({hold_mins}m)"
+
+            # Intrabar Partial TP1, Soft Breakeven step(s), and causal trailing ratchet
+            if exit_price is None:
+                sgn = 1.0 if pos.side == "LONG" else -1.0
+                if tp1_frac > 0.0 and not pos.tp1_done:
+                    tp1_reached = (h >= pos.tp1_price) if pos.side == "LONG" else (l <= pos.tp1_price)
+                    if tp1_reached:
+                        swing_cum_pnl += _settle_tp1(pos)
+                        if tp1_move_be:
+                            lock_p = tp1_be_lock_pct if tp1_be_lock_pct is not None else be_lock_pct
+                            be_px = pos.entry_price * (1.0 + sgn * lock_p)
+                            pos.stop_loss = max(pos.stop_loss, be_px) if pos.side == "LONG" else min(pos.stop_loss, be_px)
+                            pos.be_done = True
+                            if (pos.side == "LONG" and c <= pos.stop_loss) or (pos.side == "SHORT" and c >= pos.stop_loss):
+                                exit_price = c * (1.0 - sgn * exit_slippage)
+                                exit_reason = "BE_SL"
+
+                if exit_price is None and not pos.be_done:
+                    be_trig = 0.0
+                    if be_trig_pct > 0.0:
+                        be_trig = be_trig_pct
+                    elif be_trig_atr_mult > 0.0:
+                        be_trig = (be_trig_atr_mult * pos.entry_atr15) / max(pos.entry_price, 1e-9)
+                    if be_trig > 0.0:
+                        peak_gain = (h - pos.entry_price) / pos.entry_price if pos.side == "LONG" else (pos.entry_price - l) / pos.entry_price
+                        if peak_gain >= be_trig:
+                            if be_half_sl:
+                                orig_sl = pos.orig_stop_loss if pos.orig_stop_loss > 0 else pos.stop_loss
+                                be_px = 0.5 * (pos.entry_price + orig_sl)
+                            elif be_lock_atr_mult > -90.0:
+                                be_px = pos.entry_price + sgn * be_lock_atr_mult * pos.entry_atr15
+                            else:
+                                be_px = pos.entry_price * (1.0 + sgn * be_lock_pct)
+                            pos.stop_loss = max(pos.stop_loss, be_px) if pos.side == "LONG" else min(pos.stop_loss, be_px)
+                            pos.be_done = True
+                            if (pos.side == "LONG" and c <= pos.stop_loss) or (pos.side == "SHORT" and c >= pos.stop_loss):
+                                exit_price = c * (1.0 - sgn * exit_slippage)
+                                exit_reason = "BE_SL"
+
+                if exit_price is None and be2_trig_pct > 0.0 and not pos.be2_done:
+                    peak_gain = (h - pos.entry_price) / pos.entry_price if pos.side == "LONG" else (pos.entry_price - l) / pos.entry_price
+                    if peak_gain >= be2_trig_pct:
+                        be2_px = pos.entry_price * (1.0 + sgn * be2_lock_pct)
+                        pos.stop_loss = max(pos.stop_loss, be2_px) if pos.side == "LONG" else min(pos.stop_loss, be2_px)
+                        pos.be2_done = True
+                        if (pos.side == "LONG" and c <= pos.stop_loss) or (pos.side == "SHORT" and c >= pos.stop_loss):
+                            exit_price = c * (1.0 - sgn * exit_slippage)
+                            exit_reason = "BE_SL"
 
             if exit_price is not None:
                 del active_positions[sym]
                 last_exit_bar[sym] = i
                 net_pnl = _finalize_exit(pos, exit_price, i, bar_end_dt, exit_reason, liquidated, is_tp_exit)
                 swing_cum_pnl += net_pnl
-                sym_hist_roe[sym].append(net_pnl / max(pos.margin, 1e-9))
+                init_m = pos.init_margin if pos.init_margin > 0 else pos.margin
+                sym_hist_roe[sym].append((pos.realized_pnl_partial + net_pnl) / max(init_m, 1e-9))
             else:
                 if h > pos.peak:
                     pos.peak = h
                 if l < pos.trough:
                     pos.trough = l
+                if trail_mode != "pct" or trail_floor_pct > -0.99:
+                    cur_gain = (pos.peak - pos.entry_price) / pos.entry_price if pos.side == "LONG" else (pos.entry_price - pos.trough) / pos.entry_price
+                    if _is_trail_armed(pos, cur_gain):
+                        atr15_end = float(reg_sym["atr15m"][i]) if "atr15m" in reg_sym else float(sd["atr14"][i])
+                        atr1h_end = float(reg_sym["atr1h"][i]) if "atr1h" in reg_sym else (atr15_end * 2.0)
+                        hh15_end = float(chand_15m_ext[sym][1][i]) if chand_15m_ext is not None else float("nan")
+                        ll15_end = float(chand_15m_ext[sym][0][i]) if chand_15m_ext is not None else float("nan")
+                        hh1h_end = float(chand_1h_ext[sym][1][i]) if chand_1h_ext is not None else float("nan")
+                        ll1h_end = float(chand_1h_ext[sym][0][i]) if chand_1h_ext is not None else float("nan")
+                        ref_ext = pos.peak if pos.side == "LONG" else pos.trough
+                        t_px = _compute_trail_stop_level(
+                            pos=pos, peak_or_trough=ref_ext, atr15_val=atr15_end, atr1h_val=atr1h_end,
+                            hh15_val=hh15_end, ll15_val=ll15_end, hh1h_val=hh1h_end, ll1h_val=ll1h_end,
+                            trail_mode=trail_mode, trail_atr_pb_mult=trail_atr_pb_mult, trail_floor_pct=trail_floor_pct,
+                        )
+                        if pos.trail_stop_px is None:
+                            pos.trail_stop_px = t_px
+                        elif pos.side == "LONG":
+                            pos.trail_stop_px = max(pos.trail_stop_px, t_px)
+                        else:
+                            pos.trail_stop_px = min(pos.trail_stop_px, t_px)
 
         # --- 步骤 1B: 震荡局部均值回归 (CHOP_MR) 持仓管理 ---
         for sym, pos in list(mr_positions.items()):
@@ -1110,14 +1455,30 @@ def run_human_trading_simulation(
                 rsi9_i = sd["rsi9"][i]
                 next_open = sd["o"][i + 1]
                 fill_price = next_open * (1.0 + slippage) if side == "LONG" else next_open * (1.0 - slippage)
-                stop_pct = (swing_sl_mult * stop_atr) / max(fill_price, 1e-9)
+                atr15_pct = stop_atr / max(fill_price, 1e-9)
+                stop_pct = swing_sl_mult * atr15_pct
                 if min_stop_pct > 0.0 and stop_pct < min_stop_pct:
                     stop_pct = min_stop_pct
+
+                if struct_ext is not None and sym in struct_ext:
+                    s_lo, s_hi = struct_ext[sym]
+                    struct_ref = float(s_lo[i]) if side == "LONG" else float(s_hi[i])
+                    if np.isfinite(struct_ref) and struct_ref > 0:
+                        if side == "LONG":
+                            struct_sl_px = struct_ref - struct_sl_atr_buf * stop_atr
+                            struct_pct = (fill_price - struct_sl_px) / max(fill_price, 1e-9)
+                        else:
+                            struct_sl_px = struct_ref + struct_sl_atr_buf * stop_atr
+                            struct_pct = (struct_sl_px - fill_price) / max(fill_price, 1e-9)
+                        if struct_sl_cap_pct > 0.0:
+                            struct_pct = min(struct_pct, max(stop_pct, struct_sl_cap_pct))
+                        if struct_pct > stop_pct:
+                            stop_pct = struct_pct
+
                 if stop_pct > max_stop_pct:
                     continue
                 stop_dist = fill_price * stop_pct
 
-                atr15_pct = stop_atr / max(fill_price, 1e-9)
                 pos_trail_trig, pos_trail_pb = _compute_trail_params(
                     atr15_pct=atr15_pct, adaptive_trail=adaptive_trail,
                     default_trig=swing_trail_trig, default_pb=swing_trail_pb,
@@ -1156,7 +1517,7 @@ def run_human_trading_simulation(
                             open_risk_items = [
                                 (
                                     1.0 if p.side == "LONG" else -1.0,
-                                    _position_rem_risk(p, swing_equity_ref),
+                                    _position_rem_risk(p, swing_equity_ref, trail_mode=trail_mode),
                                     float(precomputed_regime[p.symbol]["corr_btc_7d"][i])
                                     if "corr_btc_7d" in precomputed_regime.get(p.symbol, {})
                                     else 0.75,
@@ -1180,7 +1541,9 @@ def run_human_trading_simulation(
                                 continue
                             eff_risk_pct = capped_risk
                         else:
-                            open_risk = _compute_open_portfolio_risk(active_positions, swing_equity_ref)
+                            open_risk = _compute_open_portfolio_risk(
+                                active_positions, swing_equity_ref, trail_mode=trail_mode
+                            )
                             rem_budget = max_open_risk_pct - open_risk
                             if rem_budget < 0.003:
                                 continue
@@ -1209,6 +1572,19 @@ def run_human_trading_simulation(
                 cash -= margin
                 nominal = margin * lev
                 qty = nominal / fill_price
+                atr1h_entry = (
+                    float(precomputed_regime[sym]["atr1h"][i])
+                    if (precomputed_regime is not None and "atr1h" in precomputed_regime.get(sym, {}))
+                    else (stop_atr * 2.0)
+                )
+                if not np.isfinite(atr1h_entry) or atr1h_entry <= 0:
+                    atr1h_entry = stop_atr * 2.0
+
+                tp1_px = 0.0
+                if tp1_frac > 0.0:
+                    tp1_d = tp1_pct if tp1_pct > 0.0 else (tp1_atr_mult * atr15_pct)
+                    tp1_px = fill_price * (1.0 + tp1_d) if side == "LONG" else fill_price * (1.0 - tp1_d)
+
                 if side == "LONG":
                     reason_desc = f"[4H+BTC+广度共振] 上行趋势回踩均线企稳(RSI9={rsi9_i:.1f})"
                     sl = fill_price - stop_dist
@@ -1228,6 +1604,9 @@ def run_human_trading_simulation(
                     peak=fill_price, trough=fill_price, liq_price=liq,
                     next_funding_dt=next_funding_time(next_dt, funding_interval_hours),
                     trail_trig=pos_trail_trig, trail_pb=pos_trail_pb,
+                    init_margin=margin, init_nominal=nominal, init_quantity=qty,
+                    orig_stop_loss=sl, entry_atr15=stop_atr, entry_atr1h=atr1h_entry,
+                    tp1_price=tp1_px,
                 )
                 trade_id_counter += 1
 
@@ -1320,12 +1699,12 @@ def run_human_trading_simulation(
         c = data[sym]["c"][final_bar_idx]
         px = c * (1.0 - exit_slippage) if pos.side == "LONG" else c * (1.0 + exit_slippage)
         del active_positions[sym]
-        _finalize_exit(pos, px, final_bar_idx, final_bar_end_dt, "SIMULATION_END", False, False)
+        swing_cum_pnl += _finalize_exit(pos, px, final_bar_idx, final_bar_end_dt, "SIMULATION_END", False, False)
     for sym, pos in list(mr_positions.items()):
         c = data[sym]["c"][final_bar_idx]
         px = c * (1.0 - exit_slippage) if pos.side == "LONG" else c * (1.0 + exit_slippage)
         del mr_positions[sym]
-        _finalize_exit(pos, px, final_bar_idx, final_bar_end_dt, "SIMULATION_END", False, False)
+        chop_cum_pnl += _finalize_exit(pos, px, final_bar_idx, final_bar_end_dt, "SIMULATION_END", False, False)
     if chop_mgr is not None:
         chop_cum_pnl += chop_mgr.finalize_all_at_end(final_bar_idx, final_bar_end_dt, _finalize_exit)
 
@@ -1382,6 +1761,31 @@ def generate_outputs(
     cooldown_bars: int = 12,
     daily_loss_limit: float = 0.02,
     adaptive_trail: bool = True,
+    swing_tp: float = 0.08,
+    swing_sl_mult: float = 2.0,
+    min_stop_pct: float = 0.008,
+    max_hold_bars: int = 864,
+    be_trig_pct: float = 0.008,
+    be_trig_atr_mult: float = 0.0,
+    be_lock_pct: float = 0.0015,
+    be_lock_atr_mult: float = -0.8,
+    be_half_sl: bool = False,
+    tp1_frac: float = 0.50,
+    tp1_pct: float = 0.020,
+    tp1_atr_mult: float = 0.0,
+    tp1_is_maker: bool = True,
+    tp1_be_lock_pct: Optional[float] = 0.005,
+    trail_mode: str = "chand_1h_live",
+    trail_arm_mode: str = "tp1",
+    trail_atr_pb_mult: float = 1.5,
+    trail_floor_pct: float = 0.005,
+    chand_lookback: int = 20,
+    exit_on_regime_flip_after_bars: int = 0,
+    struct_sl_tf: str = "none",
+    struct_sl_lookback: int = 8,
+    struct_sl_atr_buf: float = 0.5,
+    struct_sl_cap_pct: float = 0.05,
+    legacy_exit: bool = False,
     unprot_2nd_scale: float = 0.60,
     unprot_3rd_scale: float = 0.40,
     er4h_soft_thresh: float = 0.22,
@@ -1412,6 +1816,31 @@ def generate_outputs(
         execution=execution,
         exit_execution=exit_execution,
         initial_capital=initial_cap,
+        swing_tp=swing_tp,
+        swing_sl_mult=swing_sl_mult,
+        min_stop_pct=min_stop_pct,
+        max_hold_bars=max_hold_bars,
+        be_trig_pct=be_trig_pct,
+        be_trig_atr_mult=be_trig_atr_mult,
+        be_lock_pct=be_lock_pct,
+        be_lock_atr_mult=be_lock_atr_mult,
+        be_half_sl=be_half_sl,
+        tp1_frac=tp1_frac,
+        tp1_pct=tp1_pct,
+        tp1_atr_mult=tp1_atr_mult,
+        tp1_is_maker=tp1_is_maker,
+        tp1_be_lock_pct=tp1_be_lock_pct,
+        trail_mode=trail_mode,
+        trail_arm_mode=trail_arm_mode,
+        trail_atr_pb_mult=trail_atr_pb_mult,
+        trail_floor_pct=trail_floor_pct,
+        chand_lookback=chand_lookback,
+        exit_on_regime_flip_after_bars=exit_on_regime_flip_after_bars,
+        struct_sl_tf=struct_sl_tf,
+        struct_sl_lookback=struct_sl_lookback,
+        struct_sl_atr_buf=struct_sl_atr_buf,
+        struct_sl_cap_pct=struct_sl_cap_pct,
+        legacy_exit=legacy_exit,
         funding_rate=funding_rate,
         maintenance_margin_rate=maintenance_margin_rate,
         regime_filter=regime_filter,
@@ -1624,11 +2053,41 @@ def generate_outputs(
         else "> **行情研判层**: 未启用（对照组）。  \n"
     )
 
-    trail_desc = (
-        "自适应波动率追踪止盈 `clip(3.2*ATR15%, 1.2%, 1.8%)` 激活 / 按比例回撤 `0.45%~0.65%`"
-        if adaptive_trail
-        else "追踪止盈 `+1.6%` 激活 / `0.6%` 回撤"
-    )
+    eff_swing_tp = 0.045 if legacy_exit else swing_tp
+    eff_max_hold_bars = 288 if legacy_exit else max_hold_bars
+    eff_be_trig = 0.0 if legacy_exit else be_trig_pct
+    eff_tp1_frac = 0.0 if legacy_exit else tp1_frac
+    eff_trail_mode = "pct" if legacy_exit else trail_mode
+    eff_struct_sl = "none" if legacy_exit else struct_sl_tf
+
+    exit_parts = []
+    if eff_be_trig > 0:
+        if be_half_sl:
+            exit_parts.append(f"阶梯减损 SoftBE (`+{eff_be_trig*100:.1f}%` -> 0.5x 原止损)")
+        elif be_lock_atr_mult > -90.0:
+            exit_parts.append(f"波动率SoftBE (`+{eff_be_trig*100:.1f}%` -> `{be_lock_atr_mult:+.1f}*ATR_15m`)")
+        else:
+            exit_parts.append(f"保本线 (`+{eff_be_trig*100:.1f}%` -> `+{be_lock_pct*100:.2f}%`)")
+    if eff_tp1_frac > 0:
+        tp1_exec_str = "Maker" if tp1_is_maker else "Taker"
+        tp1_lock_str = f"并上移止损至 `+{(tp1_be_lock_pct if tp1_be_lock_pct is not None else be_lock_pct)*100:.2f}%`"
+        exit_parts.append(f"分批止盈 TP1 (`+{tp1_pct*100:.1f}%` {tp1_exec_str} 平 {eff_tp1_frac*100:.0f}%{tp1_lock_str})")
+    if eff_trail_mode == "pct":
+        trail_desc = (
+            "自适应波动率追踪 `clip(3.2*ATR15%, 1.2%, 1.8%)` / `0.45%~0.65%`"
+            if adaptive_trail
+            else "追踪止盈 `+1.6%` 激活 / `0.6%` 回撤"
+        )
+    else:
+        trail_desc = f"`{eff_trail_mode}` 结构追踪 (`{trail_atr_pb_mult:.1f}*ATR`, 激活=`{trail_arm_mode}`, 底线=`+{trail_floor_pct*100:.2f}%`)"
+    exit_parts.append(trail_desc)
+    exit_parts.append(f"TP2 `+{eff_swing_tp*100:.1f}%` / 最长持仓 `{eff_max_hold_bars*5/60:.0f}h`")
+    exit_arch_line = f"> **单边波段离场架构**: {' → '.join(exit_parts)}。  \n"
+
+    stop_desc = f"max({swing_sl_mult:.1f}*ATR_15m, {min_stop_pct*100:.1f}%)"
+    if eff_struct_sl != "none":
+        stop_desc = f"max({stop_desc}, {eff_struct_sl}-L{struct_sl_lookback} 结构+{struct_sl_atr_buf:.1f}*ATR)"
+
     enh_parts = []
     if er4h_soft_thresh > 0:
         enh_parts.append(f"4H 72h 路径效率 `< {er4h_soft_thresh:.2f}` 降仓 `{er4h_soft_scale:.1f}x`")
@@ -1658,7 +2117,7 @@ def generate_outputs(
 > **测试标的**: OKX 永续合约 {len(SYMBOLS)} 大主流与高波币种 (`{sym_labels}`)  
 > **覆盖时间**: **{date_range_str}**  
 > **执行与成本模型**: **绝对零未来函数**。信号在第 $i$ 根 K 线收盘产生，次根开盘执行；{exec_desc}。  
-{regime_line}{enh_line}> **风控与定仓**: 单边 `SWING` 采用 15m ATR 止损 `max(2.0*ATR_15m, 0.8%)` + 等风险 1.5% 定仓（单笔保证金上限 `{margin_cap_str}`）；震荡期严格隔离独立风控，单笔保证金 ≤ 权益 `{chop_margin_ratio*100:.1f}%`（上限 `${chop_max_margin_cap:,.0f}`）、低杠杆 `{chop_leverage:.0f}x`，趋势恢复立即清仓让位。
+{regime_line}{exit_arch_line}{enh_line}> **风控与定仓**: 单边 `SWING` 采用止损 `{stop_desc}` + 等风险 1.5% 定仓（单笔保证金上限 `{margin_cap_str}`）；震荡期严格隔离独立风控，单笔保证金 ≤ 权益 `{chop_margin_ratio*100:.1f}%`（上限 `${chop_max_margin_cap:,.0f}`）、低杠杆 `{chop_leverage:.0f}x`，趋势恢复立即清仓让位。
 
 ---
 
@@ -1680,7 +2139,7 @@ def generate_outputs(
 | **资金利用率 (非空仓时间占比)** | **{occ_pct:.2f}%** (空仓闲置 {idle_pct:.2f}%) | 较纯单边模式 13.86% 利用率大幅提升 |
 | **累计手续费与滑点支出** | **${total_fees_paid:,.2f} USDT** | 占总毛盈利比例 {total_fees_paid / max(gain_sum, 1.0) * 100:.1f}% |
 | **累计资金费净支出** | **${total_funding_paid:,.2f} USDT** | 每 8 小时按名义价值结算 |
-| **平均 / 最长持仓时长** | **{avg_hold_mins:.1f} 分钟 ({avg_hold_mins/60:.2f}h) / {max_hold_mins:.0f} 分钟 ({max_hold_mins/60:.1f}h)** | 100% 满足 <= 24 小时约束 |
+| **平均 / 最长持仓时长** | **{avg_hold_mins:.1f} 分钟 ({avg_hold_mins/60:.2f}h) / {max_hold_mins:.0f} 分钟 ({max_hold_mins/60:.1f}h)** | 100% 满足 <= {eff_max_hold_bars*5/60:.0f} 小时持仓时限 |
 
 ---
 
@@ -1777,6 +2236,32 @@ if __name__ == "__main__":
     parser.add_argument("--cooldown-bars", type=int, default=12, help="Per-symbol cooldown bars after exit (default: 12)")
     parser.add_argument("--daily-loss-limit", type=float, default=0.02, help="Daily drawdown circuit breaker (default: 0.02)")
     parser.add_argument("--no-adaptive-trail", dest="adaptive_trail", action="store_false", help="Disable adaptive ATR trailing stop")
+    parser.add_argument("--legacy-exit", action="store_true", help="Revert to legacy v1 fixed +4.5%% TP / 24h hold / percentage trailing exit")
+    parser.add_argument("--swing-tp", type=float, default=0.08, help="SWING final TP2 target fraction (default: 0.08)")
+    parser.add_argument("--swing-sl-mult", type=float, default=2.0, help="SWING initial ATR stop multiplier (default: 2.0)")
+    parser.add_argument("--min-stop-pct", type=float, default=0.008, help="Minimum SWING stop distance floor (default: 0.008)")
+    parser.add_argument("--max-hold-bars", type=int, default=864, help="Maximum SWING hold duration in 5m bars (default: 864 = 72h)")
+    parser.add_argument("--be-trig-pct", type=float, default=0.008, help="SoftBE trigger MFE gain fraction (default: 0.008, 0=off)")
+    parser.add_argument("--be-trig-atr-mult", type=float, default=0.0, help="Optional SoftBE trigger in 15m ATR units (default: 0.0)")
+    parser.add_argument("--be-lock-pct", type=float, default=0.0015, help="Fixed percentage BE lock when --be-lock-atr-mult <= -90 (default: 0.0015)")
+    parser.add_argument("--be-lock-atr-mult", type=float, default=-0.8, help="SoftBE lock level in entry 15m ATR units relative to entry (default: -0.8)")
+    parser.add_argument("--be-half-sl", action="store_true", help="Set SoftBE stop to half of initial stop distance")
+    parser.add_argument("--tp1-frac", type=float, default=0.50, help="Partial TP1 close fraction (default: 0.50, 0=off)")
+    parser.add_argument("--tp1-pct", type=float, default=0.020, help="Partial TP1 profit target fraction (default: 0.020)")
+    parser.add_argument("--tp1-atr-mult", type=float, default=0.0, help="Optional TP1 profit target in 15m ATR units (default: 0.0)")
+    parser.add_argument("--tp1-taker", dest="tp1_is_maker", action="store_false", help="Simulate partial TP1 with Taker fee + slippage instead of resting Maker limit")
+    parser.set_defaults(tp1_is_maker=True)
+    parser.add_argument("--tp1-be-lock-pct", type=float, default=0.005, help="Stop lock after TP1 fill (default: 0.005 = +0.5%%)")
+    parser.add_argument("--trail-mode", choices=["pct", "atr15_live", "chand_15m_roll", "chand_1h_live", "chand_1h_roll"], default="chand_1h_live", help="Trailing stop geometry (default: chand_1h_live)")
+    parser.add_argument("--trail-arm-mode", choices=["trig", "tp1", "trig_or_tp1"], default="tp1", help="When structural/Chandelier trailing activates (default: tp1)")
+    parser.add_argument("--trail-atr-pb-mult", type=float, default=1.5, help="Chandelier/ATR trailing pullback multiplier (default: 1.5)")
+    parser.add_argument("--trail-floor-pct", type=float, default=0.005, help="Minimum locked gain floor once trailing is armed (default: 0.005, <=-1=off)")
+    parser.add_argument("--chand-lookback", type=int, default=20, help="Completed-bar lookback for rolling Chandelier modes (default: 20)")
+    parser.add_argument("--exit-regime-flip-bars", type=int, default=0, help="Optional regime-flip exit after N bars (default: 0=off)")
+    parser.add_argument("--struct-sl-tf", choices=["none", "15m", "5m"], default="none", help="Optional structural Swing High/Low SL floor (default: none)")
+    parser.add_argument("--struct-sl-lookback", type=int, default=8, help="Structure SL completed-bar lookback (default: 8)")
+    parser.add_argument("--struct-sl-atr-buf", type=float, default=0.5, help="Structure SL ATR buffer (default: 0.5)")
+    parser.add_argument("--struct-sl-cap-pct", type=float, default=0.05, help="Structure SL max stop cap fraction (default: 0.05)")
     parser.add_argument("--er4h-soft-thresh", type=float, default=0.22, help="4H 72h ER soft-scaling threshold (default: 0.22, 0=off)")
     parser.add_argument("--er4h-soft-scale", type=float, default=0.50, help="Risk scale when 4H ER < threshold (default: 0.50)")
     parser.add_argument("--max-dist-e144-atr15", type=float, default=1.2, help="Max EMA144 stretch in 15m ATR units (<=0=off)")
@@ -1810,6 +2295,31 @@ if __name__ == "__main__":
         cooldown_bars=args.cooldown_bars,
         daily_loss_limit=args.daily_loss_limit,
         adaptive_trail=args.adaptive_trail,
+        swing_tp=args.swing_tp,
+        swing_sl_mult=args.swing_sl_mult,
+        min_stop_pct=args.min_stop_pct,
+        max_hold_bars=args.max_hold_bars,
+        be_trig_pct=args.be_trig_pct,
+        be_trig_atr_mult=args.be_trig_atr_mult,
+        be_lock_pct=args.be_lock_pct,
+        be_lock_atr_mult=args.be_lock_atr_mult,
+        be_half_sl=args.be_half_sl,
+        tp1_frac=args.tp1_frac,
+        tp1_pct=args.tp1_pct,
+        tp1_atr_mult=args.tp1_atr_mult,
+        tp1_is_maker=args.tp1_is_maker,
+        tp1_be_lock_pct=args.tp1_be_lock_pct,
+        trail_mode=args.trail_mode,
+        trail_arm_mode=args.trail_arm_mode,
+        trail_atr_pb_mult=args.trail_atr_pb_mult,
+        trail_floor_pct=args.trail_floor_pct,
+        chand_lookback=args.chand_lookback,
+        exit_on_regime_flip_after_bars=args.exit_regime_flip_bars,
+        struct_sl_tf=args.struct_sl_tf,
+        struct_sl_lookback=args.struct_sl_lookback,
+        struct_sl_atr_buf=args.struct_sl_atr_buf,
+        struct_sl_cap_pct=args.struct_sl_cap_pct,
+        legacy_exit=args.legacy_exit,
         er4h_soft_thresh=args.er4h_soft_thresh,
         er4h_soft_scale=args.er4h_soft_scale,
         max_dist_e144_atr15=args.max_dist_e144_atr15 if args.max_dist_e144_atr15 > 0 else None,

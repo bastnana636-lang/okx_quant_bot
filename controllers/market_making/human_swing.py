@@ -30,6 +30,7 @@ class HumanSwingSnapshot:
     eff_risk_frac: Decimal
     regime_dir: int  # +1 bull, -1 bear, 0 neutral
     reason: str
+    atr1h: Decimal = Decimal("0")
 
     @property
     def closed_z_score(self) -> Decimal:
@@ -274,7 +275,7 @@ def human_swing_snapshot(
 
     ts5, o5, h5, l5, c5 = _extract_completed_ohlcv(candles_5m, 300, now, 290)
     _, _, h15, l15, c15 = _extract_completed_ohlcv(candles_15m, 900, now, max(settings.atr_length + 2, 16))
-    _ = _extract_completed_ohlcv(candles_1h, 3600, now, 22)
+    _, _, h1h, l1h, c1h = _extract_completed_ohlcv(candles_1h, 3600, now, 22)
     _, _, _, _, c4 = _extract_completed_ohlcv(candles_4h, 14400, now, 52)
 
     last_ts = float(ts5[-1])
@@ -311,8 +312,9 @@ def human_swing_snapshot(
     mom_bear = macd_hist < 0.0 and 50.0 <= rsi9 <= 68.0
     raw_short = macro_bear and tested_res and closed_weak and mom_bear
 
-    # 15m ATR stop & adaptive trail
+    # 15m ATR & 1h ATR stop / Chandelier
     atr15 = _wilder_atr_last_arr(h15, l15, c15, period=settings.atr_length)
+    atr1h = _wilder_atr_last_arr(h1h, l1h, c1h, period=settings.atr_length)
     mid_f = float(mid)
     atr15_pct = atr15 / mid_f
     stop_pct_f = float(settings.atr_stop_multiplier) * atr15_pct
@@ -396,6 +398,7 @@ def human_swing_snapshot(
         eff_risk_frac=Decimal(f"{eff_risk:.6f}"),
         regime_dir=regime_dir,
         reason=reason,
+        atr1h=Decimal(f"{atr1h:.8f}"),
     )
 
 

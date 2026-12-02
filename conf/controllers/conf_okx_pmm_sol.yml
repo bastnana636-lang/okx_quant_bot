@@ -25,7 +25,7 @@ max_bid_ask_spread_pct: 0.002
 executor_refresh_time: 300
 cooldown_time: 3600
 stop_loss_cooldown_time: 3600
-time_limit: 86400
+time_limit: 259200
 signal_mode: human_swing
 momentum_lookback: 16
 momentum_threshold: 0.008
@@ -36,7 +36,16 @@ min_breadth_frac: 0.60
 er4h_soft_thresh: 0.22
 er4h_soft_scale: 0.50
 max_dist_e144_atr15: 1.2
-swing_tp_pct: 0.045
+swing_tp_pct: 0.08
+soft_be_trig_pct: 0.008
+soft_be_lock_atr15_mult: -0.8
+tp1_frac: 0.50
+tp1_pct: 0.020
+tp1_be_lock_pct: 0.005
+swing_trail_mode: chand_1h_live
+trail_arm_mode: tp1
+trail_atr_pb_mult: 1.5
+trail_floor_pct: 0.005
 adaptive_trail: true
 trail_atr_mult: 3.2
 trail_trig_min: 0.012

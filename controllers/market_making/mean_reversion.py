@@ -47,6 +47,16 @@ class MeanReversionSettings(BaseModel):
     er4h_soft_scale: Decimal = Field(default=Decimal("0.50"), gt=0, le=1)
     max_dist_e144_atr15: Decimal = Field(default=Decimal("1.2"), ge=0)
     swing_tp_pct: Decimal = Field(default=Decimal("0.045"), gt=0, lt=1)
+    soft_be_trig_pct: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
+    soft_be_lock_atr15_mult: Decimal = Field(default=Decimal("-99"))
+    soft_be_lock_pct: Decimal = Field(default=Decimal("0.0015"), gt=-1, lt=1)
+    tp1_frac: Decimal = Field(default=Decimal("0"), ge=0, le=1)
+    tp1_pct: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
+    tp1_be_lock_pct: Decimal = Field(default=Decimal("0.005"), gt=-1, lt=1)
+    swing_trail_mode: Literal["pct", "chand_1h_live"] = "pct"
+    trail_arm_mode: Literal["trig", "tp1", "trig_or_tp1"] = "trig"
+    trail_atr_pb_mult: Decimal = Field(default=Decimal("1.5"), gt=0)
+    trail_floor_pct: Optional[Decimal] = Field(default=None, gt=-1, lt=1)
     adaptive_trail: bool = True
     trail_atr_mult: Decimal = Field(default=Decimal("3.2"), gt=0)
     trail_trig_min: Decimal = Field(default=Decimal("0.012"), gt=0, lt=1)
@@ -68,7 +78,7 @@ class MeanReversionSettings(BaseModel):
     unprot_3rd_scale: Decimal = Field(default=Decimal("0.40"), gt=0, le=1)
     daily_loss_limit: Decimal = Field(default=Decimal("0.02"), ge=0, lt=1)
 
-    @field_validator("max_margin_cap", "max_open_risk_pct", mode="before")
+    @field_validator("max_margin_cap", "max_open_risk_pct", "trail_floor_pct", mode="before")
     @classmethod
     def _validate_optional_positive_decimal(cls, value):
         if value is None or value == "" or value == "null" or value == "None":
@@ -116,6 +126,8 @@ class MeanReversionSettings(BaseModel):
             raise ValueError("Stop-loss cooldown must be at least the normal cooldown")
         if self.executor_refresh_time >= self.time_limit:
             raise ValueError("Order refresh must be shorter than the position time limit")
+        if self.tp1_frac > 0 and self.tp1_pct > 0 and self.tp1_pct >= self.swing_tp_pct:
+            raise ValueError("tp1_pct must be strictly smaller than swing_tp_pct")
         return self
 
     @property

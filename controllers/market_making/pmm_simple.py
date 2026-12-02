@@ -361,9 +361,17 @@ class PMMSimpleController(ControllerBase):
                     precomputed_btc_4h=shared_btc_4h, precomputed_breadth=shared_breadth,
                 )
                 snap = self._snapshot
+                try:
+                    atr1h_map = getattr(self.market_data_provider, "_human_swing_atr1h", None)
+                    if not isinstance(atr1h_map, dict):
+                        atr1h_map = {}
+                        self.market_data_provider._human_swing_atr1h = atr1h_map
+                    atr1h_map[self.config.trading_pair] = float(snap.atr1h)
+                except Exception:
+                    pass
                 self.processed_data.update({
                     "signal": snap.signal, "reference_price": mid, "rsi9": snap.rsi9,
-                    "atr": snap.atr15, "stop_pct": snap.stop_pct, "er4h": snap.er4h,
+                    "atr": snap.atr15, "atr1h": snap.atr1h, "stop_pct": snap.stop_pct, "er4h": snap.er4h,
                     "regime_dir": snap.regime_dir, "candle_timestamp": snap.candle_timestamp,
                     "reason": snap.reason,
                 })
@@ -661,6 +669,14 @@ class PMMSimpleController(ControllerBase):
         ts_cfg = getattr(tb, "trailing_stop", None)
         side_int = 1 if getattr(ex_cfg, "side", None) == TradeType.BUY else -1
         sl_px = entry_px * (1.0 - sl_pct) if side_int > 0 else entry_px * (1.0 + sl_pct)
+        ex_custom = getattr(active_exec, "custom_info", None)
+        if isinstance(ex_custom, dict) and ex_custom.get("effective_sl_floor_pct") is not None:
+            try:
+                eff_floor = float(ex_custom["effective_sl_floor_pct"])
+                raised_px = entry_px * (1.0 + eff_floor) if side_int > 0 else entry_px * (1.0 - eff_floor)
+                sl_px = max(sl_px, raised_px) if side_int > 0 else min(sl_px, raised_px)
+            except (TypeError, ValueError):
+                pass
         prev = meta_map.get(self.config.trading_pair) or {}
         mid_f = float(mid)
         peak = max(entry_px, mid_f, float(prev.get("peak") or entry_px)) if entry_px > 0 else mid_f
@@ -969,6 +985,7 @@ class PMMSimpleController(ControllerBase):
                 candle_ts = self._chop_snapshot.candle_timestamp
                 reason_tag = "chop_mr_entry_submitted"
                 extra_info = {"chop_mr_z": self._chop_snapshot.z_score}
+                swing_tb_kwargs = {}
             elif use_chop_b3:
                 stop_pct = self._chop_funding_snapshot.stop_pct
                 tp_pct = self._chop_funding_snapshot.take_profit_pct
@@ -988,6 +1005,7 @@ class PMMSimpleController(ControllerBase):
                     "chop_funding_rate": self._chop_funding_snapshot.funding_rate,
                     "chop_funding_z": self._chop_funding_snapshot.funding_z,
                 }
+                swing_tb_kwargs = {}
             else:
                 stop_pct = self._snapshot.stop_pct
                 tp_pct = config.swing_tp_pct
@@ -1021,17 +1039,62 @@ class PMMSimpleController(ControllerBase):
                     margin_ratio=config.margin_ratio,
                     max_margin_cap=config.max_margin_cap,
                 )
-                trailing = TrailingStop(
-                    activation_price=self._snapshot.trail_trig,
-                    trailing_delta=self._snapshot.trail_pb,
-                )
+                soft_be_trig = config.soft_be_trig_pct if config.soft_be_trig_pct > 0 else None
+                soft_be_lock = None
+                if soft_be_trig is not None:
+                    if config.soft_be_lock_atr15_mult > Decimal("-90"):
+                        soft_be_lock = Decimal(f"{(config.soft_be_lock_atr15_mult * self._snapshot.atr15 / price):.6f}")
+                    else:
+                        soft_be_lock = config.soft_be_lock_pct
+                tp1_tp = config.tp1_pct if (config.tp1_frac > 0 and config.tp1_pct > 0) else None
+                tp1_close = config.tp1_frac if tp1_tp is not None else None
+                tp1_be_lock = config.tp1_be_lock_pct if tp1_tp is not None else None
+                if config.swing_trail_mode == "chand_1h_live":
+                    atr1h_entry = (
+                        self._snapshot.atr1h
+                        if getattr(self._snapshot, "atr1h", Decimal("0")) > 0
+                        else (self._snapshot.atr15 * Decimal("2"))
+                    )
+                    chand_delta = Decimal(f"{((config.trail_atr_pb_mult * atr1h_entry) / price):.6f}")
+                    act_px = (
+                        config.tp1_pct
+                        if (config.trail_arm_mode == "tp1" and tp1_tp is not None)
+                        else Decimal("0")
+                    )
+                    trailing = TrailingStop(activation_price=act_px, trailing_delta=chand_delta)
+                    chand_mult = config.trail_atr_pb_mult
+                    arm_on_tp1 = config.trail_arm_mode == "tp1" and tp1_tp is not None
+                    use_gross = True
+                else:
+                    trailing = TrailingStop(
+                        activation_price=self._snapshot.trail_trig,
+                        trailing_delta=self._snapshot.trail_pb,
+                    )
+                    chand_mult = None
+                    arm_on_tp1 = False
+                    use_gross = bool(soft_be_trig is not None or tp1_tp is not None)
+                swing_tb_kwargs = {
+                    "soft_be_trigger_pct": soft_be_trig,
+                    "soft_be_stop_loss_pct": soft_be_lock,
+                    "tp1_take_profit": tp1_tp,
+                    "tp1_close_pct": tp1_close,
+                    "tp1_order_type": OrderType.LIMIT,
+                    "tp1_be_stop_loss_pct": tp1_be_lock,
+                    "trailing_arm_on_tp1": arm_on_tp1,
+                    "trailing_floor_pct": config.trail_floor_pct,
+                    "chandelier_atr1h_mult": chand_mult,
+                    "use_gross_pnl_triggers": use_gross,
+                }
                 time_limit = config.time_limit
                 level_id = "buy_0" if is_buy else "sell_0"
                 candle_ts = self._snapshot.candle_timestamp
                 reason_tag = "entry_submitted"
                 extra_info = {
-                    "trail_trig": self._snapshot.trail_trig,
-                    "trail_pb": self._snapshot.trail_pb,
+                    "trail_trig": trailing.activation_price,
+                    "trail_pb": trailing.trailing_delta,
+                    "tp1_pct": tp1_tp,
+                    "tp1_frac": tp1_close,
+                    "soft_be_lock": soft_be_lock,
                     "dd_risk_mult": dd_mult,
                     "eff_risk_frac": capped_risk,
                 }
@@ -1067,6 +1130,7 @@ class PMMSimpleController(ControllerBase):
                 take_profit_order_type=OrderType.LIMIT,
                 stop_loss_order_type=OrderType.MARKET,
                 time_limit_order_type=OrderType.MARKET,
+                **swing_tb_kwargs,
             ),
         )
         if not (use_chop_mr or use_chop_b3):

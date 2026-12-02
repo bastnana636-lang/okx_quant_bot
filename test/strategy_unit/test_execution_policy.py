@@ -283,12 +283,21 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.dd_derisk_thresh == D('0.08')
         assert runtime.dd_derisk_scale == D('0.50')
         assert runtime.eq_ma_days == 30
-        assert runtime.swing_tp_pct == D('0.045')
+        assert runtime.swing_tp_pct == D('0.08')
+        assert runtime.soft_be_trig_pct == D('0.008')
+        assert runtime.soft_be_lock_atr15_mult == D('-0.8')
+        assert runtime.tp1_frac == D('0.50')
+        assert runtime.tp1_pct == D('0.020')
+        assert runtime.tp1_be_lock_pct == D('0.005')
+        assert runtime.swing_trail_mode == 'chand_1h_live'
+        assert runtime.trail_arm_mode == 'tp1'
+        assert runtime.trail_atr_pb_mult == D('1.5')
+        assert runtime.trail_floor_pct == D('0.005')
         assert runtime.adaptive_trail is True
         assert runtime.require_btc_4h is True
         assert runtime.min_breadth_frac == D('0.60')
         assert runtime.cooldown_time == 3600
-        assert runtime.time_limit == 86400
+        assert runtime.time_limit == 259200
         assert runtime.fixed_unrealized_tp_quote is None
         assert runtime.chop_mr_enabled is True
 
@@ -712,6 +721,58 @@ def test_human_swing_corr_budget_and_dd_derisking(policy):
     assert len(actions_rec) == 1
     assert controller.processed_data["dd_risk_mult"] == D("1.0000")
     assert controller.processed_data["eff_risk_frac"] == D("0.015000")
+
+
+def test_human_swing_champion_exit_barriers_configured_from_yaml(policy):
+    from controllers.market_making.human_swing import HumanSwingSnapshot
+
+    provider = MagicMock()
+    provider.time.return_value = 1800000000
+    provider.ready = True
+    connector = provider.get_connector.return_value
+    connector.account_positions = {}
+    connector.in_flight_orders = {}
+    connector.get_leverage.return_value = 15
+    connector.get_balance.return_value = D("10000")
+    connector.get_available_balance.return_value = D("10000")
+    provider.get_price_by_type.side_effect = lambda c, p, kind: {
+        PriceType.BestBid: D("99.98"), PriceType.BestAsk: D("100.02"), PriceType.MidPrice: D("100.00"),
+    }[kind]
+    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
+    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
+    provider.get_trading_rules.return_value = SimpleNamespace(
+        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0")
+    )
+
+    cfg_data = yaml.safe_load((ROOT / "conf/controllers/conf_okx_pmm_btc.yml").read_text())
+    cfg_data["id"] = "test_champ_btc"
+    controller = policy.PMMSimpleController(policy.PMMSimpleConfig(**cfg_data), provider)
+    controller._snapshot = HumanSwingSnapshot(
+        candle_timestamp=1799999700, signal=1, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
+        rsi9=D("42.0"), er4h=D("0.35"), eff_risk_frac=D("0.015"),
+        regime_dir=1, reason="human_swing_long", atr1h=D("1.20"),
+    )
+    actions = controller.create_actions_proposal()
+    assert len(actions) == 1
+    tb = actions[0].executor_config.triple_barrier_config
+    assert tb.take_profit == D("0.08")
+    assert tb.time_limit == 259200
+    assert tb.soft_be_trigger_pct == D("0.008")
+    # -0.8 * 0.75 / 99.98 = -0.006001
+    assert tb.soft_be_stop_loss_pct < Decimal("0")
+    assert abs(tb.soft_be_stop_loss_pct - D("-0.006001")) <= D("0.00001")
+    assert tb.tp1_take_profit == D("0.020")
+    assert tb.tp1_close_pct == D("0.50")
+    assert tb.tp1_be_stop_loss_pct == D("0.005")
+    assert tb.trailing_arm_on_tp1 is True
+    assert tb.trailing_floor_pct == D("0.005")
+    assert tb.chandelier_atr1h_mult == D("1.5")
+    assert tb.use_gross_pnl_triggers is True
+    assert tb.trailing_stop.activation_price == D("0.020")
+    # 1.5 * 1.20 / 99.98 = 0.018004
+    assert abs(tb.trailing_stop.trailing_delta - D("0.018004")) <= D("0.00001")
+
 
 
 

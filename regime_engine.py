@@ -96,6 +96,7 @@ def precompute_regime_features(
         df4h = _resample_completed(sd["o"], sd["h"], sd["l"], sd["c"], sd["v"], bar_start_idx, "4h")
 
         atr15 = _wilder_atr(df15["h"], df15["l"], df15["c"], period=14)
+        atr1h = _wilder_atr(df1h["h"], df1h["l"], df1h["c"], period=14)
 
         ema20_1h = df1h["c"].ewm(span=20, adjust=False).mean()
         df1h["ema20"] = ema20_1h
@@ -115,6 +116,7 @@ def precompute_regime_features(
 
         features[s] = {
             "atr15m": _align(atr15),
+            "atr1h": _align(atr1h),
             "bull_4h": _align(bull_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "bear_4h": _align(bear_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "er4h_18": _align(er4h_18, fill_val=0.0, dtype=np.float64),

@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from decimal import Decimal
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
@@ -60,8 +60,16 @@ class PositionExecutor(ExecutorBase):
         self._open_order: Optional[TrackedOrder] = None
         self._close_order: Optional[TrackedOrder] = None
         self._take_profit_limit_order: Optional[TrackedOrder] = None
+        self._tp1_limit_order: Optional[TrackedOrder] = None
+        self._tp1_orders: List[TrackedOrder] = []
         self._failed_orders: List[TrackedOrder] = []
         self._trailing_stop_trigger_pct: Optional[Decimal] = None
+        self._tp1_done: bool = False
+        self._tp1_skipped_small: bool = False
+        self._soft_be_triggered: bool = False
+        self._peak_gross_pnl_pct: Optional[Decimal] = None
+        sl_cfg = config.triple_barrier_config.stop_loss
+        self._effective_sl_floor_pct: Optional[Decimal] = (-sl_cfg if sl_cfg is not None else None)
 
         self._cum_open_filled_amount: Decimal = Decimal("0")
         self._cum_close_filled_amount: Decimal = Decimal("0")
@@ -99,6 +107,8 @@ class PositionExecutor(ExecutorBase):
             else:
                 open_filled_amount = self._open_order.executed_amount_base
             amount += open_filled_amount
+        if amount <= Decimal("0"):
+            return Decimal("0")
         return self.connectors[self.config.connector_name].quantize_order_amount(
             trading_pair=self.config.trading_pair,
             amount=amount)
@@ -131,6 +141,9 @@ class PositionExecutor(ExecutorBase):
         amount = getattr(self, "_cum_close_filled_amount", Decimal("0"))
         if self._close_order:
             amount += self._close_order.executed_amount_base
+        tp1_order = getattr(self, "_tp1_limit_order", None)
+        if tp1_order and tp1_order != self._close_order:
+            amount += tp1_order.executed_amount_base
         return amount
 
     @property
@@ -249,13 +262,38 @@ class PositionExecutor(ExecutorBase):
             return Decimal("0")
 
     @property
+    def current_gross_pnl_pct(self) -> Decimal:
+        """Gross mark return relative to entry_price (unaffected by partial close or fees)."""
+        if self.open_filled_amount == Decimal("0") or self.entry_price <= Decimal("0"):
+            return Decimal("0")
+        mkt = self.current_market_price
+        if self.config.side == TradeType.BUY:
+            return (mkt - self.entry_price) / self.entry_price
+        return (self.entry_price - mkt) / self.entry_price
+
+    @property
     def trade_pnl_quote(self) -> Decimal:
         """
         Calculate the trade pnl in quote asset
 
         :return: The trade pnl in quote asset.
         """
-        return self.trade_pnl_pct * self.open_filled_amount * self.entry_price
+        tp1_orders = getattr(self, "_tp1_orders", None) or []
+        tp1_active = getattr(self, "_tp1_limit_order", None)
+        has_tp1_fills = bool(tp1_orders) or (tp1_active is not None and tp1_active.executed_amount_base > Decimal("0"))
+        if not has_tp1_fills:
+            return self.trade_pnl_pct * self.open_filled_amount * self.entry_price
+        tp1_closed_qty = Decimal("0")
+        tp1_realized_quote = Decimal("0")
+        for order in [*tp1_orders, *([tp1_active] if tp1_active is not None else [])]:
+            q = getattr(order, "executed_amount_base", Decimal("0")) or Decimal("0")
+            px = getattr(order, "average_executed_price", None)
+            if q > Decimal("0") and px is not None and px > Decimal("0"):
+                tp1_closed_qty += q
+                diff = (px - self.entry_price) if self.config.side == TradeType.BUY else (self.entry_price - px)
+                tp1_realized_quote += q * diff
+        rem_qty = max(Decimal("0"), self.open_filled_amount - tp1_closed_qty)
+        return tp1_realized_quote + self.trade_pnl_pct * rem_qty * self.entry_price
 
     def get_net_pnl_quote(self) -> Decimal:
         """
@@ -274,6 +312,10 @@ class PositionExecutor(ExecutorBase):
         orders = [self._open_order, self._close_order]
         if self._take_profit_limit_order and self._take_profit_limit_order != self._close_order:
             orders.append(self._take_profit_limit_order)
+        if getattr(self, "_tp1_limit_order", None) and self._tp1_limit_order != self._close_order:
+            orders.append(self._tp1_limit_order)
+        if getattr(self, "_tp1_orders", None):
+            orders.extend(self._tp1_orders)
         if hasattr(self, "_failed_orders") and self._failed_orders:
             orders.extend(self._failed_orders)
         seen_order_ids = set()
@@ -344,6 +386,23 @@ class PositionExecutor(ExecutorBase):
             return mean_tp_price
         return self.entry_price
 
+    @property
+    def tp1_price(self) -> Optional[Decimal]:
+        """Compute quantized partial TP1 limit price when configured."""
+        tb = self.config.triple_barrier_config
+        if tb.tp1_take_profit is None or self.entry_price <= Decimal("0"):
+            return None
+        if self.config.side == TradeType.BUY:
+            raw_px = self.entry_price * (Decimal("1") + tb.tp1_take_profit)
+        else:
+            raw_px = self.entry_price * (Decimal("1") - tb.tp1_take_profit)
+        try:
+            connector = self.connectors[self.config.connector_name]
+            q_px = connector.quantize_order_price(self.config.trading_pair, raw_px)
+            return q_px if isinstance(q_px, Decimal) and q_px > Decimal("0") else raw_px
+        except Exception:
+            return raw_px
+
     async def control_task(self):
         """
         This method is responsible for controlling the task based on the status of the executor.
@@ -364,8 +423,10 @@ class PositionExecutor(ExecutorBase):
         """
         open_order_condition = not self._open_order or self._open_order.is_done
         take_profit_condition = not self._take_profit_limit_order or self._take_profit_limit_order.is_done
+        tp1_order = getattr(self, "_tp1_limit_order", None)
+        tp1_condition = not tp1_order or tp1_order.is_done
         close_order_condition = not self._close_order or self._close_order.is_done
-        return open_order_condition and take_profit_condition and close_order_condition
+        return open_order_condition and take_profit_condition and tp1_condition and close_order_condition
 
     async def control_shutdown_process(self):
         """
@@ -561,9 +622,18 @@ class PositionExecutor(ExecutorBase):
                 has_min_size = False
 
         if has_min_size and self.open_filled_amount > Decimal("0"):
+            tb = self.config.triple_barrier_config
             self.control_stop_loss()
             if getattr(self, "status", None) in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED):
                 return
+            if getattr(tb, "tp1_take_profit", None) is not None and getattr(tb, "tp1_close_pct", None) is not None:
+                self.control_tp1()
+                if getattr(self, "status", None) in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED):
+                    return
+            if getattr(tb, "soft_be_trigger_pct", None) is not None and getattr(tb, "soft_be_stop_loss_pct", None) is not None:
+                self.control_soft_be()
+                if getattr(self, "status", None) in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED):
+                    return
             self.control_trailing_stop()
             if getattr(self, "status", None) in (RunnableStatus.SHUTTING_DOWN, RunnableStatus.TERMINATED):
                 return
@@ -610,16 +680,137 @@ class PositionExecutor(ExecutorBase):
             self.cancel_open_order()
         if self._take_profit_limit_order and self._take_profit_limit_order.order and self._take_profit_limit_order.order.is_open:
             self.cancel_take_profit()
+        tp1_order = getattr(self, "_tp1_limit_order", None)
+        if tp1_order and tp1_order.order and tp1_order.order.is_open:
+            self.cancel_tp1()
+
+    def _apply_tp1_be_lock(self):
+        """Raise the effective stop-loss floor once partial TP1 completes."""
+        lock = self.config.triple_barrier_config.tp1_be_stop_loss_pct
+        if lock is None:
+            return
+        if self._effective_sl_floor_pct is None or lock > self._effective_sl_floor_pct:
+            self._effective_sl_floor_pct = lock
+
+    def _quantized_tp1_amounts(self, target_frac: Decimal) -> Tuple[Decimal, Decimal]:
+        """Return quantized (tp1_qty, remaining_qty) for partial TP1 splitting."""
+        total = self.amount_to_close
+        raw_tp1 = total * target_frac
+        try:
+            q_tp1 = self.connectors[self.config.connector_name].quantize_order_amount(
+                trading_pair=self.config.trading_pair,
+                amount=raw_tp1,
+            )
+            tp1_qty = q_tp1 if isinstance(q_tp1, Decimal) else raw_tp1
+        except Exception:
+            tp1_qty = raw_tp1
+        rem_raw = total - tp1_qty
+        try:
+            q_rem = self.connectors[self.config.connector_name].quantize_order_amount(
+                trading_pair=self.config.trading_pair,
+                amount=rem_raw,
+            )
+            rem_qty = q_rem if isinstance(q_rem, Decimal) else rem_raw
+        except Exception:
+            rem_qty = rem_raw
+        return tp1_qty, rem_qty
+
+    def control_tp1(self):
+        """Manage resting partial TP1 limit order and promote BE stop/trailing after fill."""
+        tb = self.config.triple_barrier_config
+        if tb.tp1_take_profit is None or tb.tp1_close_pct is None or self._tp1_done:
+            return
+        if self._tp1_limit_order is not None:
+            if self._tp1_limit_order.is_filled and self._tp1_limit_order.is_done:
+                self._cum_close_filled_amount += self._tp1_limit_order.executed_amount_base
+                self._tp1_orders.append(self._tp1_limit_order)
+                self._tp1_limit_order = None
+                self._tp1_done = True
+                self._apply_tp1_be_lock()
+                self.control_stop_loss()
+            return
+        if self._tp1_skipped_small:
+            if self.current_gross_pnl_pct >= tb.tp1_take_profit:
+                self._tp1_done = True
+                self._apply_tp1_be_lock()
+                self.control_stop_loss()
+            return
+        # Wait until open order settles (or finishes) so lot split matches final entry size cleanly.
+        if self._open_order and self._open_order.order and not self._open_order.is_done:
+            return
+        tp1_px = self.tp1_price
+        if tp1_px is None or tp1_px <= Decimal("0"):
+            return
+        tp1_qty, rem_qty = self._quantized_tp1_amounts(tb.tp1_close_pct)
+        min_size = getattr(getattr(self, "trading_rules", None), "min_order_size", Decimal("0"))
+        min_notional = getattr(getattr(self, "trading_rules", None), "min_notional_size", Decimal("0"))
+        min_size_d = min_size if isinstance(min_size, Decimal) else Decimal("0")
+        min_notional_d = min_notional if isinstance(min_notional, Decimal) else Decimal("0")
+        valid_split = (
+            tp1_qty > Decimal("0")
+            and rem_qty > Decimal("0")
+            and tp1_qty >= min_size_d
+            and rem_qty >= min_size_d
+            and tp1_qty * tp1_px >= min_notional_d
+            and rem_qty * tp1_px >= min_notional_d
+        )
+        if not valid_split:
+            self._tp1_skipped_small = True
+            if self.current_gross_pnl_pct >= tb.tp1_take_profit:
+                self._tp1_done = True
+                self._apply_tp1_be_lock()
+            return
+        order_id = self.place_order(
+            connector_name=self.config.connector_name,
+            trading_pair=self.config.trading_pair,
+            amount=tp1_qty,
+            price=tp1_px,
+            order_type=tb.tp1_order_type,
+            position_action=self.close_position_action,
+            side=self.close_order_side,
+        )
+        self._tp1_limit_order = TrackedOrder(order_id=order_id)
+        self.logger().info(
+            f"Executor ID: {self.config.id} - Placing partial TP1 ({tb.tp1_close_pct*100:.0f}%) "
+            f"order {order_id} qty={tp1_qty} px={tp1_px}"
+        )
+
+    def control_soft_be(self):
+        """Raise initial stop-loss to volatility-scaled SoftBE once MFE trigger is reached."""
+        tb = self.config.triple_barrier_config
+        if tb.soft_be_trigger_pct is None or tb.soft_be_stop_loss_pct is None or self._soft_be_triggered:
+            return
+        if self.current_gross_pnl_pct >= tb.soft_be_trigger_pct:
+            self._soft_be_triggered = True
+            if self._effective_sl_floor_pct is None or tb.soft_be_stop_loss_pct > self._effective_sl_floor_pct:
+                self._effective_sl_floor_pct = tb.soft_be_stop_loss_pct
+            self.logger().info(
+                f"Executor ID: {self.config.id} ({self.config.trading_pair}) SoftBE armed: "
+                f"SL floor raised to {self._effective_sl_floor_pct * 100:.2f}%"
+            )
+            self.control_stop_loss()
 
     def control_stop_loss(self):
         """
-        This method is responsible for controlling the stop loss. If the net pnl percentage is less than the stop loss
-        percentage, it places the close order and cancels the open orders.
+        This method is responsible for controlling the stop loss. If the pnl percentage breaches the active stop loss
+        floor, it places the close order and cancels the open orders.
 
         :return: None
         """
-        if self.config.triple_barrier_config.stop_loss:
-            if self.net_pnl_pct <= -self.config.triple_barrier_config.stop_loss:
+        tb = self.config.triple_barrier_config
+        if (
+            getattr(tb, "use_gross_pnl_triggers", False)
+            or getattr(tb, "soft_be_trigger_pct", None) is not None
+            or getattr(tb, "tp1_take_profit", None) is not None
+        ):
+            if self._effective_sl_floor_pct is None and getattr(tb, "stop_loss", None) is not None:
+                self._effective_sl_floor_pct = -tb.stop_loss
+            if self._effective_sl_floor_pct is not None and self.current_gross_pnl_pct <= self._effective_sl_floor_pct:
+                ct = CloseType.TRAILING_STOP if (self._effective_sl_floor_pct > Decimal("0") or self._tp1_done) else CloseType.STOP_LOSS
+                self.place_close_order_and_cancel_open_orders(close_type=ct)
+            return
+        if getattr(tb, "stop_loss", None):
+            if self.net_pnl_pct <= -tb.stop_loss:
                 self.place_close_order_and_cancel_open_orders(close_type=CloseType.STOP_LOSS)
 
     def _quantized_amount_to_close(self) -> Decimal:
@@ -643,6 +834,17 @@ class PositionExecutor(ExecutorBase):
         :return: None
         """
         if self.config.triple_barrier_config.take_profit:
+            tb = self.config.triple_barrier_config
+            # Wait for resting TP1 limit order before posting final TP2 limit so reduce orders never double-count.
+            if (
+                getattr(tb, "tp1_take_profit", None) is not None
+                and getattr(tb, "tp1_close_pct", None) is not None
+                and not getattr(self, "_tp1_done", False)
+                and not getattr(self, "_tp1_skipped_small", False)
+            ):
+                if getattr(tb, "use_gross_pnl_triggers", False) and self.current_gross_pnl_pct >= tb.take_profit:
+                    self.place_close_order_and_cancel_open_orders(close_type=CloseType.TAKE_PROFIT)
+                return
             if self.config.triple_barrier_config.take_profit_order_type.is_limit_type():
                 is_within_activation_bounds = self._is_within_activation_bounds(
                     self.take_profit_price, self.close_order_side,
@@ -718,6 +920,18 @@ class PositionExecutor(ExecutorBase):
         )
         self.logger().debug("Removing take profit")
 
+    def cancel_tp1(self):
+        """Cancel resting partial TP1 limit order."""
+        tp1_order = getattr(self, "_tp1_limit_order", None)
+        if tp1_order is None:
+            return
+        self._strategy.cancel(
+            connector_name=self.config.connector_name,
+            trading_pair=self.config.trading_pair,
+            order_id=tp1_order.order_id,
+        )
+        self.logger().debug("Removing partial TP1 limit order")
+
     def cancel_open_order(self):
         """
         This method is responsible for canceling the open order.
@@ -748,7 +962,13 @@ class PositionExecutor(ExecutorBase):
         """
         held = list(self._held_position_orders)
         seen = {order.get("client_order_id") for order in held}
-        for tracked in (self._open_order, self._close_order, self._take_profit_limit_order):
+        for tracked in (
+            self._open_order,
+            self._close_order,
+            self._take_profit_limit_order,
+            getattr(self, "_tp1_limit_order", None),
+            *(getattr(self, "_tp1_orders", None) or []),
+        ):
             if tracked and tracked.is_filled and tracked.order and tracked.order.client_order_id not in seen:
                 seen.add(tracked.order.client_order_id)
                 held.append(tracked.order.to_json())
@@ -769,6 +989,8 @@ class PositionExecutor(ExecutorBase):
             self._close_order.order = in_flight_order
         elif self._take_profit_limit_order and self._take_profit_limit_order.order_id == order_id:
             self._take_profit_limit_order.order = in_flight_order
+        elif getattr(self, "_tp1_limit_order", None) and self._tp1_limit_order.order_id == order_id:
+            self._tp1_limit_order.order = in_flight_order
 
     def process_order_created_event(self, _, market, event: Union[BuyOrderCreatedEvent, SellOrderCreatedEvent]):
         """
@@ -792,6 +1014,18 @@ class PositionExecutor(ExecutorBase):
         """
         self._total_executed_amount_backup += event.base_asset_amount
         self.update_tracked_orders_with_order_id(event.order_id)
+
+        if getattr(self, "_tp1_limit_order", None) and self._tp1_limit_order.order_id == event.order_id:
+            self._cum_close_filled_amount += self._tp1_limit_order.executed_amount_base
+            self._tp1_orders.append(self._tp1_limit_order)
+            self._tp1_limit_order = None
+            self._tp1_done = True
+            self._apply_tp1_be_lock()
+            self.logger().info(
+                f"Executor ID: {self.config.id} ({self.config.trading_pair}) TP1 completed; "
+                f"SL floor={self._effective_sl_floor_pct}, trailing armed={self.config.triple_barrier_config.trailing_arm_on_tp1}"
+            )
+            return
 
         if self._take_profit_limit_order and self._take_profit_limit_order.order_id == event.order_id:
             self.close_type = CloseType.TAKE_PROFIT
@@ -818,6 +1052,13 @@ class PositionExecutor(ExecutorBase):
             self._cum_close_filled_amount += self._take_profit_limit_order.executed_amount_base
             self._failed_orders.append(self._take_profit_limit_order)
             self._take_profit_limit_order = None
+        if getattr(self, "_tp1_limit_order", None) and event.order_id == self._tp1_limit_order.order_id:
+            if self._tp1_limit_order.executed_amount_base > Decimal("0"):
+                self._cum_close_filled_amount += self._tp1_limit_order.executed_amount_base
+                self._tp1_orders.append(self._tp1_limit_order)
+            else:
+                self._failed_orders.append(self._tp1_limit_order)
+            self._tp1_limit_order = None
 
     def process_order_failed_event(self, _, market, event: MarketOrderFailureEvent):
         """
@@ -845,8 +1086,24 @@ class PositionExecutor(ExecutorBase):
             self._failed_orders.append(self._take_profit_limit_order)
             self._take_profit_limit_order = None
             self.logger().error(f"Take profit order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
+        elif getattr(self, "_tp1_limit_order", None) and event.order_id == self._tp1_limit_order.order_id:
+            if self._tp1_limit_order.executed_amount_base > Decimal("0"):
+                self._cum_close_filled_amount += self._tp1_limit_order.executed_amount_base
+                self._tp1_orders.append(self._tp1_limit_order)
+            else:
+                self._failed_orders.append(self._tp1_limit_order)
+            self._tp1_limit_order = None
+            self.logger().error(f"TP1 limit order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
+            self._current_retries += 1
 
     def get_custom_info(self) -> Dict:
+        orders = [
+            self._open_order,
+            self._close_order,
+            self._take_profit_limit_order,
+            getattr(self, "_tp1_limit_order", None),
+            *(getattr(self, "_tp1_orders", None) or []),
+        ]
         return {
             "level_id": self.config.level_id,
             "current_position_average_price": self.entry_price,
@@ -855,8 +1112,11 @@ class PositionExecutor(ExecutorBase):
             "max_retries": self._max_retries,
             "close_price": self.close_price,
             "open_order_last_update": self._open_order.last_update_timestamp if self._open_order else None,
-            "order_ids": [order.order_id for order in [self._open_order, self._close_order, self._take_profit_limit_order] if order],
+            "order_ids": [order.order_id for order in orders if order],
             "held_position_orders": self._held_position_orders,
+            "tp1_done": getattr(self, "_tp1_done", False),
+            "soft_be_triggered": getattr(self, "_soft_be_triggered", False),
+            "effective_sl_floor_pct": self._effective_sl_floor_pct,
         }
 
     def to_format_status(self, scale=1.0):
@@ -909,17 +1169,48 @@ class PositionExecutor(ExecutorBase):
             lines.extend(["-----------------------------------------------------------------------------------------------------------"])
         return lines
 
+    def _get_live_atr1h(self) -> Optional[Decimal]:
+        strategy = getattr(self, "_strategy", None)
+        mdp = getattr(strategy, "market_data_provider", None) if strategy is not None else None
+        atr_map = getattr(mdp, "_human_swing_atr1h", None) if mdp is not None else None
+        if isinstance(atr_map, dict):
+            val = atr_map.get(self.config.trading_pair)
+            if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+                dec = Decimal(str(val))
+                if dec > Decimal("0"):
+                    return dec
+        return None
+
     def control_trailing_stop(self):
-        if self.config.triple_barrier_config.trailing_stop:
-            net_pnl_pct = self.get_net_pnl_pct()
-            if not self._trailing_stop_trigger_pct:
-                if net_pnl_pct > self.config.triple_barrier_config.trailing_stop.activation_price:
-                    self._trailing_stop_trigger_pct = net_pnl_pct - self.config.triple_barrier_config.trailing_stop.trailing_delta
+        tb = self.config.triple_barrier_config
+        if tb.trailing_stop:
+            arm_on_tp1 = bool(getattr(tb, "trailing_arm_on_tp1", False))
+            if arm_on_tp1 and not getattr(self, "_tp1_done", False):
+                return
+            use_gross = bool(getattr(tb, "use_gross_pnl_triggers", False))
+            pnl = self.current_gross_pnl_pct if use_gross else self.get_net_pnl_pct()
+            if getattr(self, "_peak_gross_pnl_pct", None) is None or pnl > self._peak_gross_pnl_pct:
+                self._peak_gross_pnl_pct = pnl
+            delta = tb.trailing_stop.trailing_delta
+            chand_mult = getattr(tb, "chandelier_atr1h_mult", None)
+            if chand_mult is not None and self.entry_price > Decimal("0"):
+                live_atr1h = self._get_live_atr1h()
+                if live_atr1h is not None:
+                    delta = (chand_mult * live_atr1h) / self.entry_price
+            peak_ref = self._peak_gross_pnl_pct if use_gross else pnl
+            candidate = peak_ref - delta
+            trail_floor = getattr(tb, "trailing_floor_pct", None)
+            if trail_floor is not None:
+                candidate = max(candidate, trail_floor)
+            if self._trailing_stop_trigger_pct is None:
+                if pnl > tb.trailing_stop.activation_price or (arm_on_tp1 and getattr(self, "_tp1_done", False)):
+                    self._trailing_stop_trigger_pct = candidate
             else:
-                if net_pnl_pct < self._trailing_stop_trigger_pct:
+                if pnl < self._trailing_stop_trigger_pct:
                     self.place_close_order_and_cancel_open_orders(close_type=CloseType.TRAILING_STOP)
-                if net_pnl_pct - self.config.triple_barrier_config.trailing_stop.trailing_delta > self._trailing_stop_trigger_pct:
-                    self._trailing_stop_trigger_pct = net_pnl_pct - self.config.triple_barrier_config.trailing_stop.trailing_delta
+                    return
+                if candidate > self._trailing_stop_trigger_pct:
+                    self._trailing_stop_trigger_pct = candidate
 
     async def validate_sufficient_balance(self):
         if self.is_perpetual:

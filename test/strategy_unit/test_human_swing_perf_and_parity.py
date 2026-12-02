@@ -106,7 +106,7 @@ def _ref_breadth(peer_feeds, now: float):
 def _ref_snapshot(c5, c15, c1h, c4h, now, mid, settings, btc4h=None, peer_feeds=None, same_side_unprotected_count=0):
     f5 = _ref_completed_frame(c5, 300, now, 290)
     f15 = _ref_completed_frame(c15, 900, now, max(settings.atr_length + 2, 16))
-    _ = _ref_completed_frame(c1h, 3600, now, 22)
+    f1h = _ref_completed_frame(c1h, 3600, now, 22)
     f4 = _ref_completed_frame(c4h, 14400, now, 52)
     s5 = f5["close"]
     e12 = float(s5.ewm(alpha=2.0 / 13.0, adjust=False).mean().iloc[-1])
@@ -136,6 +136,7 @@ def _ref_snapshot(c5, c15, c1h, c4h, now, mid, settings, btc4h=None, peer_feeds=
     )
 
     atr15 = _ref_wilder_atr(f15, period=settings.atr_length)
+    atr1h = _ref_wilder_atr(f1h, period=settings.atr_length)
     atr15_pct = atr15 / float(mid)
     stop_pct_f = max(float(settings.min_stop_loss), float(settings.atr_stop_multiplier) * atr15_pct)
     if settings.adaptive_trail:
@@ -203,6 +204,7 @@ def _ref_snapshot(c5, c15, c1h, c4h, now, mid, settings, btc4h=None, peer_feeds=
         eff_risk_frac=Decimal(f"{eff_risk:.6f}"),
         regime_dir=regime_dir,
         reason=reason,
+        atr1h=Decimal(f"{atr1h:.8f}"),
     )
 
 

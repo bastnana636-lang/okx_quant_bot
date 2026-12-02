@@ -8,10 +8,19 @@ from hummingbot.core.data_type.common import OrderType, PositionAction, Position
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.order_candidate import OrderCandidate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
-from hummingbot.core.event.events import BuyOrderCompletedEvent, MarketOrderFailureEvent, OrderCancelledEvent
+from hummingbot.core.event.events import (
+    BuyOrderCompletedEvent,
+    MarketOrderFailureEvent,
+    OrderCancelledEvent,
+    SellOrderCompletedEvent,
+)
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
-from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TripleBarrierConfig
+from hummingbot.strategy_v2.executors.position_executor.data_types import (
+    PositionExecutorConfig,
+    TrailingStop,
+    TripleBarrierConfig,
+)
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
@@ -1113,4 +1122,226 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
         await executor.control_task()
         self.strategy.buy.assert_called_once()
         self.assertEqual(self.strategy.buy.call_args.args[2], Decimal("1.3"))
+
+    @patch.object(PositionExecutor, "get_trading_rules")
+    @patch.object(PositionExecutor, "get_price")
+    async def test_soft_be_raises_stop_loss_floor_without_early_exit(self, mock_price, trading_rules_mock):
+        trading_rules = MagicMock(spec=TradingRule)
+        trading_rules.min_order_size = Decimal("0.1")
+        trading_rules.min_notional_size = Decimal("1")
+        trading_rules_mock.return_value = trading_rules
+        self.strategy.connectors["binance"].quantize_order_amount.side_effect = lambda trading_pair, amount: amount
+        self.strategy.connectors["binance"].quantize_order_price.side_effect = lambda trading_pair, price: price
+
+        config = PositionExecutorConfig(
+            id="soft-be-test", timestamp=1234567890, trading_pair="ETH-USDT", connector_name="binance",
+            side=TradeType.BUY, entry_price=Decimal("100"), amount=Decimal("1.0"),
+            triple_barrier_config=TripleBarrierConfig(
+                stop_loss=Decimal("0.015"), take_profit=Decimal("0.08"), time_limit=259200,
+                soft_be_trigger_pct=Decimal("0.008"), soft_be_stop_loss_pct=Decimal("-0.008"),
+                use_gross_pnl_triggers=True,
+                open_order_type=OrderType.LIMIT_MAKER, take_profit_order_type=OrderType.LIMIT,
+                stop_loss_order_type=OrderType.MARKET, time_limit_order_type=OrderType.MARKET,
+            ),
+        )
+        executor = self.get_position_executor_running_from_config(config)
+        open_order = InFlightOrder(
+            client_order_id="OID-BUY-1", exchange_order_id="EOID-OPEN",
+            trading_pair="ETH-USDT", order_type=OrderType.LIMIT_MAKER,
+            trade_type=TradeType.BUY, amount=Decimal("1.0"), price=Decimal("100"),
+            creation_timestamp=1640001112.0, initial_state=OrderState.FILLED,
+        )
+        open_order.update_with_trade_update(TradeUpdate(
+            trade_id="t1", client_order_id="OID-BUY-1", exchange_order_id="EOID-OPEN",
+            trading_pair="ETH-USDT", fill_price=Decimal("100"),
+            fill_base_amount=Decimal("1.0"), fill_quote_amount=Decimal("100"),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(token="USDT", amount=Decimal("0.02"))]),
+            fill_timestamp=10,
+        ))
+        executor._open_order = TrackedOrder("OID-BUY-1")
+        executor._open_order.order = open_order
+
+        # Price reaches +0.85% -> arms SoftBE (-0.8% SL floor), stays open through +0.1% pullback
+        mock_price.return_value = Decimal("100.85")
+        await executor.control_task()
+        self.assertTrue(executor._soft_be_triggered)
+        self.assertEqual(executor._effective_sl_floor_pct, Decimal("-0.008"))
+        self.assertEqual(executor.status, RunnableStatus.RUNNING)
+
+        mock_price.return_value = Decimal("99.50")
+        await executor.control_task()
+        self.assertEqual(executor.status, RunnableStatus.RUNNING)
+
+        # Breaches -0.8% floor -> exits before -1.5% full stop
+        mock_price.return_value = Decimal("99.10")
+        await executor.control_task()
+        self.assertEqual(executor.close_type, CloseType.STOP_LOSS)
+        self.assertEqual(executor.status, RunnableStatus.SHUTTING_DOWN)
+
+    @patch.object(PositionExecutor, "get_trading_rules")
+    @patch.object(PositionExecutor, "get_price")
+    async def test_partial_tp1_be_lock_and_chandelier_trailing_lifecycle(self, mock_price, trading_rules_mock):
+        trading_rules = MagicMock(spec=TradingRule)
+        trading_rules.min_order_size = Decimal("0.1")
+        trading_rules.min_notional_size = Decimal("1")
+        trading_rules_mock.return_value = trading_rules
+        self.strategy.connectors["binance"].quantize_order_amount.side_effect = lambda trading_pair, amount: amount
+        self.strategy.connectors["binance"].quantize_order_price.side_effect = lambda trading_pair, price: price
+        self.strategy.market_data_provider = MagicMock()
+        self.strategy.market_data_provider._human_swing_atr1h = {"ETH-USDT": 1.0}
+
+        config = PositionExecutorConfig(
+            id="tp1-chand-test", timestamp=1234567890, trading_pair="ETH-USDT", connector_name="binance",
+            side=TradeType.BUY, entry_price=Decimal("100"), amount=Decimal("2.0"),
+            triple_barrier_config=TripleBarrierConfig(
+                stop_loss=Decimal("0.015"), take_profit=Decimal("0.08"), time_limit=259200,
+                trailing_stop=TrailingStop(activation_price=Decimal("0.020"), trailing_delta=Decimal("0.015")),
+                soft_be_trigger_pct=Decimal("0.008"), soft_be_stop_loss_pct=Decimal("-0.008"),
+                tp1_take_profit=Decimal("0.020"), tp1_close_pct=Decimal("0.50"),
+                tp1_order_type=OrderType.LIMIT, tp1_be_stop_loss_pct=Decimal("0.005"),
+                trailing_arm_on_tp1=True, trailing_floor_pct=Decimal("0.005"),
+                chandelier_atr1h_mult=Decimal("1.5"), use_gross_pnl_triggers=True,
+                open_order_type=OrderType.LIMIT_MAKER, take_profit_order_type=OrderType.LIMIT,
+                stop_loss_order_type=OrderType.MARKET, time_limit_order_type=OrderType.MARKET,
+            ),
+        )
+        executor = self.get_position_executor_running_from_config(config)
+        open_order = InFlightOrder(
+            client_order_id="OID-BUY-1", exchange_order_id="EOID-OPEN",
+            trading_pair="ETH-USDT", order_type=OrderType.LIMIT_MAKER,
+            trade_type=TradeType.BUY, amount=Decimal("2.0"), price=Decimal("100"),
+            creation_timestamp=1640001112.0, initial_state=OrderState.FILLED,
+        )
+        open_order.update_with_trade_update(TradeUpdate(
+            trade_id="t1", client_order_id="OID-BUY-1", exchange_order_id="EOID-OPEN",
+            trading_pair="ETH-USDT", fill_price=Decimal("100"),
+            fill_base_amount=Decimal("2.0"), fill_quote_amount=Decimal("200"),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(token="USDT", amount=Decimal("0.04"))]),
+            fill_timestamp=10,
+        ))
+        executor._open_order = TrackedOrder("OID-BUY-1")
+        executor._open_order.order = open_order
+
+        # Tick 1: posts TP1 (50% = 1.0 @ 102.0), does NOT post TP2 or arm trailing yet
+        mock_price.return_value = Decimal("100.50")
+        await executor.control_task()
+        self.assertIsNotNone(executor._tp1_limit_order)
+        self.assertEqual(executor._tp1_limit_order.order_id, "OID-SELL-1")
+        self.assertIsNone(executor._take_profit_limit_order)
+        self.assertIsNone(executor._trailing_stop_trigger_pct)
+        self.assertEqual(self.strategy.sell.call_args.args[2], Decimal("1.0"))
+        self.assertEqual(self.strategy.sell.call_args.args[4], Decimal("102.00"))
+
+        # Complete TP1 fill @ 102.0
+        tp1_in_flight = InFlightOrder(
+            client_order_id="OID-SELL-1", exchange_order_id="EOID-TP1",
+            trading_pair="ETH-USDT", order_type=OrderType.LIMIT,
+            trade_type=TradeType.SELL, amount=Decimal("1.0"), price=Decimal("102.00"),
+            creation_timestamp=1640001113.0, initial_state=OrderState.FILLED,
+        )
+        tp1_in_flight.update_with_trade_update(TradeUpdate(
+            trade_id="t2", client_order_id="OID-SELL-1", exchange_order_id="EOID-TP1",
+            trading_pair="ETH-USDT", fill_price=Decimal("102.0"),
+            fill_base_amount=Decimal("1.0"), fill_quote_amount=Decimal("102.0"),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(token="USDT", amount=Decimal("0.0204"))]),
+            fill_timestamp=20,
+        ))
+        executor._tp1_limit_order.order = tp1_in_flight
+        with patch.object(executor, "get_in_flight_order", return_value=tp1_in_flight):
+            executor.process_order_completed_event(
+                None, None,
+                SellOrderCompletedEvent(
+                    timestamp=20, order_id="OID-SELL-1", base_asset="ETH", quote_asset="USDT",
+                    base_asset_amount=Decimal("1.0"), quote_asset_amount=Decimal("102.0"),
+                    order_type=OrderType.LIMIT,
+                ),
+            )
+        self.assertTrue(executor._tp1_done)
+        self.assertIsNone(executor._tp1_limit_order)
+        self.assertEqual(executor.amount_to_close, Decimal("1.0"))
+        self.assertEqual(executor._effective_sl_floor_pct, Decimal("0.005"))
+        self.assertEqual(executor.status, RunnableStatus.RUNNING)
+
+        # Tick 2: posts TP2 for remaining 1.0 @ 108.0 and arms Chandelier trailing
+        mock_price.return_value = Decimal("102.50")
+        await executor.control_task()
+        self.assertIsNotNone(executor._take_profit_limit_order)
+        self.assertEqual(executor._take_profit_limit_order.order_id, "OID-SELL-2")
+        self.assertEqual(self.strategy.sell.call_args.args[2], Decimal("1.0"))
+        self.assertEqual(self.strategy.sell.call_args.args[4], Decimal("108.00"))
+        # Peak +2.5%, live ATR_1h=1.0 -> 1.5*1/100=1.5% -> trigger = +1.0%
+        self.assertEqual(executor._trailing_stop_trigger_pct, Decimal("0.010"))
+
+        # Price surges to 105.0 (+5%) -> trigger ratchets to 3.5%; then ATR widens to 1.2 (1.8%), trigger stays monotonic at 3.5%
+        mock_price.return_value = Decimal("105.00")
+        await executor.control_task()
+        self.assertEqual(executor._trailing_stop_trigger_pct, Decimal("0.035"))
+        self.strategy.market_data_provider._human_swing_atr1h["ETH-USDT"] = 1.2
+        await executor.control_task()
+        self.assertEqual(executor._trailing_stop_trigger_pct, Decimal("0.035"))
+
+        # Check weighted realized+unrealized PnL before close: 1.0*(102-100) + 1.0*(103.4-100) = 5.40
+        mock_price.return_value = Decimal("103.40")
+        self.assertEqual(executor.trade_pnl_quote, Decimal("5.40"))
+        await executor.control_task()
+        self.assertEqual(executor.close_type, CloseType.TRAILING_STOP)
+        self.assertEqual(executor.status, RunnableStatus.SHUTTING_DOWN)
+        self.assertEqual(self.strategy.sell.call_args.args[2], Decimal("1.0"))
+
+    @patch.object(PositionExecutor, "get_trading_rules")
+    @patch.object(PositionExecutor, "get_price")
+    async def test_partial_tp1_skips_when_split_below_min_order_size(self, mock_price, trading_rules_mock):
+        trading_rules = MagicMock(spec=TradingRule)
+        trading_rules.min_order_size = Decimal("0.1")
+        trading_rules.min_notional_size = Decimal("1")
+        trading_rules_mock.return_value = trading_rules
+        self.strategy.connectors["binance"].quantize_order_amount.side_effect = (
+            lambda trading_pair, amount: amount.quantize(Decimal("0.1"))
+        )
+        self.strategy.connectors["binance"].quantize_order_price.side_effect = lambda trading_pair, price: price
+
+        config = PositionExecutorConfig(
+            id="tp1-small-lot", timestamp=1234567890, trading_pair="ETH-USDT", connector_name="binance",
+            side=TradeType.BUY, entry_price=Decimal("100"), amount=Decimal("0.1"),
+            triple_barrier_config=TripleBarrierConfig(
+                stop_loss=Decimal("0.015"), take_profit=Decimal("0.08"), time_limit=259200,
+                trailing_stop=TrailingStop(activation_price=Decimal("0.020"), trailing_delta=Decimal("0.015")),
+                tp1_take_profit=Decimal("0.020"), tp1_close_pct=Decimal("0.50"),
+                tp1_be_stop_loss_pct=Decimal("0.005"), trailing_arm_on_tp1=True,
+                trailing_floor_pct=Decimal("0.005"), use_gross_pnl_triggers=True,
+                open_order_type=OrderType.LIMIT_MAKER, take_profit_order_type=OrderType.LIMIT,
+                stop_loss_order_type=OrderType.MARKET, time_limit_order_type=OrderType.MARKET,
+            ),
+        )
+        executor = self.get_position_executor_running_from_config(config)
+        open_order = InFlightOrder(
+            client_order_id="OID-BUY-1", exchange_order_id="EOID-OPEN",
+            trading_pair="ETH-USDT", order_type=OrderType.LIMIT_MAKER,
+            trade_type=TradeType.BUY, amount=Decimal("0.1"), price=Decimal("100"),
+            creation_timestamp=1640001112.0, initial_state=OrderState.FILLED,
+        )
+        open_order.update_with_trade_update(TradeUpdate(
+            trade_id="t1", client_order_id="OID-BUY-1", exchange_order_id="EOID-OPEN",
+            trading_pair="ETH-USDT", fill_price=Decimal("100"),
+            fill_base_amount=Decimal("0.1"), fill_quote_amount=Decimal("10"),
+            fee=AddedToCostTradeFee(flat_fees=[TokenAmount(token="USDT", amount=Decimal("0.002"))]),
+            fill_timestamp=10,
+        ))
+        executor._open_order = TrackedOrder("OID-BUY-1")
+        executor._open_order.order = open_order
+
+        # At +1.0%: split would be 0.0 < min_order_size 0.1 -> skips TP1 order safely
+        mock_price.return_value = Decimal("101.0")
+        await executor.control_task()
+        self.assertTrue(executor._tp1_skipped_small)
+        self.assertIsNone(executor._tp1_limit_order)
+        self.assertFalse(executor._tp1_done)
+
+        # At +2.1%: promotes BE lock (+0.5%) & arms trailing for full 0.1 lot
+        mock_price.return_value = Decimal("102.1")
+        await executor.control_task()
+        self.assertTrue(executor._tp1_done)
+        self.assertEqual(executor._effective_sl_floor_pct, Decimal("0.005"))
+        self.assertEqual(executor._trailing_stop_trigger_pct, Decimal("0.006"))
+
 
