@@ -342,3 +342,37 @@ def test_corr_factor_risk_and_dd_derisk_helpers():
     assert compute_dd_derisk_multiplier(9100.0, 10000.0, hist, 0.08, 0.50, 30, 10) == 0.50  # >= 8% DD and < MA
     hist_low = [8800.0] * 15
     assert compute_dd_derisk_multiplier(9100.0, 10000.0, hist_low, 0.08, 0.50, 30, 10) == 1.0  # recovered above MA
+
+
+def test_full_history_all_loader_and_period_slicing(tmp_path, monkeypatch):
+    """Verify *_5m_all.csv loads full history and slices non-overlapping sub-periods cleanly."""
+    import okx_human_trader as oht
+    from chop_strategies import load_causal_funding_arrays
+
+    monkeypatch.setattr(oht, "DATA_DIR", tmp_path)
+    # 800 days of 5m bars? Use 1h-spaced timestamps labeled as 5m CSV to keep test fast while spanning >730 days
+    dt_all = pd.date_range("2024-01-01 00:00:00+00:00", periods=800 * 24, freq="1h")
+    pd.DataFrame({
+        "ts": (dt_all.astype("int64") // 10**6),
+        "o": 100.0, "h": 100.5, "l": 99.5, "c": 100.0, "vol": 10.0, "dt": dt_all,
+    }).to_csv(tmp_path / "BTC-USDT-SWAP_5m_all.csv", index=False)
+
+    df_all = oht._load_symbol_candles("BTC-USDT-SWAP", "all", "{s}_5m_all.csv")
+    df_2y = oht._load_symbol_candles("BTC-USDT-SWAP", "2years", "{s}_5m_2years.csv")
+    df_1y = oht._load_symbol_candles("BTC-USDT-SWAP", "1year", "{s}_5m_1year.csv")
+    df_prev = oht._load_symbol_candles("BTC-USDT-SWAP", "prev_year", "{s}_5m_prev_year.csv")
+    assert len(df_all) == len(dt_all)
+    assert len(df_1y) < len(df_2y) < len(df_all)
+    assert set(df_prev["dt"]).isdisjoint(set(df_1y["dt"]))
+    assert len(df_prev) + len(df_1y) == len(df_2y)
+
+    # Funding loader prefers *_funding_all.csv over *_funding_2years.csv
+    t0 = int(dt_all[0].timestamp() * 1000)
+    pd.DataFrame({"fundingTime": [t0], "fundingRate": [0.0002]}).to_csv(
+        tmp_path / "BTC-USDT-SWAP_funding_2years.csv", index=False
+    )
+    pd.DataFrame({"fundingTime": [t0], "fundingRate": [0.0007]}).to_csv(
+        tmp_path / "BTC-USDT-SWAP_funding_all.csv", index=False
+    )
+    res = load_causal_funding_arrays([dt_all[1]], ["BTC-USDT-SWAP"], funding_dir=tmp_path)
+    assert abs(res["latest_fr"][0, 0] - 0.0007) < 1e-12

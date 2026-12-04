@@ -35,10 +35,10 @@ require_btc_4h: true
 min_breadth_frac: 0.60
 er4h_soft_thresh: 0.22
 er4h_soft_scale: 0.50
-max_dist_e144_atr15: 1.2
+max_dist_e144_atr15: 0
 swing_tp_pct: 0.08
-soft_be_trig_pct: 0.008
-soft_be_lock_atr15_mult: -0.8
+soft_be_trig_pct: 0.0
+soft_be_lock_atr15_mult: -99.0
 tp1_frac: 0.50
 tp1_pct: 0.020
 tp1_be_lock_pct: 0.005

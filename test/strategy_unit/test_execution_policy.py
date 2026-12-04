@@ -280,12 +280,15 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.max_margin_cap is None
         assert runtime.max_open_risk_pct == D('0.032')
         assert runtime.corr_risk_budget is True
+        assert runtime.er4h_soft_thresh == D('0.22')
+        assert runtime.er4h_soft_scale == D('0.50')
+        assert runtime.max_dist_e144_atr15 == D('0')
         assert runtime.dd_derisk_thresh == D('0.08')
         assert runtime.dd_derisk_scale == D('0.50')
         assert runtime.eq_ma_days == 30
         assert runtime.swing_tp_pct == D('0.08')
-        assert runtime.soft_be_trig_pct == D('0.008')
-        assert runtime.soft_be_lock_atr15_mult == D('-0.8')
+        assert runtime.soft_be_trig_pct == D('0')
+        assert runtime.soft_be_lock_atr15_mult == D('-99.0')
         assert runtime.tp1_frac == D('0.50')
         assert runtime.tp1_pct == D('0.020')
         assert runtime.tp1_be_lock_pct == D('0.005')
@@ -758,10 +761,8 @@ def test_human_swing_champion_exit_barriers_configured_from_yaml(policy):
     tb = actions[0].executor_config.triple_barrier_config
     assert tb.take_profit == D("0.08")
     assert tb.time_limit == 259200
-    assert tb.soft_be_trigger_pct == D("0.008")
-    # -0.8 * 0.75 / 99.98 = -0.006001
-    assert tb.soft_be_stop_loss_pct < Decimal("0")
-    assert abs(tb.soft_be_stop_loss_pct - D("-0.006001")) <= D("0.00001")
+    assert tb.soft_be_trigger_pct is None
+    assert tb.soft_be_stop_loss_pct is None
     assert tb.tp1_take_profit == D("0.020")
     assert tb.tp1_close_pct == D("0.50")
     assert tb.tp1_be_stop_loss_pct == D("0.005")
@@ -772,6 +773,16 @@ def test_human_swing_champion_exit_barriers_configured_from_yaml(policy):
     assert tb.trailing_stop.activation_price == D("0.020")
     # 1.5 * 1.20 / 99.98 = 0.018004
     assert abs(tb.trailing_stop.trailing_delta - D("0.018004")) <= D("0.00001")
+
+    # Verify optional SoftBE override still arms volatility-scaled SoftBE stop when explicitly configured
+    cfg_softbe = dict(cfg_data, id="test_softbe_opt", soft_be_trig_pct=0.008, soft_be_lock_atr15_mult=-0.8)
+    ctrl_opt = policy.PMMSimpleController(policy.PMMSimpleConfig(**cfg_softbe), provider)
+    ctrl_opt._snapshot = controller._snapshot
+    tb_opt = ctrl_opt.create_actions_proposal()[0].executor_config.triple_barrier_config
+    assert tb_opt.soft_be_trigger_pct == D("0.008")
+    # -0.8 * 0.75 / 99.98 = -0.006001
+    assert tb_opt.soft_be_stop_loss_pct < Decimal("0")
+    assert abs(tb_opt.soft_be_stop_loss_pct - D("-0.006001")) <= D("0.00001")
 
 
 

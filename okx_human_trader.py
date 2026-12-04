@@ -18,15 +18,15 @@ OKX Perpetual Trend-Regime Swing Trader (Holding Period <= 1 Day)
   1) 波动率自适应追踪止盈 (Idea 1): 按入场 15m ATR 比例动态计算激活阈值 clip(3.2*ATR15%, 1.2%, 1.8%) 与回撤幅度;
   2) 同向并发未护航控仓 (Idea 2): 已有同向持仓尚未浮盈护航时, 第2/3笔并发开仓按 0.6x / 0.4x 缩减风险敞口 (并支持组合总敞口上限);
   3) 4H 路径效率软降仓 (Idea 3): 已收盘 4H 72h 路径效率 ER < 0.22 时自动半仓缩容 (0.5x), 兼顾震荡减损与早期突破捕获;
-  4) 防过度拉伸追尾过滤 (Idea 4): 拦截偏离 12h 锚定均线 (EMA144) 超过 1.2 倍 15m ATR 的过伸信号;
+  4) 防过度拉伸追尾过滤 (Idea 4, 可选开关, 默认 0=关闭): 可按需拦截偏离 12h 锚定均线 (EMA144) 超过指定 15m ATR 倍数的过伸信号;
   5) 主流币名义仓位与杠杆对齐开关 (Idea 5): 支持 max_nominal_cap 与 btc_eth_lev 配置对齐.
 - 顺势双向波段执行:
   - 在满足行情研判的前提下, 5m K 线回踩 1h/3h 均线 (EMA12/EMA36) 企稳收阳/承压收阴配合 MACD 与 RSI9 动能开仓;
   - 止损: max(2.0 * ATR14_15m, 0.8%) (支持可选 15m 结构 Swing Low/High 兜底);
-  - 三阶梯对称/非对称退出架构:
-    1) 软保本 (SoftBE): 浮盈达 +0.8% 时将止损收紧至 -0.8 * ATR_15m, 抑制“浮盈转全损”而不误杀正常回踩;
-    2) 分批锁利 (Two-Stage TP1): 浮盈达 +2.0% 时 Maker 限价平仓 50% 锁利, 余仓止损上移至 +0.5% 保本微利线;
-    3) 1h Chandelier 结构追踪: 余仓由 1.5 * ATR_1h 追踪 (地板锁定 +0.5%), 目标止盈 +8.0%, 最长持仓 72 小时 (864 根 5m K 线).
+  - 两阶段复合退出架构 (C5 默认关闭 SoftBE, 避免低波/慢牛回踩误杀):
+    1) 分批锁利 (Two-Stage TP1): 浮盈达 +2.0% 时 Maker 限价平仓 50% 锁利, 余仓止损上移至 +0.5% 保本微利线;
+    2) 1h Chandelier 结构追踪: 余仓由 1.5 * ATR_1h 追踪 (地板锁定 +0.5%), 目标止盈 +8.0%, 最长持仓 72 小时 (864 根 5m K 线);
+    3) 可选软保本 (SoftBE, 默认关闭): 可通过 --be-trig-pct / --be-lock-atr-mult 开启.
 ========================================================================================
 """
 
@@ -452,6 +452,7 @@ def _load_symbol_candles_range(
 ) -> pd.DataFrame:
     """Merge local candle caches for any arbitrary [start_ts, end_ts] and fetch missing gaps from OKX."""
     candidates = [
+        DATA_DIR / f"{symbol}_5m_all.csv",
         DATA_DIR / f"{symbol}_5m_2years.csv",
         DATA_DIR / f"{symbol}_5m_prev_year.csv",
         DATA_DIR / f"{symbol}_5m_1year.csv",
@@ -538,10 +539,31 @@ def _load_symbol_candles_range(
 
 
 def _load_symbol_candles(symbol: str, period: str, pattern: str) -> pd.DataFrame:
-    """Load 5m candles for a symbol, falling back cleanly for ZEC-USDT-SWAP's pre-listing history."""
+    """Load 5m candles for a symbol, slicing cleanly from *_5m_all.csv or legacy caches."""
     p = DATA_DIR / pattern.format(s=symbol)
     if p.exists():
         return _read_sorted_candles_csv(p)
+
+    all_path = DATA_DIR / f"{symbol}_5m_all.csv"
+    if all_path.exists():
+        df_all = _read_sorted_candles_csv(all_path)
+        if period == "all" or len(df_all) == 0:
+            return df_all
+        max_dt = df_all["dt"].iloc[-1]
+        if period == "2years":
+            return df_all[df_all["dt"] >= max_dt - pd.Timedelta(days=730)].reset_index(drop=True)
+        if period == "1year":
+            return df_all[df_all["dt"] >= max_dt - pd.Timedelta(days=365)].reset_index(drop=True)
+        if period == "prev_year":
+            return df_all[
+                (df_all["dt"] >= max_dt - pd.Timedelta(days=730))
+                & (df_all["dt"] < max_dt - pd.Timedelta(days=365))
+            ].reset_index(drop=True)
+        if period == "6months":
+            return df_all[df_all["dt"] >= max_dt - pd.Timedelta(days=180)].reset_index(drop=True)
+        if period == "last_month":
+            return df_all[df_all["dt"] >= max_dt - pd.Timedelta(days=30)].reset_index(drop=True)
+        return df_all
 
     if symbol == "ZEC-USDT-SWAP":
         zec_okx_1y = DATA_DIR / "ZEC-USDT-SWAP_5m_1year.csv"
@@ -580,6 +602,7 @@ def load_and_align_candles(
         }
     else:
         period_patterns = {
+            "all": "{s}_5m_all.csv",
             "2years": "{s}_5m_2years.csv",
             "prev_year": "{s}_5m_prev_year.csv",
             "1year": "{s}_5m_1year.csv",
@@ -648,11 +671,11 @@ def run_human_trading_simulation(
     swing_trail_trig: float = 0.016,
     swing_trail_pb: float = 0.006,
     max_hold_bars: int = 864,
-    # Exit Asymmetry Upgrade: SoftBE + Two-Stage Partial TP1 + 1h Chandelier + Optional Structure SL
-    be_trig_pct: float = 0.008,
+    # Exit Asymmetry Upgrade (C5): Two-Stage Partial TP1 + 1h Chandelier (+ optional SoftBE / Structure SL)
+    be_trig_pct: float = 0.0,
     be_trig_atr_mult: float = 0.0,
     be_lock_pct: float = 0.0015,
-    be_lock_atr_mult: float = -0.8,
+    be_lock_atr_mult: float = -99.0,
     be_half_sl: bool = False,
     be2_trig_pct: float = 0.0,
     be2_lock_pct: float = 0.005,
@@ -712,8 +735,8 @@ def run_human_trading_simulation(
     er4h_hard_min: float = 0.0,
     whipsaw_hours: int = 0,
     whipsaw_soft_scale: float = 0.0,
-    # Idea 4: Overextension filter relative to EMA144 in 15m ATR units
-    max_dist_e144_atr15: Optional[float] = 1.2,
+    # Idea 4: Optional overextension filter relative to EMA144 in 15m ATR units (C5 default: None/off)
+    max_dist_e144_atr15: Optional[float] = None,
     # Idea 5: BTC/ETH nominal cap alignment
     max_nominal_cap: Optional[float] = None,
     # Orthogonal Chop Engines (CHOP_MR + CHOP_B3) & Cross-Sectional Signal Ranking
@@ -1765,10 +1788,10 @@ def generate_outputs(
     swing_sl_mult: float = 2.0,
     min_stop_pct: float = 0.008,
     max_hold_bars: int = 864,
-    be_trig_pct: float = 0.008,
+    be_trig_pct: float = 0.0,
     be_trig_atr_mult: float = 0.0,
     be_lock_pct: float = 0.0015,
-    be_lock_atr_mult: float = -0.8,
+    be_lock_atr_mult: float = -99.0,
     be_half_sl: bool = False,
     tp1_frac: float = 0.50,
     tp1_pct: float = 0.020,
@@ -1790,7 +1813,7 @@ def generate_outputs(
     unprot_3rd_scale: float = 0.40,
     er4h_soft_thresh: float = 0.22,
     er4h_soft_scale: float = 0.50,
-    max_dist_e144_atr15: Optional[float] = 1.2,
+    max_dist_e144_atr15: Optional[float] = None,
     btc_eth_lev: float = 15.0,
     max_margin_cap: Optional[float] = None,
     max_nominal_cap: Optional[float] = None,
@@ -2026,6 +2049,7 @@ def generate_outputs(
     start_date_str = df_equity["dt"].iloc[0].strftime("%Y-%m-%d")
     end_date_str = df_equity["dt"].iloc[-1].strftime("%Y-%m-%d")
     period_titles = {
+        "all": "全量历史全样本 (All Available History)",
         "2years": "双年全样本 (2-Year Full Sample)",
         "prev_year": "前一年样本 (2024-2025 Previous Year)",
         "1year": "近一年样本 (2025-2026 Recent 1-Year)",
@@ -2224,7 +2248,7 @@ def generate_outputs(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="OKX Optimal Regime-Switched Multi-Engine Trader Simulation")
-    parser.add_argument("--period", choices=["2years", "prev_year", "1year", "6months", "last_month"], default="2years", help="Data period preset when --start-date/--end-date are omitted (default: 2years)")
+    parser.add_argument("--period", choices=["all", "2years", "prev_year", "1year", "6months", "last_month"], default="all", help="Data period preset when --start-date/--end-date are omitted (default: all)")
     parser.add_argument("--start-date", type=str, default=None, help="Arbitrary backtest start date/time in UTC (e.g. 2025-01-01 or 2025-01-01T00:00:00Z)")
     parser.add_argument("--end-date", type=str, default=None, help="Arbitrary backtest end date/time in UTC (e.g. 2025-06-30 or 2025-06-30T23:59:59Z)")
     parser.add_argument("--no-fetch", dest="auto_fetch", action="store_false", help="Only use local CSV caches under data/okx_candles without fetching missing gaps from OKX API")
@@ -2241,10 +2265,10 @@ if __name__ == "__main__":
     parser.add_argument("--swing-sl-mult", type=float, default=2.0, help="SWING initial ATR stop multiplier (default: 2.0)")
     parser.add_argument("--min-stop-pct", type=float, default=0.008, help="Minimum SWING stop distance floor (default: 0.008)")
     parser.add_argument("--max-hold-bars", type=int, default=864, help="Maximum SWING hold duration in 5m bars (default: 864 = 72h)")
-    parser.add_argument("--be-trig-pct", type=float, default=0.008, help="SoftBE trigger MFE gain fraction (default: 0.008, 0=off)")
+    parser.add_argument("--be-trig-pct", type=float, default=0.0, help="SoftBE trigger MFE gain fraction (default: 0.0 = off)")
     parser.add_argument("--be-trig-atr-mult", type=float, default=0.0, help="Optional SoftBE trigger in 15m ATR units (default: 0.0)")
     parser.add_argument("--be-lock-pct", type=float, default=0.0015, help="Fixed percentage BE lock when --be-lock-atr-mult <= -90 (default: 0.0015)")
-    parser.add_argument("--be-lock-atr-mult", type=float, default=-0.8, help="SoftBE lock level in entry 15m ATR units relative to entry (default: -0.8)")
+    parser.add_argument("--be-lock-atr-mult", type=float, default=-99.0, help="SoftBE lock level in entry 15m ATR units relative to entry (default: -99.0 = off)")
     parser.add_argument("--be-half-sl", action="store_true", help="Set SoftBE stop to half of initial stop distance")
     parser.add_argument("--tp1-frac", type=float, default=0.50, help="Partial TP1 close fraction (default: 0.50, 0=off)")
     parser.add_argument("--tp1-pct", type=float, default=0.020, help="Partial TP1 profit target fraction (default: 0.020)")
@@ -2264,7 +2288,7 @@ if __name__ == "__main__":
     parser.add_argument("--struct-sl-cap-pct", type=float, default=0.05, help="Structure SL max stop cap fraction (default: 0.05)")
     parser.add_argument("--er4h-soft-thresh", type=float, default=0.22, help="4H 72h ER soft-scaling threshold (default: 0.22, 0=off)")
     parser.add_argument("--er4h-soft-scale", type=float, default=0.50, help="Risk scale when 4H ER < threshold (default: 0.50)")
-    parser.add_argument("--max-dist-e144-atr15", type=float, default=1.2, help="Max EMA144 stretch in 15m ATR units (<=0=off)")
+    parser.add_argument("--max-dist-e144-atr15", type=float, default=0.0, help="Max EMA144 stretch in 15m ATR units (default: 0.0 = off)")
     parser.add_argument("--btc-eth-lev", type=float, default=15.0, help="BTC/ETH leverage cap (default: 15.0)")
     parser.add_argument("--max-margin-cap", type=float, default=0.0, help="Optional hard margin cap per SWING trade (<=0=pure 20%% equity ratio)")
     parser.add_argument("--max-nominal-cap", type=float, default=0.0, help="Optional hard nominal cap per trade (<=0=off)")

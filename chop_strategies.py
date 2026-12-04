@@ -53,7 +53,8 @@ def load_causal_funding_arrays(
     bar_frame = pd.DataFrame({"bar_end_ms": bar_end_ms})
 
     for idx, sym in enumerate(symbols):
-        fp = funding_dir / f"{sym}_funding_2years.csv"
+        fp_all = funding_dir / f"{sym}_funding_all.csv"
+        fp = fp_all if fp_all.exists() else (funding_dir / f"{sym}_funding_2years.csv")
         if not fp.exists():
             continue
         fdf = pd.read_csv(fp)

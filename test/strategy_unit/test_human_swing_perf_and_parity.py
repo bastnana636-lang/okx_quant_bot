@@ -209,69 +209,71 @@ def _ref_snapshot(c5, c15, c1h, c4h, now, mid, settings, btc4h=None, peer_feeds=
 
 
 def test_human_swing_numpy_matches_pandas_reference_across_regimes():
-    settings = MeanReversionSettings(
-        signal_mode="human_swing",
-        long_only=False,
-        max_stop_loss=Decimal("0.20"),
-    )
-    for seed, drift in [(11, 0.15), (22, -0.15), (33, 0.0), (44, 0.05)]:
-        c5 = _make_ohlcv_df(310, 300, NOW, 100.0, drift * 0.2, seed)
-        c15 = _make_ohlcv_df(40, 900, NOW, 100.0, drift * 0.3, seed + 1)
-        c1h = _make_ohlcv_df(40, 3600, NOW, 100.0, drift * 0.6, seed + 2)
-        c4h = _make_ohlcv_df(72, 14400, NOW, 100.0, drift * 1.2, seed + 3)
-        btc4h = _make_ohlcv_df(72, 14400, NOW, 50000.0, drift * 50.0, seed + 4)
+    for max_e144 in (Decimal("0"), Decimal("1.2")):
+        settings = MeanReversionSettings(
+            signal_mode="human_swing",
+            long_only=False,
+            max_stop_loss=Decimal("0.20"),
+            max_dist_e144_atr15=max_e144,
+        )
+        for seed, drift in [(11, 0.15), (22, -0.15), (33, 0.0), (44, 0.05)]:
+            c5 = _make_ohlcv_df(310, 300, NOW, 100.0, drift * 0.2, seed)
+            c15 = _make_ohlcv_df(40, 900, NOW, 100.0, drift * 0.3, seed + 1)
+            c1h = _make_ohlcv_df(40, 3600, NOW, 100.0, drift * 0.6, seed + 2)
+            c4h = _make_ohlcv_df(72, 14400, NOW, 100.0, drift * 1.2, seed + 3)
+            btc4h = _make_ohlcv_df(72, 14400, NOW, 50000.0, drift * 50.0, seed + 4)
 
-        # Inject duplicate, out-of-order, and incomplete/future rows on 5m to test alignment.
-        c5_messy = pd.concat([
-            c5.iloc[5:6],
-            c5.iloc[::-1],
-            pd.DataFrame({
-                "timestamp": [NOW + 30.0, NOW + 600.0],
-                "open": [999.0, 999.0],
-                "high": [1000.0, 1000.0],
-                "low": [998.0, 998.0],
-                "close": [999.0, 999.0],
-            }),
-        ], ignore_index=True)
+            # Inject duplicate, out-of-order, and incomplete/future rows on 5m to test alignment.
+            c5_messy = pd.concat([
+                c5.iloc[5:6],
+                c5.iloc[::-1],
+                pd.DataFrame({
+                    "timestamp": [NOW + 30.0, NOW + 600.0],
+                    "open": [999.0, 999.0],
+                    "high": [1000.0, 1000.0],
+                    "low": [998.0, 998.0],
+                    "close": [999.0, 999.0],
+                }),
+            ], ignore_index=True)
 
-        peers = {
-            f"COIN{i}-USDT": (
-                _make_ohlcv_df(40, 3600, NOW, 50.0 + i, drift * 0.5, seed + 10 + i),
-                _make_ohlcv_df(72, 14400, NOW, 50.0 + i, drift, seed + 30 + i),
+            peers = {
+                f"COIN{i}-USDT": (
+                    _make_ohlcv_df(40, 3600, NOW, 50.0 + i, drift * 0.5, seed + 10 + i),
+                    _make_ohlcv_df(72, 14400, NOW, 50.0 + i, drift, seed + 30 + i),
+                )
+                for i in range(11)
+            }
+
+            mid = Decimal(str(round(float(c5["close"].iloc[-1]), 4)))
+            expected = _ref_snapshot(
+                c5_messy, c15, c1h, c4h, NOW, mid, settings,
+                btc4h=btc4h, peer_feeds=peers, same_side_unprotected_count=(seed % 3),
             )
-            for i in range(11)
-        }
+            got_df = human_swing_snapshot(
+                c5_messy, c15, c1h, c4h, NOW, mid, settings,
+                btc_candles_4h=btc4h, peer_feeds=peers, same_side_unprotected_count=(seed % 3),
+            )
+            assert got_df == expected
 
-        mid = Decimal(str(round(float(c5["close"].iloc[-1]), 4)))
-        expected = _ref_snapshot(
-            c5_messy, c15, c1h, c4h, NOW, mid, settings,
-            btc4h=btc4h, peer_feeds=peers, same_side_unprotected_count=(seed % 3),
-        )
-        got_df = human_swing_snapshot(
-            c5_messy, c15, c1h, c4h, NOW, mid, settings,
-            btc_candles_4h=btc4h, peer_feeds=peers, same_side_unprotected_count=(seed % 3),
-        )
-        assert got_df == expected
-
-        # Verify pure ndarray inputs + precomputed regime helpers yield identical result.
-        pre_btc = compute_btc_4h_regime(btc4h.to_numpy(dtype=np.float64), NOW)
-        pre_breadth = compute_market_breadth(
-            {k: (v1.to_numpy(dtype=np.float64), v4.to_numpy(dtype=np.float64)) for k, (v1, v4) in peers.items()},
-            NOW,
-        )
-        got_arr = human_swing_snapshot(
-            c5_messy.to_numpy(dtype=np.float64),
-            c15.to_numpy(dtype=np.float64),
-            c1h.to_numpy(dtype=np.float64),
-            c4h.to_numpy(dtype=np.float64),
-            NOW,
-            mid,
-            settings,
-            precomputed_btc_4h=pre_btc,
-            precomputed_breadth=pre_breadth,
-            same_side_unprotected_count=(seed % 3),
-        )
-        assert got_arr == expected
+            # Verify pure ndarray inputs + precomputed regime helpers yield identical result.
+            pre_btc = compute_btc_4h_regime(btc4h.to_numpy(dtype=np.float64), NOW)
+            pre_breadth = compute_market_breadth(
+                {k: (v1.to_numpy(dtype=np.float64), v4.to_numpy(dtype=np.float64)) for k, (v1, v4) in peers.items()},
+                NOW,
+            )
+            got_arr = human_swing_snapshot(
+                c5_messy.to_numpy(dtype=np.float64),
+                c15.to_numpy(dtype=np.float64),
+                c1h.to_numpy(dtype=np.float64),
+                c4h.to_numpy(dtype=np.float64),
+                NOW,
+                mid,
+                settings,
+                precomputed_btc_4h=pre_btc,
+                precomputed_breadth=pre_breadth,
+                same_side_unprotected_count=(seed % 3),
+            )
+            assert got_arr == expected
 
 
 def test_eleven_controller_cycle_runtime_budget():

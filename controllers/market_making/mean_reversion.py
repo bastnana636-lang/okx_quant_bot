@@ -45,7 +45,7 @@ class MeanReversionSettings(BaseModel):
     min_breadth_frac: Decimal = Field(default=Decimal("0.60"), ge=0, le=1)
     er4h_soft_thresh: Decimal = Field(default=Decimal("0.22"), ge=0, le=1)
     er4h_soft_scale: Decimal = Field(default=Decimal("0.50"), gt=0, le=1)
-    max_dist_e144_atr15: Decimal = Field(default=Decimal("1.2"), ge=0)
+    max_dist_e144_atr15: Decimal = Field(default=Decimal("0"), ge=0)
     swing_tp_pct: Decimal = Field(default=Decimal("0.045"), gt=0, lt=1)
     soft_be_trig_pct: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
     soft_be_lock_atr15_mult: Decimal = Field(default=Decimal("-99"))
