@@ -32,8 +32,13 @@ class RegimeConfig:
 
     require_btc_4h: bool = True
     min_breadth_frac: float = 0.60
+    long_min_breadth_frac: Optional[float] = None
+    short_min_breadth_frac: Optional[float] = None
     min_median_ret_12h: float = 0.0
     min_er4h_18: float = 0.0
+    btc_solo_trend: bool = False
+    eth_solo_with_btc: bool = False
+    solo_min_er4h: float = 0.30
 
 
 def _wilder_atr(
@@ -120,6 +125,7 @@ def precompute_regime_features(
             "bull_4h": _align(bull_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "bear_4h": _align(bear_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "er4h_18": _align(er4h_18, fill_val=0.0, dtype=np.float64),
+            "ret12h": _align(df1h["ret12"], fill_val=0.0, dtype=np.float64),
         }
 
     # Causal 7-day (168h) rolling return correlation with BTC on completed 1H bars
@@ -181,12 +187,16 @@ def compute_regime_masks(
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
     """Compute per-bar boolean masks (long_allowed, short_allowed) for each symbol."""
     masks: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    long_b_min = cfg.long_min_breadth_frac if cfg.long_min_breadth_frac is not None else cfg.min_breadth_frac
+    short_b_min = cfg.short_min_breadth_frac if cfg.short_min_breadth_frac is not None else cfg.min_breadth_frac
+    btc_rf = regime_features.get("BTC-USDT-SWAP")
+
     for s in symbols:
         rf = regime_features[s]
-        long_ok = rf["bull_4h"] & (rf["univ_bull_frac"] >= cfg.min_breadth_frac) & (
+        long_ok = rf["bull_4h"] & (rf["univ_bull_frac"] >= long_b_min) & (
             rf["univ_med_ret12"] > cfg.min_median_ret_12h
         )
-        short_ok = rf["bear_4h"] & (rf["univ_bear_frac"] >= cfg.min_breadth_frac) & (
+        short_ok = rf["bear_4h"] & (rf["univ_bear_frac"] >= short_b_min) & (
             rf["univ_med_ret12"] < -cfg.min_median_ret_12h
         )
         if cfg.require_btc_4h:
@@ -196,6 +206,19 @@ def compute_regime_masks(
             er_ok = rf["er4h_18"] >= cfg.min_er4h_18
             long_ok = long_ok & er_ok
             short_ok = short_ok & er_ok
+
+        # Optional P2a: Allow BTC (and optionally ETH when aligned with BTC) to trade solo 4H trend without 60% alt breadth
+        if cfg.btc_solo_trend and (s == "BTC-USDT-SWAP" or (cfg.eth_solo_with_btc and s == "ETH-USDT-SWAP")):
+            ret12_arr = rf.get("ret12h")
+            er_arr = rf.get("er4h_18")
+            if ret12_arr is not None and er_arr is not None:
+                solo_er_ok = er_arr >= cfg.solo_min_er4h
+                btc_er_ok = (btc_rf["er4h_18"] >= cfg.solo_min_er4h) if (btc_rf is not None and "er4h_18" in btc_rf) else True
+                solo_long = rf["bull_4h"] & rf["btc_bull_4h"] & solo_er_ok & btc_er_ok & (ret12_arr > 0.0)
+                solo_short = rf["bear_4h"] & rf["btc_bear_4h"] & solo_er_ok & btc_er_ok & (ret12_arr < 0.0)
+                long_ok = long_ok | solo_long
+                short_ok = short_ok | solo_short
+
         masks[s] = (long_ok, short_ok)
     return masks
 

@@ -354,13 +354,41 @@ class PMMSimpleController(ControllerBase):
                     btc4h = (c4h if self.config.trading_pair == "BTC-USDT"
                              else self._get_candle_source("BTC-USDT", "4h", 72))
                 peer_feeds = None if shared_breadth is not None else self._collect_peer_regime_feeds()
+                # Compute causal 5m 1h-vs-24h relative volume ratio when available
+                rvol_1h = None
+                try:
+                    c5_vol_src = self._get_candle_source(self.config.trading_pair, "5m", 300, cols=6)
+                    if isinstance(c5_vol_src, np.ndarray) and c5_vol_src.ndim == 2 and c5_vol_src.shape[1] >= 6 and len(c5_vol_src) >= 48:
+                        vols = c5_vol_src[c5_vol_src[:, 0] + 300 <= now, 5]
+                        if len(vols) >= 48:
+                            v1 = float(np.mean(vols[-12:]))
+                            v24 = float(np.mean(vols[-288:]))
+                            if v24 > 0:
+                                rvol_1h = v1 / v24
+                except Exception:
+                    rvol_1h = None
+
                 self._snapshot = human_swing_snapshot(
                     c5, c15, c1h, c4h, now, mid, self.config,
-                    btc_candles_4h=btc4h if self.config.require_btc_4h else None,
+                    btc_candles_4h=btc4h if (self.config.require_btc_4h or self.config.min_regime_age_hours > 0) else None,
                     peer_feeds=peer_feeds,
                     precomputed_btc_4h=shared_btc_4h, precomputed_breadth=shared_breadth,
+                    is_btc=(self.config.trading_pair == "BTC-USDT"),
+                    rvol_1h=rvol_1h,
                 )
                 snap = self._snapshot
+                # Record causal cross-sectional candidate strength for slot arbitration
+                try:
+                    xsec = getattr(self.market_data_provider, "_human_swing_xsec_scores", None)
+                    if not isinstance(xsec, dict):
+                        xsec = {}
+                        self.market_data_provider._human_swing_xsec_scores = xsec
+                    if snap.signal != 0 and snap.mode == "SWING":
+                        xsec[self.config.trading_pair] = (float(snap.candle_timestamp), float(snap.er4h), bool(snap.is_solo))
+                    elif self.config.trading_pair in xsec and xsec[self.config.trading_pair][0] < float(snap.candle_timestamp):
+                        xsec.pop(self.config.trading_pair, None)
+                except Exception:
+                    pass
                 try:
                     atr1h_map = getattr(self.market_data_provider, "_human_swing_atr1h", None)
                     if not isinstance(atr1h_map, dict):
@@ -546,7 +574,7 @@ class PMMSimpleController(ControllerBase):
             return False
         return True
 
-    def _get_candle_source(self, trading_pair: str, interval: str, max_records: int):
+    def _get_candle_source(self, trading_pair: str, interval: str, max_records: int, cols: int = 5):
         """Read raw deque array directly when backed by a real CandlesBase feed, else fallback to get_candles_df."""
         from collections import deque
         import numpy as np
@@ -559,8 +587,9 @@ class PMMSimpleController(ControllerBase):
             if isinstance(raw_candles, deque):
                 rows = list(raw_candles)[-max_records:]
                 if not rows:
-                    return np.empty((0, 5), dtype=np.float64)
-                return np.asarray(rows, dtype=np.float64)[:, :5]
+                    return np.empty((0, cols), dtype=np.float64)
+                arr = np.asarray(rows, dtype=np.float64)
+                return arr[:, :min(cols, arr.shape[1])]
         return self.market_data_provider.get_candles_df(
             connector_name=self.config.connector_name,
             trading_pair=trading_pair,
@@ -941,6 +970,7 @@ class PMMSimpleController(ControllerBase):
             return []
 
         # Enforce global concurrent position limit across account positions + active orders
+        # Champion C6: recycle_tp1_slots frees a slot once TP1 has moved SL into profit (zero downside risk)
         open_pairs = {
             getattr(p, "trading_pair", "")
             for p in getattr(connector, "account_positions", {}).values()
@@ -949,9 +979,50 @@ class PMMSimpleController(ControllerBase):
         for order in getattr(connector, "in_flight_orders", {}).values():
             if not getattr(order, "is_done", True):
                 open_pairs.add(getattr(order, "trading_pair", ""))
-        if len(open_pairs - {config.trading_pair}) >= config.max_positions:
-            self.processed_data["reason"] = "max_concurrent_positions"
-            return []
+        other_open = open_pairs - {config.trading_pair}
+        if bool(getattr(config, "recycle_tp1_slots", False)):
+            max_tot = int(getattr(config, "max_total_swing_positions", 6))
+            if len(other_open) >= max_tot:
+                self.processed_data["reason"] = "max_total_swing_positions"
+                return []
+            meta_map = getattr(provider, "_human_swing_open_risk_meta", None) or {}
+            unprot_other = set()
+            for op_pair in other_open:
+                m = meta_map.get(op_pair)
+                is_tp1_prot = False
+                if isinstance(m, dict) and m.get("mode", "SWING") == "SWING":
+                    ep = float(m.get("entry_price") or 0)
+                    slp = float(m.get("stop_loss") or 0)
+                    sd_i = int(m.get("side") or 0)
+                    if ep > 0 and slp > 0 and ((sd_i > 0 and slp > ep) or (sd_i < 0 and slp < ep)):
+                        is_tp1_prot = True
+                if not is_tp1_prot:
+                    unprot_other.add(op_pair)
+            if len(unprot_other) >= config.max_positions:
+                self.processed_data["reason"] = "max_concurrent_positions"
+                return []
+        else:
+            if len(other_open) >= config.max_positions:
+                self.processed_data["reason"] = "max_concurrent_positions"
+                return []
+
+        # P1c: In broad market resonance, deprioritize BTC when altcoin candidates compete for final slots
+        if (
+            swing_sig
+            and bool(getattr(config, "deprioritize_btc_broad", False))
+            and config.trading_pair == "BTC-USDT"
+            and not getattr(self._snapshot, "is_solo", False)
+            and len(other_open) >= max(0, config.max_positions - 1)
+        ):
+            xsec = getattr(provider, "_human_swing_xsec_scores", None) or {}
+            cur_ts = float(self._snapshot.candle_timestamp)
+            has_alt_cand = any(
+                p != "BTC-USDT" and p not in open_pairs and vals[0] == cur_ts
+                for p, vals in xsec.items()
+            )
+            if has_alt_cand:
+                self.processed_data["reason"] = "btc_deprioritized_for_alt_leader"
+                return []
 
         try:
             usable_equity, max_avail_notional = self._resolve_equity_and_margin_cap(connector, config.leverage)

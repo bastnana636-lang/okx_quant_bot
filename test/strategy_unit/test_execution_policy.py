@@ -303,6 +303,20 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.time_limit == 259200
         assert runtime.fixed_unrealized_tp_quote is None
         assert runtime.chop_mr_enabled is True
+        assert runtime.chop_mr_max_margin_cap is None
+        assert runtime.min_regime_age_hours == D('4.0')
+        assert runtime.fresh_regime_breadth_exempt == D('0.85')
+        assert runtime.recycle_tp1_slots is True
+        assert runtime.max_total_swing_positions == 6
+        assert runtime.deprioritize_btc_broad is True
+        assert runtime.btc_solo_trend is True
+        assert runtime.solo_min_er4h == D('0.32')
+        assert runtime.solo_risk_scale == D('0.75')
+        assert runtime.enable_idio_swing is True
+        assert runtime.idio_er_min == D('0.38')
+        assert runtime.idio_rs12_min == D('0.020')
+        assert runtime.idio_rvol_min == D('1.25')
+        assert runtime.idio_risk_frac == D('0.0075')
 
 
 def test_human_swing_bidirectional_entry_and_sizing(policy):

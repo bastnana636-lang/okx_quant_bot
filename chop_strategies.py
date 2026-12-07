@@ -22,11 +22,16 @@ class ChopStrategyConfig:
     """Configuration for the retained optimal CHOP_B3 funding-rate carry engine."""
 
     enable_b3: bool = True
+    enable_b3_long: bool = False
     b3_er_max: float = 0.25
     b3_high_fr: float = 0.00015  # +0.015%/8h crowded longs
     b3_min_abs_fr: float = 0.00008
     b3_z_thresh: float = 1.4
     b3_tp_pct: float = 0.030
+    b3_long_high_fr: float = 0.00015
+    b3_long_z_thresh: float = 1.6
+    b3_long_tp_pct: float = 0.022
+    b3_long_max_hold_bars: int = 144  # 12h fast short-squeeze horizon
     b3_sl_atr_mult: float = 4.0
     b3_min_stop_pct: float = 0.015
     b3_max_stop_pct: float = 0.06
@@ -36,6 +41,7 @@ class ChopStrategyConfig:
     max_total_chop_positions: int = 5
     smart_regime_exit: bool = True
     use_real_funding: bool = True
+    chop_risk_pct: Optional[float] = None
 
 
 def load_causal_funding_arrays(
@@ -201,6 +207,7 @@ class ChopPortfolioManager:
         self,
         trade_id: int,
         sym: str,
+        side: str,
         entry_bar: int,
         entry_time: pd.Timestamp,
         entry_price: float,
@@ -212,11 +219,14 @@ class ChopPortfolioManager:
         reason: str,
     ):
         qty = nominal / entry_price
-        liq = entry_price * (1.0 + 1.0 / self.leverage - self.mmr)
+        if side == "LONG":
+            liq = entry_price * (1.0 - 1.0 / self.leverage + self.mmr)
+        else:
+            liq = entry_price * (1.0 + 1.0 / self.leverage - self.mmr)
         return self.Position(
             trade_id=trade_id,
             symbol=sym,
-            side="SHORT",
+            side=side,
             mode="CHOP_B3",
             entry_bar=entry_bar,
             entry_time=entry_time,
@@ -258,22 +268,35 @@ class ChopPortfolioManager:
             c, h, l = float(c_mat[idx, i]), float(h_mat[idx, i]), float(l_mat[idx, i])
             hold_bars = i - pos.entry_bar + 1
             reg_ex = self._sym_regime_exit(sym, i, in_swing_regime, active_positions)
+            max_hold = self.cfg.b3_long_max_hold_bars if pos.side == "LONG" else self.cfg.b3_max_hold_bars
 
             exit_px = None
             reason = ""
             liq = False
             is_tp = False
             # Conservative OHLC ordering: liquidation / SL before TP on the same bar
-            if h >= pos.liq_price:
-                liq, exit_px, reason = True, pos.liq_price, "CHOP_B3_LIQ"
-            elif h >= pos.stop_loss:
-                exit_px, reason = pos.stop_loss * (1.0 + self.exit_slippage), "CHOP_B3_SL"
-            elif l < pos.take_profit and i > pos.entry_bar:
-                is_tp, exit_px, reason = True, pos.take_profit, "CHOP_B3_TP"
-            elif reg_ex:
-                exit_px, reason = c * (1.0 + self.exit_slippage), "CHOP_B3_REGIME_EXIT"
-            elif hold_bars >= self.cfg.b3_max_hold_bars:
-                exit_px, reason = c * (1.0 + self.exit_slippage), "CHOP_B3_TIME"
+            if pos.side == "LONG":
+                if l <= pos.liq_price:
+                    liq, exit_px, reason = True, pos.liq_price, "CHOP_B3_LIQ"
+                elif l <= pos.stop_loss:
+                    exit_px, reason = pos.stop_loss * (1.0 - self.exit_slippage), "CHOP_B3_SL"
+                elif h > pos.take_profit and i > pos.entry_bar:
+                    is_tp, exit_px, reason = True, pos.take_profit, "CHOP_B3_TP"
+                elif reg_ex:
+                    exit_px, reason = c * (1.0 - self.exit_slippage), "CHOP_B3_REGIME_EXIT"
+                elif hold_bars >= max_hold:
+                    exit_px, reason = c * (1.0 - self.exit_slippage), "CHOP_B3_TIME"
+            else:
+                if h >= pos.liq_price:
+                    liq, exit_px, reason = True, pos.liq_price, "CHOP_B3_LIQ"
+                elif h >= pos.stop_loss:
+                    exit_px, reason = pos.stop_loss * (1.0 + self.exit_slippage), "CHOP_B3_SL"
+                elif l < pos.take_profit and i > pos.entry_bar:
+                    is_tp, exit_px, reason = True, pos.take_profit, "CHOP_B3_TP"
+                elif reg_ex:
+                    exit_px, reason = c * (1.0 + self.exit_slippage), "CHOP_B3_REGIME_EXIT"
+                elif hold_bars >= max_hold:
+                    exit_px, reason = c * (1.0 + self.exit_slippage), "CHOP_B3_TIME"
 
             if exit_px is not None:
                 del self.positions[sym]
@@ -343,31 +366,50 @@ class ChopPortfolioManager:
             if not np.isfinite(a_pct) or a_pct <= 0:
                 continue
             if (fr >= cfg.b3_high_fr or (fr >= cfg.b3_min_abs_fr and fz >= cfg.b3_z_thresh)) and c_v > e144 and r9 >= 58.0 and c_v < o_v:
-                cands.append((abs(fr) * 1e4 + abs(fz), idx, sym, fr, fz, a_pct))
+                cands.append((abs(fr) * 1e4 + abs(fz), idx, sym, "SHORT", fr, fz, a_pct))
+            elif cfg.enable_b3_long and (fr <= -cfg.b3_long_high_fr or (fr <= -cfg.b3_min_abs_fr and fz <= -cfg.b3_long_z_thresh)) and c_v < e144 and r9 <= 42.0 and c_v > o_v:
+                cands.append((abs(fr) * 1e4 + abs(fz), idx, sym, "LONG", fr, fz, a_pct))
 
         cands.sort(key=lambda x: x[0], reverse=True)
-        for _, idx, sym, fr, fz, a_pct in cands:
+        for _, idx, sym, side, fr, fz, a_pct in cands:
             if len(self.positions) >= min(cfg.b3_max_positions, cfg.max_total_chop_positions - len(ext_occ)):
                 break
-            if cash_getter() < chop_margin + 500.0:
-                break
-            fp = float(o_mat[idx, i + 1]) * (1.0 - self.slippage)
             stop_pct = float(np.clip(cfg.b3_sl_atr_mult * a_pct, cfg.b3_min_stop_pct, cfg.b3_max_stop_pct))
-            sl = fp * (1.0 + stop_pct)
-            tp = fp * (1.0 - cfg.b3_tp_pct)
-            cash_deduct_fn(chop_margin)
+            use_margin = chop_margin
+            if cfg.chop_risk_pct is not None and cfg.chop_risk_pct > 0.0:
+                # chop_margin passed in is max allowed margin (equity * chop_margin_ratio)
+                # Equal-risk nominal bounded by chop_margin * leverage
+                eq_est = chop_margin / 0.05
+                risk_mrg = (eq_est * cfg.chop_risk_pct / max(stop_pct, 1e-6)) / self.leverage
+                use_margin = min(chop_margin, risk_mrg)
+            if use_margin < 50.0 or cash_getter() < use_margin + 500.0:
+                continue
+            if side == "LONG":
+                fp = float(o_mat[idx, i + 1]) * (1.0 + self.slippage)
+                sl = fp * (1.0 - stop_pct)
+                tp_p = cfg.b3_long_tp_pct
+                tp = fp * (1.0 + tp_p)
+                tag = f"[B3 负费率轧空Carry] fr={fr * 100:.4f}%, fz={fz:.2f}"
+            else:
+                fp = float(o_mat[idx, i + 1]) * (1.0 - self.slippage)
+                sl = fp * (1.0 + stop_pct)
+                tp_p = cfg.b3_tp_pct
+                tp = fp * (1.0 - tp_p)
+                tag = f"[B3 资金费率逆向Carry] fr={fr * 100:.4f}%, fz={fz:.2f}"
+            cash_deduct_fn(use_margin)
             self.positions[sym] = self._make_position(
                 trade_id_counter,
                 sym,
+                side,
                 i + 1,
                 next_dt,
                 fp,
-                chop_margin,
-                chop_margin * self.leverage,
+                use_margin,
+                use_margin * self.leverage,
                 sl,
                 tp,
-                cfg.b3_tp_pct,
-                f"[B3 资金费率逆向Carry] fr={fr * 100:.4f}%, fz={fz:.2f}",
+                tp_p,
+                tag,
             )
             trade_id_counter += 1
 
@@ -381,6 +423,6 @@ class ChopPortfolioManager:
             del self.positions[sym]
             idx = self.sym_to_idx[sym]
             c = float(c_mat[idx, final_bar_idx])
-            px = c * (1.0 + self.exit_slippage)
+            px = c * (1.0 - self.exit_slippage) if pos.side == "LONG" else c * (1.0 + self.exit_slippage)
             pnl_sum += finalize_fn(pos, px, final_bar_idx, final_bar_end_dt, "SIMULATION_END", False, False)
         return pnl_sum

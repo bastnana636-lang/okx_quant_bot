@@ -68,3 +68,17 @@ daily_loss_limit: 0.02
 manual_kill_switch: false
 chop_mr_enabled: true
 chop_funding_enabled: true
+chop_mr_max_margin_cap: null
+min_regime_age_hours: 4.0
+fresh_regime_breadth_exempt: 0.85
+recycle_tp1_slots: true
+max_total_swing_positions: 6
+deprioritize_btc_broad: true
+btc_solo_trend: true
+solo_min_er4h: 0.32
+solo_risk_scale: 0.75
+enable_idio_swing: true
+idio_er_min: 0.38
+idio_rs12_min: 0.020
+idio_rvol_min: 1.25
+idio_risk_frac: 0.0075

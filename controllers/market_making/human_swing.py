@@ -31,6 +31,8 @@ class HumanSwingSnapshot:
     regime_dir: int  # +1 bull, -1 bear, 0 neutral
     reason: str
     atr1h: Decimal = Decimal("0")
+    mode: str = "SWING"  # "SWING" or "IDIO_SWING"
+    is_solo: bool = False
 
     @property
     def closed_z_score(self) -> Decimal:
@@ -190,8 +192,12 @@ def _wilder_rsi_last_arr(c: np.ndarray, period: int = 9) -> float:
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def _four_hour_structure_arr(c: np.ndarray) -> Tuple[bool, bool, float, float]:
-    """Return (bull_4h, bear_4h, close_gt_ema20, er4h_18) on completed 4H bars."""
+def _four_hour_structure_arr(c: np.ndarray, offset: int = 0) -> Tuple[bool, bool, float, float]:
+    """Return (bull_4h, bear_4h, close_gt_ema20, er4h_18) on completed 4H bars (optionally shifted back by `offset`)."""
+    if offset > 0:
+        if len(c) <= offset + 2:
+            return False, False, 0.0, 0.0
+        c = c[:-offset]
     e20_last, e20_prev = _ewm_last_two(c, 2.0 / 21.0)
     e50_last, _ = _ewm_last_two(c, 2.0 / 51.0)
     c_last = float(c[-1])
@@ -268,6 +274,8 @@ def human_swing_snapshot(
     same_side_unprotected_count: int = 0,
     precomputed_btc_4h: Optional[Tuple[bool, bool]] = None,
     precomputed_breadth: Optional[Tuple[float, float, float]] = None,
+    is_btc: bool = False,
+    rvol_1h: Optional[float] = None,
 ) -> HumanSwingSnapshot:
     """Evaluate causal 5m swing entry + 4H/BTC/Breadth regime + 15m ATR stop & adaptive trail."""
     if not mid.is_finite() or mid <= 0:
@@ -349,42 +357,111 @@ def human_swing_snapshot(
     min_breadth = float(settings.min_breadth_frac)
     long_regime_ok = sym_bull_4h and btc_bull_4h and bull_frac >= min_breadth and med_ret12 > 0.0
     short_regime_ok = sym_bear_4h and btc_bear_4h and bear_frac >= min_breadth and med_ret12 < 0.0
+
+    # P2a: BTC Solo 4H trend breadth exemption
+    is_solo_entry = False
+    sym_ret12 = (float(c1h[-1]) / float(c1h[-13]) - 1.0) if (len(c1h) >= 13 and float(c1h[-13]) > 0) else 0.0
+    if bool(getattr(settings, "btc_solo_trend", False)) and is_btc:
+        solo_min_er = float(getattr(settings, "solo_min_er4h", Decimal("0.32")))
+        if not long_regime_ok and sym_bull_4h and er4h_18 >= solo_min_er and sym_ret12 > 0.0:
+            long_regime_ok = True
+            is_solo_entry = True
+        if not short_regime_ok and sym_bear_4h and er4h_18 >= solo_min_er and sym_ret12 < 0.0:
+            short_regime_ok = True
+            is_solo_entry = True
+
     regime_dir = 1 if long_regime_ok else (-1 if short_regime_ok else 0)
 
+    # P1b: 4H fresh-regime confirmation (require >= 1 prior completed 4H bar in same regime unless >= 85% breadth & ER >= 0.35)
+    min_age_hrs = float(getattr(settings, "min_regime_age_hours", Decimal("0")))
+    fresh_blocked = False
+    if min_age_hrs > 0.0 and regime_dir != 0:
+        step_4h = max(1, int(min_age_hrs // 4.0))
+        prev_sym_bull, prev_sym_bear, _, _ = _four_hour_structure_arr(c4, offset=step_4h)
+        sym_aged_ok = prev_sym_bull if regime_dir == 1 else prev_sym_bear
+        btc_aged_ok = True
+        if not is_solo_entry and settings.require_btc_4h and btc_candles_4h is not None:
+            try:
+                _, _, _, _, bc4 = _extract_completed_ohlcv(btc_candles_4h, 14400, now, 52 + step_4h)
+                pb_bull, pb_bear, _, _ = _four_hour_structure_arr(bc4, offset=step_4h)
+                btc_aged_ok = pb_bull if regime_dir == 1 else pb_bear
+            except ValueError:
+                btc_aged_ok = True
+        exempt_br = float(getattr(settings, "fresh_regime_breadth_exempt", Decimal("0.85")))
+        cur_br = bull_frac if regime_dir == 1 else bear_frac
+        if not (sym_aged_ok and btc_aged_ok) and not (cur_br >= exempt_br and er4h_18 >= 0.35):
+            fresh_blocked = True
+
     signal = 0
+    snap_mode = "SWING"
     reason = "outside_swing_setup"
     if raw_long:
         if not long_regime_ok:
-            reason = "regime_filtered_long"
+            if (
+                bool(getattr(settings, "enable_idio_swing", False))
+                and not is_btc
+                and sym_bull_4h
+                and not btc_bear_4h
+                and er4h_18 >= float(getattr(settings, "idio_er_min", Decimal("0.38")))
+                and (sym_ret12 - med_ret12) >= float(getattr(settings, "idio_rs12_min", Decimal("0.020")))
+                and (rvol_1h is None or rvol_1h >= float(getattr(settings, "idio_rvol_min", Decimal("1.25"))))
+            ):
+                signal = 1
+                snap_mode = "IDIO_SWING"
+                reason = "idio_swing_long"
+            else:
+                reason = "regime_filtered_long"
+        elif fresh_blocked:
+            reason = "regime_fresh_4h_wait"
         else:
             dist = (c_last - e144_last) / max(atr15, 1e-9)
             if float(settings.max_dist_e144_atr15) > 0 and dist > float(settings.max_dist_e144_atr15):
                 reason = "overextended_ema144"
             else:
                 signal = 1
-                reason = "human_swing_long"
+                reason = "human_swing_solo_long" if is_solo_entry else "human_swing_long"
     elif raw_short:
         if settings.long_only:
             reason = "long_only_blocked_short"
         elif not short_regime_ok:
-            reason = "regime_filtered_short"
+            if (
+                bool(getattr(settings, "enable_idio_swing", False))
+                and not is_btc
+                and sym_bear_4h
+                and not btc_bull_4h
+                and er4h_18 >= float(getattr(settings, "idio_er_min", Decimal("0.38")))
+                and (med_ret12 - sym_ret12) >= float(getattr(settings, "idio_rs12_min", Decimal("0.020")))
+                and (rvol_1h is None or rvol_1h >= float(getattr(settings, "idio_rvol_min", Decimal("1.25"))))
+            ):
+                signal = -1
+                snap_mode = "IDIO_SWING"
+                reason = "idio_swing_short"
+            else:
+                reason = "regime_filtered_short"
+        elif fresh_blocked:
+            reason = "regime_fresh_4h_wait"
         else:
             dist = (e144_last - c_last) / max(atr15, 1e-9)
             if float(settings.max_dist_e144_atr15) > 0 and dist > float(settings.max_dist_e144_atr15):
                 reason = "overextended_ema144"
             else:
                 signal = -1
-                reason = "human_swing_short"
+                reason = "human_swing_solo_short" if is_solo_entry else "human_swing_short"
     elif regime_dir == 0:
         reason = "regime_neutral"
 
-    eff_risk = float(settings.risk_frac)
-    if float(settings.er4h_soft_thresh) > 0 and er4h_18 < float(settings.er4h_soft_thresh):
-        eff_risk *= float(settings.er4h_soft_scale)
-    if same_side_unprotected_count == 1:
-        eff_risk *= float(settings.unprot_2nd_scale)
-    elif same_side_unprotected_count >= 2:
-        eff_risk *= float(settings.unprot_3rd_scale)
+    if snap_mode == "IDIO_SWING":
+        eff_risk = float(getattr(settings, "idio_risk_frac", Decimal("0.0075")))
+    else:
+        eff_risk = float(settings.risk_frac)
+        if is_solo_entry:
+            eff_risk *= float(getattr(settings, "solo_risk_scale", Decimal("0.75")))
+        if float(settings.er4h_soft_thresh) > 0 and er4h_18 < float(settings.er4h_soft_thresh):
+            eff_risk *= float(settings.er4h_soft_scale)
+        if same_side_unprotected_count == 1:
+            eff_risk *= float(settings.unprot_2nd_scale)
+        elif same_side_unprotected_count >= 2:
+            eff_risk *= float(settings.unprot_3rd_scale)
 
     return HumanSwingSnapshot(
         candle_timestamp=last_ts,
@@ -399,6 +476,8 @@ def human_swing_snapshot(
         regime_dir=regime_dir,
         reason=reason,
         atr1h=Decimal(f"{atr1h:.8f}"),
+        mode=snap_mode,
+        is_solo=is_solo_entry,
     )
 
 
@@ -806,12 +885,15 @@ def chop_mr_notional(
     equity: Decimal,
     chop_leverage: int,
     margin_ratio: Decimal,
-    max_margin_cap: Decimal,
+    max_margin_cap: Optional[Decimal] = None,
 ) -> Decimal:
-    """Compute low-leverage margin-capped notional for regime-isolated chop MR."""
-    if cap <= 0 or equity <= 0 or chop_leverage <= 0 or margin_ratio <= 0 or max_margin_cap <= 0:
+    """Compute low-leverage margin-capped notional for regime-isolated chop MR (pure equity ratio if cap is None)."""
+    if cap <= 0 or equity <= 0 or chop_leverage <= 0 or margin_ratio <= 0:
         return Decimal("0")
-    max_margin = min(equity * margin_ratio, max_margin_cap)
+    if max_margin_cap is not None and max_margin_cap > 0:
+        max_margin = min(equity * margin_ratio, max_margin_cap)
+    else:
+        max_margin = equity * margin_ratio
     return min(cap, max_margin * Decimal(chop_leverage))
 
 

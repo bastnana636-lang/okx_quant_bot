@@ -33,7 +33,7 @@ OKX Perpetual Trend-Regime Swing Trader (Holding Period <= 1 Day)
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -254,6 +254,9 @@ def _score_swing_candidate(
         return base - 0.10 * er4h_val + tie_break
     if ranking_mode == "er4h":
         return er4h_val + tie_break
+    if ranking_mode == "rs_er" and rank_feats is not None:
+        rs_val = float(rank_feats[sym]["rs_24h"][idx_bar]) * sgn
+        return 4.0 * rs_val + 1.5 * er4h_val + 0.05 * (1.2 - dist_e144) + tie_break
     if ranking_mode == "multi" and rank_feats is not None:
         hist = sym_hist_roe.get(sym, [])[-20:]
         roe_sc = float(np.mean(hist)) if len(hist) >= 5 else 0.0
@@ -758,6 +761,50 @@ def run_human_trading_simulation(
     mr_max_hold_bars: int = 96,
     mr_max_positions: int = 3,
     isolate_swing_equity: bool = False,
+    # --- Modular P0 / P1 / P2 / P3 Optimization & Ablation Hooks ---
+    real_funding_all: bool = False,
+    # P0: CHOP_MR mean-reversion target exit & CHOP dynamic/equal-risk sizing
+    mr_exit_at_mean: bool = False,
+    mr_exit_z: float = 0.0,
+    chop_risk_pct: Optional[float] = None,
+    # P1a: Volatility / R-homogenized TP1
+    tp1_r_mult: float = 0.0,
+    tp1_min_pct: float = 0.011,
+    tp1_max_pct: float = 0.025,
+    # P1b: 0-4h Fresh-Regime confirmation & multi-tier ER4H risk scaling
+    min_regime_age_bars: int = 0,
+    fresh_regime_scale: float = 1.0,
+    fresh_regime_breadth_exempt: float = 0.85,
+    er4h_mid_thresh: float = 0.0,
+    er4h_mid_scale: float = 1.0,
+    er4h_high_thresh: float = 0.0,
+    er4h_high_scale: float = 1.0,
+    # P1c: Protected TP1 slot recycling & symbol prioritization
+    recycle_tp1_slots: bool = False,
+    max_total_swing_positions: int = 6,
+    exclude_swing_symbols: Sequence[str] = (),
+    deprioritize_btc_broad: bool = False,
+    # P1d: Long / Short asymmetric entry parameters
+    long_rsi_bounds: Tuple[float, float] = (32.0, 50.0),
+    short_rsi_bounds: Tuple[float, float] = (50.0, 68.0),
+    long_min_breadth_frac: Optional[float] = None,
+    short_min_breadth_frac: Optional[float] = None,
+    long_risk_mult: float = 1.0,
+    short_risk_mult: float = 1.0,
+    # P2a: BTC / ETH solo trend breadth exemption
+    btc_solo_trend: bool = False,
+    eth_solo_with_btc: bool = False,
+    solo_min_er4h: float = 0.30,
+    solo_risk_scale: float = 0.75,
+    # P2c: Idiosyncratic altcoin volume-confirmed breakout engine
+    enable_idio_swing: bool = False,
+    idio_er_min: float = 0.42,
+    idio_rs12_min: float = 0.025,
+    idio_rvol_min: float = 1.35,
+    idio_risk_pct: float = 0.0075,
+    idio_max_positions: int = 2,
+    # P3: Causal ML Meta-Labeling scorer callback: (sym, side, bar_idx) -> (allow, risk_mult, score_bonus)
+    meta_scorer: Optional[Callable[[str, str, int], Tuple[bool, float, float]]] = None,
     chop_cfg: Optional[object] = None,
     precomputed_chop_bundle: Optional[Dict[str, object]] = None,
     preloaded_data: Optional[Tuple[List[pd.Timestamp], Dict[str, Dict[str, np.ndarray]]]] = None,
@@ -869,7 +916,12 @@ def run_human_trading_simulation(
         cfg = RegimeConfig(
             require_btc_4h=require_btc_4h,
             min_breadth_frac=min_breadth_frac,
+            long_min_breadth_frac=long_min_breadth_frac,
+            short_min_breadth_frac=short_min_breadth_frac,
             min_er4h_18=er4h_hard_min,
+            btc_solo_trend=btc_solo_trend,
+            eth_solo_with_btc=eth_solo_with_btc,
+            solo_min_er4h=solo_min_er4h,
         )
         regime_masks = compute_regime_masks(precomputed_regime, SYMBOLS, cfg)
         if whipsaw_hours > 0 and "BTC-USDT-SWAP" in regime_masks:
@@ -887,6 +939,32 @@ def run_human_trading_simulation(
             precomputed_regime, SYMBOLS, base_masks, chop_er_max=chop_er_max
         )
 
+    # Precompute causal consecutive regime streak age (in 5m bars) when needed
+    reg_streak_map: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None
+    if min_regime_age_bars > 0 and regime_masks is not None:
+        reg_streak_map = {}
+        for s in SYMBOLS:
+            lo_m, sh_m = regime_masks[s]
+            sl_arr = np.zeros(n_bars, dtype=np.int32)
+            ss_arr = np.zeros(n_bars, dtype=np.int32)
+            cl = 0
+            cs = 0
+            for k in range(n_bars):
+                cl = (cl + 1) if lo_m[k] else 0
+                cs = (cs + 1) if sh_m[k] else 0
+                sl_arr[k] = cl
+                ss_arr[k] = cs
+            reg_streak_map[s] = (sl_arr, ss_arr)
+
+    idio_rvol_map: Optional[Dict[str, np.ndarray]] = None
+    if enable_idio_swing:
+        idio_rvol_map = {}
+        for s in SYMBOLS:
+            v_ser = pd.Series(data[s]["v"])
+            v1h = v_ser.rolling(12, min_periods=6).mean().to_numpy()
+            v24h = v_ser.rolling(288, min_periods=48).mean().to_numpy()
+            idio_rvol_map[s] = v1h / np.maximum(v24h, 1e-9)
+
     chop_feats = None
     if enable_chop_mr:
         chop_feats = _precompute_chop_features(data, SYMBOLS, mr_window=mr_window)
@@ -894,7 +972,17 @@ def run_human_trading_simulation(
     if chop_cfg is None and enable_chop_b3:
         from chop_strategies import ChopStrategyConfig
 
-        chop_cfg = ChopStrategyConfig()
+        chop_cfg = ChopStrategyConfig(chop_risk_pct=chop_risk_pct)
+
+    funding_arrays: Optional[Dict[str, np.ndarray]] = None
+    sym_to_idx_map = {s: idx for idx, s in enumerate(SYMBOLS)}
+    if real_funding_all:
+        if precomputed_chop_bundle is not None and precomputed_chop_bundle.get("funding") is not None:
+            funding_arrays = precomputed_chop_bundle["funding"]
+        else:
+            from chop_strategies import load_causal_funding_arrays
+
+            funding_arrays = load_causal_funding_arrays(common_ts, SYMBOLS)
 
     chop_mgr = None
     if chop_cfg is not None:
@@ -923,7 +1011,7 @@ def run_human_trading_simulation(
         )
 
     rank_feats = None
-    if signal_ranking == "multi":
+    if signal_ranking in ("multi", "rs_er"):
         btc_sym = "BTC-USDT-SWAP" if "BTC-USDT-SWAP" in data else SYMBOLS[0]
         btc_ret24 = pd.Series(data[btc_sym]["c"]).pct_change(288).fillna(0.0).to_numpy()
         rank_feats = {}
@@ -931,7 +1019,9 @@ def run_human_trading_simulation(
             s_ret24 = pd.Series(data[s]["c"]).pct_change(288).fillna(0.0).to_numpy()
             rank_feats[s] = {"rs_24h": s_ret24 - btc_ret24}
 
-    # 预计算原始 5m 波段信号（严格因果）
+    # 预计算原始 5m 波段信号（严格因果，支持多空非对称 RSI 参数）
+    l_rsi_lo, l_rsi_hi = float(long_rsi_bounds[0]), float(long_rsi_bounds[1])
+    s_rsi_lo, s_rsi_hi = float(short_rsi_bounds[0]), float(short_rsi_bounds[1])
     raw_side_map: Dict[str, np.ndarray] = {}
     for sym in SYMBOLS:
         sd = data[sym]
@@ -942,12 +1032,12 @@ def run_human_trading_simulation(
         macro_bear = (c_arr < e144) & (e144 < e288)
         tested_res = (h_arr >= e12 * 0.998) | (h_arr >= e36 * 0.998)
         closed_weak = (c_arr < o_arr) & (c_arr < e12)
-        mom_bear = (mh < 0) & (r9 >= 50.0) & (r9 <= 68.0)
+        mom_bear = (mh < 0) & (r9 >= s_rsi_lo) & (r9 <= s_rsi_hi)
 
         macro_bull = (c_arr > e144) & (e144 > e288)
         tested_sup = (l_arr <= e12 * 1.002) | (l_arr <= e36 * 1.002)
         closed_strong = (c_arr > o_arr) & (c_arr > e12)
-        mom_bull = (mh > 0) & (r9 >= 32.0) & (r9 <= 50.0)
+        mom_bull = (mh > 0) & (r9 >= l_rsi_lo) & (r9 <= l_rsi_hi)
 
         short_sig = macro_bear & tested_res & closed_weak & mom_bear
         long_sig = macro_bull & tested_sup & closed_strong & mom_bull
@@ -1096,7 +1186,12 @@ def run_human_trading_simulation(
             hold_mins = hold_bars * 5
 
             while pos.next_funding_dt is not None and pos.next_funding_dt <= curr_dt:
-                funding_cost = pos.nominal_size * funding_rate
+                eff_fr = (
+                    float(funding_arrays["latest_fr"][sym_to_idx_map[sym], i])
+                    if (real_funding_all and funding_arrays is not None)
+                    else funding_rate
+                )
+                funding_cost = pos.nominal_size * eff_fr
                 pos.funding_paid += funding_cost if pos.side == "LONG" else -funding_cost
                 pos.next_funding_dt = pos.next_funding_dt + pd.Timedelta(hours=funding_interval_hours)
 
@@ -1327,14 +1422,24 @@ def run_human_trading_simulation(
             hold_bars = i - pos.entry_bar + 1
             hold_mins = hold_bars * 5
             while pos.next_funding_dt is not None and pos.next_funding_dt <= curr_dt:
-                fc = pos.nominal_size * funding_rate
+                eff_fr = (
+                    float(funding_arrays["latest_fr"][sym_to_idx_map[sym], i])
+                    if (real_funding_all and funding_arrays is not None)
+                    else funding_rate
+                )
+                fc = pos.nominal_size * eff_fr
                 pos.funding_paid += fc if pos.side == "LONG" else -fc
                 pos.next_funding_dt = pos.next_funding_dt + pd.Timedelta(hours=funding_interval_hours)
 
             exit_price = None
             exit_reason = ""
             liquidated = False
+            mr_is_tp = False
+            prev_i = max(0, i - 1)
+            mean_prev = float(chop_feats["mr_mean"][sym][prev_i]) if (mr_exit_at_mean and chop_feats is not None) else float("nan")
+            std_prev = float(chop_feats["mr_std"][sym][prev_i]) if (mr_exit_at_mean and chop_feats is not None) else 0.0
             if pos.side == "LONG":
+                mr_tgt = (mean_prev + mr_exit_z * std_prev) if np.isfinite(mean_prev) else float("nan")
                 if l <= pos.liq_price:
                     liquidated = True
                     exit_price = pos.liq_price
@@ -1342,6 +1447,13 @@ def run_human_trading_simulation(
                 elif l <= pos.stop_loss:
                     exit_price = pos.stop_loss * (1.0 - exit_slippage)
                     exit_reason = f"CHOP_MR_SL ({mr_sl_atr_mult:.1f}*ATR)"
+                elif mr_exit_at_mean and i > pos.entry_bar and np.isfinite(mr_tgt) and mr_tgt > pos.entry_price * 1.0005 and h >= mr_tgt:
+                    exit_price = mr_tgt
+                    exit_reason = "CHOP_MR_MEAN_TP"
+                    mr_is_tp = True
+                elif mr_exit_at_mean and i > pos.entry_bar and np.isfinite(mr_tgt) and c >= mr_tgt:
+                    exit_price = c * (1.0 - exit_slippage)
+                    exit_reason = "CHOP_MR_MEAN_REV"
                 elif in_swing_regime:
                     exit_price = c * (1.0 - exit_slippage)
                     exit_reason = "CHOP_REGIME_EXIT"
@@ -1349,6 +1461,7 @@ def run_human_trading_simulation(
                     exit_price = c * (1.0 - exit_slippage)
                     exit_reason = f"CHOP_MR_TIME ({hold_mins}m)"
             else:
+                mr_tgt = (mean_prev - mr_exit_z * std_prev) if np.isfinite(mean_prev) else float("nan")
                 if h >= pos.liq_price:
                     liquidated = True
                     exit_price = pos.liq_price
@@ -1356,6 +1469,13 @@ def run_human_trading_simulation(
                 elif h >= pos.stop_loss:
                     exit_price = pos.stop_loss * (1.0 + exit_slippage)
                     exit_reason = f"CHOP_MR_SL ({mr_sl_atr_mult:.1f}*ATR)"
+                elif mr_exit_at_mean and i > pos.entry_bar and np.isfinite(mr_tgt) and mr_tgt < pos.entry_price * 0.9995 and l <= mr_tgt:
+                    exit_price = mr_tgt
+                    exit_reason = "CHOP_MR_MEAN_TP"
+                    mr_is_tp = True
+                elif mr_exit_at_mean and i > pos.entry_bar and np.isfinite(mr_tgt) and c <= mr_tgt:
+                    exit_price = c * (1.0 + exit_slippage)
+                    exit_reason = "CHOP_MR_MEAN_REV"
                 elif in_swing_regime:
                     exit_price = c * (1.0 + exit_slippage)
                     exit_reason = "CHOP_REGIME_EXIT"
@@ -1366,7 +1486,7 @@ def run_human_trading_simulation(
             if exit_price is not None:
                 del mr_positions[sym]
                 mr_last_exit[sym] = (i, exit_reason.startswith("CHOP_MR_SL"))
-                net_pnl = _finalize_exit(pos, exit_price, i, bar_end_dt, exit_reason, liquidated, False)
+                net_pnl = _finalize_exit(pos, exit_price, i, bar_end_dt, exit_reason, liquidated, mr_is_tp)
                 chop_cum_pnl += net_pnl
             else:
                 pos.peak = max(pos.peak, h)
@@ -1374,8 +1494,9 @@ def run_human_trading_simulation(
 
         # --- 步骤 1C: 资金费率极值逆向Carry (CHOP_B3) 持仓管理 ---
         if chop_mgr is not None:
+            swing_occ_for_chop = {s: p for s, p in active_positions.items() if p.mode == "SWING"} if enable_idio_swing else active_positions
             chop_cum_pnl += chop_mgr.step_exits(
-                i, curr_dt, bar_end_dt, in_swing_regime, active_positions, _finalize_exit
+                i, curr_dt, bar_end_dt, in_swing_regime, swing_occ_for_chop, _finalize_exit
             )
 
         all_open = _all_open_positions()
@@ -1422,31 +1543,68 @@ def run_human_trading_simulation(
             eq_ma_min_days=eq_ma_min_days,
         )
 
-        # --- 步骤 2A: 行情研判 + 候选竞争打分 + SWING 顺势开仓 ---
-        if len(active_positions) < max_positions and cash > 500:
+        # --- 步骤 2A: 行情研判 + 候选竞争打分 + SWING (及可选 IDIO_SWING) 顺势开仓 ---
+        unprot_swing_cnt = (
+            sum(1 for p in active_positions.values() if p.mode == "SWING" and not p.tp1_done)
+            if recycle_tp1_slots
+            else sum(1 for p in active_positions.values() if p.mode == "SWING")
+        )
+        total_swing_cnt = sum(1 for p in active_positions.values() if p.mode == "SWING")
+        eff_max_total_sw = max_total_swing_positions if recycle_tp1_slots else max_positions
+        excluded_set = set(exclude_swing_symbols) if exclude_swing_symbols else set()
+
+        if unprot_swing_cnt < max_positions and total_swing_cnt < eff_max_total_sw and cash > 500:
             swing_candidates = []
             for sym in SYMBOLS:
-                if sym in active_positions:
+                if sym in active_positions or sym in excluded_set or sym in mr_positions:
+                    continue
+                if chop_mgr is not None and sym in chop_mgr.occupied_symbols():
                     continue
                 raw_sig = int(raw_side_map[sym][i])
                 if raw_sig == 0:
                     continue
 
                 side = "SHORT" if raw_sig == -1 else "LONG"
+                is_solo_entry = False
                 if regime_masks is not None:
                     l_ok, s_ok = regime_masks[sym]
                     if not (l_ok[i] if side == "LONG" else s_ok[i]):
                         continue
+                    if btc_solo_trend and sym in ("BTC-USDT-SWAP", "ETH-USDT-SWAP") and precomputed_regime is not None:
+                        b_frac = float(precomputed_regime[sym]["univ_bull_frac"][i]) if side == "LONG" else float(precomputed_regime[sym]["univ_bear_frac"][i])
+                        b_need = (long_min_breadth_frac if (side == "LONG" and long_min_breadth_frac is not None) else
+                                  (short_min_breadth_frac if (side == "SHORT" and short_min_breadth_frac is not None) else min_breadth_frac))
+                        if b_frac < b_need:
+                            is_solo_entry = True
 
                 if cooldown_bars > 0 and (i - last_exit_bar.get(sym, -(10**9))) < cooldown_bars:
                     continue
                 if daily_loss_limit > 0 and swing_only_equity <= day_start_swing_equity * (1.0 - daily_loss_limit):
                     continue
 
+                er4h_val = float(precomputed_regime[sym]["er4h_18"][i]) if (precomputed_regime is not None and "er4h_18" in precomputed_regime[sym]) else 0.0
+                fresh_scale_mult = 1.0
+                if min_regime_age_bars > 0 and reg_streak_map is not None:
+                    streak_b = int(reg_streak_map[sym][0 if side == "LONG" else 1][i])
+                    if streak_b <= min_regime_age_bars:
+                        b_cur = float(precomputed_regime[sym]["univ_bull_frac"][i]) if side == "LONG" else float(precomputed_regime[sym]["univ_bear_frac"][i])
+                        exempt = (b_cur >= fresh_regime_breadth_exempt) and (er4h_val >= 0.35)
+                        if not exempt:
+                            if fresh_regime_scale <= 0.0:
+                                continue
+                            fresh_scale_mult = fresh_regime_scale
+
                 whipsaw_hit = False
                 if btc_had_short_ws is not None and btc_had_long_ws is not None:
                     whipsaw_hit = bool(btc_had_short_ws[i]) if side == "LONG" else bool(btc_had_long_ws[i])
                     if whipsaw_hit and whipsaw_soft_scale <= 0.0:
+                        continue
+
+                meta_mult = 1.0
+                meta_bonus = 0.0
+                if meta_scorer is not None:
+                    m_allow, meta_mult, meta_bonus = meta_scorer(sym, side, i)
+                    if not m_allow or meta_mult <= 0.0:
                         continue
 
                 sd = data[sym]
@@ -1460,19 +1618,26 @@ def run_human_trading_simulation(
                 if max_dist_e144_atr15 is not None and max_dist_e144_atr15 > 0.0 and dist_e144 > max_dist_e144_atr15:
                     continue
 
-                er4h_val = float(precomputed_regime[sym]["er4h_18"][i]) if (precomputed_regime is not None and "er4h_18" in precomputed_regime[sym]) else 0.0
                 cand_score = _score_swing_candidate(
                     sym=sym, idx_bar=i, sgn=sgn, dist_e144=dist_e144, er4h_val=er4h_val,
                     ranking_mode=signal_ranking, sym_hist_roe=sym_hist_roe,
                     symbols=SYMBOLS, rank_feats=rank_feats,
-                )
-                swing_candidates.append((cand_score, sym, side, stop_atr, whipsaw_hit))
+                ) + meta_bonus
+                if deprioritize_btc_broad and sym == "BTC-USDT-SWAP" and not is_solo_entry:
+                    cand_score -= 10.0
+                swing_candidates.append((cand_score, sym, side, stop_atr, whipsaw_hit, fresh_scale_mult, is_solo_entry, meta_mult))
 
-            if signal_ranking != "none" and len(swing_candidates) > 1:
+            if (signal_ranking != "none" or meta_scorer is not None or deprioritize_btc_broad) and len(swing_candidates) > 1:
                 swing_candidates.sort(key=lambda x: x[0], reverse=True)
 
-            for _, sym, side, stop_atr, whipsaw_hit in swing_candidates:
-                if len(active_positions) >= max_positions:
+            for _, sym, side, stop_atr, whipsaw_hit, fresh_scale_mult, is_solo_entry, meta_mult in swing_candidates:
+                cur_unprot = (
+                    sum(1 for p in active_positions.values() if p.mode == "SWING" and not p.tp1_done)
+                    if recycle_tp1_slots
+                    else sum(1 for p in active_positions.values() if p.mode == "SWING")
+                )
+                cur_tot_sw = sum(1 for p in active_positions.values() if p.mode == "SWING")
+                if cur_unprot >= max_positions or cur_tot_sw >= eff_max_total_sw:
                     break
                 sd = data[sym]
                 rsi9_i = sd["rsi9"][i]
@@ -1512,16 +1677,24 @@ def run_human_trading_simulation(
 
                 eff_risk_pct = risk_per_trade_pct
                 if eff_risk_pct is not None and eff_risk_pct > 0:
-                    eff_risk_pct *= dd_risk_mult
+                    eff_risk_pct *= dd_risk_mult * fresh_scale_mult * meta_mult
+                    eff_risk_pct *= (long_risk_mult if side == "LONG" else short_risk_mult)
+                    if is_solo_entry:
+                        eff_risk_pct *= solo_risk_scale
                     if whipsaw_hit and whipsaw_soft_scale > 0.0:
                         eff_risk_pct *= whipsaw_soft_scale
-                    if er4h_soft_thresh > 0.0 and precomputed_regime is not None and "er4h_18" in precomputed_regime[sym]:
-                        if float(precomputed_regime[sym]["er4h_18"][i]) < er4h_soft_thresh:
+                    if precomputed_regime is not None and "er4h_18" in precomputed_regime[sym]:
+                        er_cur = float(precomputed_regime[sym]["er4h_18"][i])
+                        if er4h_soft_thresh > 0.0 and er_cur < er4h_soft_thresh:
                             if er4h_soft_scale <= 0.0:
                                 continue
                             eff_risk_pct *= er4h_soft_scale
+                        elif er4h_mid_thresh > 0.0 and er_cur < er4h_mid_thresh:
+                            eff_risk_pct *= er4h_mid_scale
+                        elif er4h_high_thresh > 0.0 and er_cur >= er4h_high_thresh:
+                            eff_risk_pct *= er4h_high_scale
 
-                    same_side_pos = [p for p in active_positions.values() if p.side == side]
+                    same_side_pos = [p for p in active_positions.values() if p.mode == "SWING" and p.side == side and not (recycle_tp1_slots and p.tp1_done)]
                     if len(same_side_pos) > 0 and (unprot_2nd_scale < 1.0 or unprot_3rd_scale < 1.0):
                         has_prot = any(
                             ((data[p.symbol]["c"][i] - p.entry_price) / p.entry_price
@@ -1605,16 +1778,20 @@ def run_human_trading_simulation(
 
                 tp1_px = 0.0
                 if tp1_frac > 0.0:
-                    tp1_d = tp1_pct if tp1_pct > 0.0 else (tp1_atr_mult * atr15_pct)
+                    if tp1_r_mult > 0.0:
+                        tp1_d = float(np.clip(tp1_r_mult * stop_pct, tp1_min_pct, tp1_max_pct))
+                    else:
+                        tp1_d = tp1_pct if tp1_pct > 0.0 else (tp1_atr_mult * atr15_pct)
                     tp1_px = fill_price * (1.0 + tp1_d) if side == "LONG" else fill_price * (1.0 - tp1_d)
 
+                tag_prefix = "[4H独走趋势]" if is_solo_entry else "[4H+BTC+广度共振]"
                 if side == "LONG":
-                    reason_desc = f"[4H+BTC+广度共振] 上行趋势回踩均线企稳(RSI9={rsi9_i:.1f})"
+                    reason_desc = f"{tag_prefix} 上行趋势回踩均线企稳(RSI9={rsi9_i:.1f})"
                     sl = fill_price - stop_dist
                     tp = fill_price * (1.0 + swing_tp)
                     liq = fill_price * (1.0 - 1.0 / lev + maintenance_margin_rate)
                 else:
-                    reason_desc = f"[4H+BTC+广度共振] 下行趋势反弹承压滞涨(RSI9={rsi9_i:.1f})"
+                    reason_desc = f"{tag_prefix} 下行趋势反弹承压滞涨(RSI9={rsi9_i:.1f})"
                     sl = fill_price + stop_dist
                     tp = fill_price * (1.0 - swing_tp)
                     liq = fill_price * (1.0 + 1.0 / lev - maintenance_margin_rate)
@@ -1633,18 +1810,129 @@ def run_human_trading_simulation(
                 )
                 trade_id_counter += 1
 
+        # --- 步骤 2A-2 (可选 P2c): 分化期个币独立放量突破引擎 (IDIO_SWING) ---
+        if (
+            enable_idio_swing
+            and precomputed_regime is not None
+            and idio_rvol_map is not None
+            and cash > 1000.0
+        ):
+            cur_idio = sum(1 for p in active_positions.values() if p.mode == "IDIO_SWING")
+            if cur_idio < idio_max_positions and len(active_positions) < eff_max_total_sw:
+                idio_cands = []
+                for sym in SYMBOLS:
+                    if sym == "BTC-USDT-SWAP" or sym in active_positions or sym in mr_positions:
+                        continue
+                    if chop_mgr is not None and sym in chop_mgr.occupied_symbols():
+                        continue
+                    raw_sig = int(raw_side_map[sym][i])
+                    if raw_sig == 0:
+                        continue
+                    side = "LONG" if raw_sig == 1 else "SHORT"
+                    if regime_masks is not None:
+                        l_m, s_m = regime_masks[sym]
+                        if (l_m[i] if side == "LONG" else s_m[i]):
+                            continue  # Already handled by primary SWING engine
+                    if cooldown_bars > 0 and (i - last_exit_bar.get(sym, -(10**9))) < cooldown_bars:
+                        continue
+                    if daily_loss_limit > 0 and swing_only_equity <= day_start_swing_equity * (1.0 - daily_loss_limit):
+                        continue
+                    rf = precomputed_regime[sym]
+                    sgn = 1.0 if side == "LONG" else -1.0
+                    # Require symbol 4H trend, BTC NOT in opposite 4H trend, high ER4H, strong RS12, and volume expansion
+                    if side == "LONG" and (not bool(rf["bull_4h"][i]) or bool(rf["btc_bear_4h"][i])):
+                        continue
+                    if side == "SHORT" and (not bool(rf["bear_4h"][i]) or bool(rf["btc_bull_4h"][i])):
+                        continue
+                    er_v = float(rf["er4h_18"][i])
+                    rs12_v = sgn * (float(rf["ret12h"][i]) - float(rf["univ_med_ret12"][i]))
+                    rv_v = float(idio_rvol_map[sym][i])
+                    if er_v >= idio_er_min and rs12_v >= idio_rs12_min and np.isfinite(rv_v) and rv_v >= idio_rvol_min:
+                        idio_cands.append((er_v + 3.0 * rs12_v, sym, side, er_v, rs12_v, rv_v))
+                idio_cands.sort(key=lambda x: x[0], reverse=True)
+                for _, sym, side, er_v, rs12_v, rv_v in idio_cands:
+                    if sum(1 for p in active_positions.values() if p.mode == "IDIO_SWING") >= idio_max_positions:
+                        break
+                    if len(active_positions) >= eff_max_total_sw:
+                        break
+                    sd = data[sym]
+                    stop_atr = float(precomputed_regime[sym]["atr15m"][i])
+                    if not np.isfinite(stop_atr) or stop_atr <= 0:
+                        continue
+                    next_open = sd["o"][i + 1]
+                    fp = next_open * (1.0 + slippage) if side == "LONG" else next_open * (1.0 - slippage)
+                    stop_pct = max(min_stop_pct, swing_sl_mult * (stop_atr / max(fp, 1e-9)))
+                    if stop_pct > max_stop_pct:
+                        continue
+                    eff_r = idio_risk_pct * dd_risk_mult
+                    if max_open_risk_pct is not None and max_open_risk_pct > 0.0 and corr_risk_budget:
+                        open_items = [
+                            (
+                                1.0 if p.side == "LONG" else -1.0,
+                                _position_rem_risk(p, swing_equity_ref, trail_mode=trail_mode),
+                                float(precomputed_regime[p.symbol]["corr_btc_7d"][i]),
+                            )
+                            for p in active_positions.values()
+                        ]
+                        capped_r = solve_corr_factor_risk_cap(
+                            open_risk_items=open_items,
+                            candidate_sign=1.0 if side == "LONG" else -1.0,
+                            candidate_corr=float(precomputed_regime[sym]["corr_btc_7d"][i]),
+                            desired_risk=eff_r,
+                            max_factor_risk=max_open_risk_pct,
+                            min_rem_budget=0.0025,
+                        )
+                        if capped_r is None:
+                            continue
+                        eff_r = capped_r
+                    lev = alt_lev
+                    target_nom = (swing_equity_ref * eff_r) / max(stop_pct, 1e-6)
+                    mrg = min(target_nom / lev, swing_equity_ref * 0.12, cash * 0.90)
+                    if mrg < 100.0:
+                        continue
+                    cash -= mrg
+                    nom = mrg * lev
+                    qty = nom / fp
+                    atr1h_e = float(precomputed_regime[sym]["atr1h"][i])
+                    if not np.isfinite(atr1h_e) or atr1h_e <= 0:
+                        atr1h_e = stop_atr * 2.0
+                    tp1_d = float(np.clip(tp1_r_mult * stop_pct, tp1_min_pct, tp1_max_pct)) if tp1_r_mult > 0 else tp1_pct
+                    tp1_px = fp * (1.0 + tp1_d) if side == "LONG" else fp * (1.0 - tp1_d)
+                    sl = fp * (1.0 - stop_pct) if side == "LONG" else fp * (1.0 + stop_pct)
+                    tp = fp * (1.0 + swing_tp) if side == "LONG" else fp * (1.0 - swing_tp)
+                    liq = fp * (1.0 - 1.0 / lev + maintenance_margin_rate) if side == "LONG" else fp * (1.0 + 1.0 / lev - maintenance_margin_rate)
+                    active_positions[sym] = Position(
+                        trade_id=trade_id_counter, symbol=sym, side=side, mode="IDIO_SWING",
+                        entry_bar=i + 1, entry_time=next_dt, entry_price=fp,
+                        leverage=lev, margin=mrg, nominal_size=nom, quantity=qty,
+                        stop_loss=sl, take_profit=tp, tp_pct=swing_tp,
+                        entry_reason=f"[分化独立放量突破] ER={er_v:.2f}, RS12={rs12_v*100:+.1f}%, RVOL={rv_v:.2f}x",
+                        peak=fp, trough=fp, liq_price=liq,
+                        next_funding_dt=next_funding_time(next_dt, funding_interval_hours),
+                        trail_trig=swing_trail_trig, trail_pb=swing_trail_pb,
+                        init_margin=mrg, init_nominal=nom, init_quantity=qty,
+                        orig_stop_loss=sl, entry_atr15=stop_atr, entry_atr1h=atr1h_e,
+                        tp1_price=tp1_px,
+                    )
+                    trade_id_counter += 1
+
         # --- 步骤 2B: 震荡空窗期正交第二引擎 (CHOP_MR + CHOP_B3)，严禁干扰单边挂单 ---
+        has_macro_swing_open = any(p.mode == "SWING" for p in active_positions.values())
         if (
             (enable_chop_mr or chop_mgr is not None)
             and (chop_feats is not None or chop_mgr is not None)
             and (not in_swing_regime)
-            and len(active_positions) == 0
+            and (not has_macro_swing_open)
             and cash > 2000.0
             and (chop_only_pnl - day_start_chop_pnl) > -chop_daily_loss_limit * current_mtm_equity
         ):
-            chop_margin = min(current_mtm_equity * chop_margin_ratio, chop_max_margin_cap)
+            chop_margin = (
+                current_mtm_equity * chop_margin_ratio
+                if (chop_max_margin_cap is None or chop_max_margin_cap <= 0.0)
+                else min(current_mtm_equity * chop_margin_ratio, chop_max_margin_cap)
+            )
             if chop_margin >= 50.0:
-                occupied_chop = set(mr_positions.keys())
+                occupied_chop = set(mr_positions.keys()) | set(active_positions.keys())
                 if chop_mgr is not None:
                     occupied_chop |= chop_mgr.occupied_symbols()
 
@@ -1674,15 +1962,21 @@ def run_human_trading_simulation(
 
                     mr_cands.sort(key=lambda x: x[0], reverse=True)
                     for _, sym, side, atr15, z_val in mr_cands:
-                        if len(mr_positions) >= mr_max_positions or cash < chop_margin + 500.0:
+                        if len(mr_positions) >= mr_max_positions:
                             break
                         next_open = data[sym]["o"][i + 1]
                         fp = next_open * (1.0 + slippage) if side == "LONG" else next_open * (1.0 - slippage)
                         stop_pct = max(mr_min_stop_pct, (mr_sl_atr_mult * atr15) / max(fp, 1e-9))
                         if stop_pct > mr_max_stop_pct:
                             continue
-                        cash -= chop_margin
-                        nom = chop_margin * chop_leverage
+                        use_mr_mrg = chop_margin
+                        if chop_risk_pct is not None and chop_risk_pct > 0.0:
+                            risk_mrg = ((current_mtm_equity * chop_risk_pct) / max(stop_pct, 1e-6)) / chop_leverage
+                            use_mr_mrg = min(chop_margin, risk_mrg)
+                        if use_mr_mrg < 50.0 or cash < use_mr_mrg + 500.0:
+                            continue
+                        cash -= use_mr_mrg
+                        nom = use_mr_mrg * chop_leverage
                         qty = nom / fp
                         if side == "LONG":
                             sl = fp * (1.0 - stop_pct)
@@ -1697,7 +1991,7 @@ def run_human_trading_simulation(
                         mr_positions[sym] = Position(
                             trade_id=trade_id_counter, symbol=sym, side=side, mode="CHOP_MR",
                             entry_bar=i + 1, entry_time=next_dt, entry_price=fp,
-                            leverage=chop_leverage, margin=chop_margin, nominal_size=nom, quantity=qty,
+                            leverage=chop_leverage, margin=use_mr_mrg, nominal_size=nom, quantity=qty,
                             stop_loss=sl, take_profit=tp, tp_pct=0.15, entry_reason=desc,
                             peak=fp, trough=fp, liq_price=liq,
                             next_funding_dt=next_funding_time(next_dt, funding_interval_hours),
@@ -1706,12 +2000,13 @@ def run_human_trading_simulation(
                         trade_id_counter += 1
                         occupied_chop.add(sym)
 
-                # 子引擎 B: 正向资金费率极值逆向 Carry (CHOP_B3)
+                # 子引擎 B: 正向/双向资金费率极值逆向 Carry (CHOP_B3)
                 if chop_mgr is not None:
+                    swing_only_pos = {s: p for s, p in active_positions.items() if p.mode == "SWING"}
                     trade_id_counter = chop_mgr.step_entries(
-                        i, next_dt, in_swing_regime, active_positions, chop_margin,
+                        i, next_dt, in_swing_regime, swing_only_pos, chop_margin,
                         _get_cash, _deduct_cash, trade_id_counter,
-                        external_occ=set(mr_positions.keys()),
+                        external_occ=set(mr_positions.keys()) | set(active_positions.keys()),
                     )
 
     # 模拟结束强平剩余在持仓位
@@ -1779,6 +2074,7 @@ def generate_outputs(
     execution: str = "maker",
     exit_execution: Optional[str] = "taker",
     funding_rate: float = 0.0001,
+    real_funding_all: bool = True,
     maintenance_margin_rate: float = 0.005,
     regime_filter: bool = True,
     cooldown_bars: int = 12,
@@ -1824,10 +2120,25 @@ def generate_outputs(
     eq_ma_days: int = 30,
     enable_chop_mr: bool = True,
     enable_chop_b3: bool = True,
-    signal_ranking: str = "causal_roe",
+    signal_ranking: str = "rs_er",
     chop_margin_ratio: float = 0.05,
-    chop_max_margin_cap: float = 800.0,
+    chop_max_margin_cap: Optional[float] = 0.0,
     chop_leverage: float = 3.0,
+    min_regime_age_bars: int = 48,
+    fresh_regime_scale: float = 0.0,
+    fresh_regime_breadth_exempt: float = 0.85,
+    recycle_tp1_slots: bool = True,
+    max_total_swing_positions: int = 6,
+    deprioritize_btc_broad: bool = True,
+    btc_solo_trend: bool = True,
+    eth_solo_with_btc: bool = False,
+    solo_min_er4h: float = 0.32,
+    solo_risk_scale: float = 0.75,
+    enable_idio_swing: bool = True,
+    idio_er_min: float = 0.38,
+    idio_rs12_min: float = 0.020,
+    idio_rvol_min: float = 1.25,
+    idio_risk_pct: float = 0.0075,
     isolate_swing_equity: bool = False,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
@@ -1865,6 +2176,7 @@ def generate_outputs(
         struct_sl_cap_pct=struct_sl_cap_pct,
         legacy_exit=legacy_exit,
         funding_rate=funding_rate,
+        real_funding_all=real_funding_all,
         maintenance_margin_rate=maintenance_margin_rate,
         regime_filter=regime_filter,
         cooldown_bars=cooldown_bars,
@@ -1889,6 +2201,21 @@ def generate_outputs(
         chop_margin_ratio=chop_margin_ratio,
         chop_max_margin_cap=chop_max_margin_cap,
         chop_leverage=chop_leverage,
+        min_regime_age_bars=min_regime_age_bars,
+        fresh_regime_scale=fresh_regime_scale,
+        fresh_regime_breadth_exempt=fresh_regime_breadth_exempt,
+        recycle_tp1_slots=recycle_tp1_slots,
+        max_total_swing_positions=max_total_swing_positions,
+        deprioritize_btc_broad=deprioritize_btc_broad,
+        btc_solo_trend=btc_solo_trend,
+        eth_solo_with_btc=eth_solo_with_btc,
+        solo_min_er4h=solo_min_er4h,
+        solo_risk_scale=solo_risk_scale,
+        enable_idio_swing=enable_idio_swing,
+        idio_er_min=idio_er_min,
+        idio_rs12_min=idio_rs12_min,
+        idio_rvol_min=idio_rvol_min,
+        idio_risk_pct=idio_risk_pct,
         isolate_swing_equity=isolate_swing_equity,
         start_date=start_date,
         end_date=end_date,
@@ -1929,13 +2256,17 @@ def generate_outputs(
     idle_pct = float((df_equity["active_positions"] == 0).mean() * 100.0) if len(df_equity) > 0 else 100.0
     occ_pct = 100.0 - idle_pct
 
-    # Sub-engine stats: SWING (单边形势) vs CHOP (震荡阶段独自开单)
-    df_swing = df_trades[df_trades["mode"] == "SWING"] if total_trades > 0 else df_trades
-    df_chop = df_trades[df_trades["mode"] != "SWING"] if total_trades > 0 else df_trades
+    # Sub-engine stats: Trend (SWING + IDIO_SWING) vs CHOP (CHOP_MR + CHOP_B3)
+    df_trend_all = df_trades[df_trades["mode"].isin(["SWING", "IDIO_SWING"])] if total_trades > 0 else df_trades
+    df_swing_core = df_trades[df_trades["mode"] == "SWING"] if total_trades > 0 else df_trades
+    df_idio = df_trades[df_trades["mode"] == "IDIO_SWING"] if total_trades > 0 else df_trades
+    df_chop = df_trades[df_trades["mode"].isin(["CHOP_MR", "CHOP_B3"])] if total_trades > 0 else df_trades
     df_chop_mr = df_trades[df_trades["mode"] == "CHOP_MR"] if total_trades > 0 else df_trades
     df_chop_b3 = df_trades[df_trades["mode"] == "CHOP_B3"] if total_trades > 0 else df_trades
 
-    sw_stats = _summarize_trade_slice(df_swing)
+    sw_stats = _summarize_trade_slice(df_trend_all)
+    sw_core_stats = _summarize_trade_slice(df_swing_core)
+    idio_stats = _summarize_trade_slice(df_idio)
     ch_stats = _summarize_trade_slice(df_chop)
     mr_stats = _summarize_trade_slice(df_chop_mr)
     b3_stats = _summarize_trade_slice(df_chop_b3)
@@ -2026,8 +2357,8 @@ def generate_outputs(
             m_wins = g[g["net_pnl"] > 0]
             m_losses = g[g["net_pnl"] <= 0]
             m_pnl = float(g["net_pnl"].sum())
-            m_sw_pnl = float(g[g["mode"] == "SWING"]["net_pnl"].sum())
-            m_ch_pnl = float(g[g["mode"] != "SWING"]["net_pnl"].sum())
+            m_sw_pnl = float(g[g["mode"].isin(["SWING", "IDIO_SWING"])]["net_pnl"].sum())
+            m_ch_pnl = float(g[g["mode"].isin(["CHOP_MR", "CHOP_B3"])]["net_pnl"].sum())
             m_fees = float(g["total_fees"].sum())
             m_gross = m_pnl + m_fees + float(g["funding_paid"].sum())
             monthly_stats.append({
@@ -2124,24 +2455,41 @@ def generate_outputs(
         enh_parts.append(f"{budget_kind} `<= {max_open_risk_pct*100:.1f}%`")
     if dd_derisk_thresh > 0 and dd_derisk_scale < 1.0:
         enh_parts.append(f"净值回撤 `>={dd_derisk_thresh*100:.0f}%` 且跌破 `{eq_ma_days}d` 均线降仓 `{dd_derisk_scale:.2f}x`")
+    chop_cap_desc = f"纯权益 {chop_margin_ratio*100:.0f}%" if (chop_max_margin_cap is None or chop_max_margin_cap <= 0) else f"≤{chop_margin_ratio*100:.0f}%/${chop_max_margin_cap:.0f}"
+    if min_regime_age_bars > 0:
+        enh_parts.append(f"4H 初翻 `{min_regime_age_bars*5/60:.0f}h` 假突破确认（广度 `>={fresh_regime_breadth_exempt*100:.0f}% & ER>=0.35` 豁免）")
+    if recycle_tp1_slots:
+        enh_parts.append(f"TP1 零风险尾仓释放槽位（未护航 `<=3` / 总波段 `<={max_total_swing_positions}`）")
+    if btc_solo_trend:
+        enh_parts.append(f"BTC 独走趋势免广度依赖（`ER>={solo_min_er4h:.2f}`, `{solo_risk_scale:.2f}x` 风险）")
+    if enable_idio_swing:
+        enh_parts.append(f"分化期个币独立放量突破（`IDIO_SWING`, `ER>={idio_er_min:.2f} & RVOL>={idio_rvol_min:.2f}x`）")
     if signal_ranking != "none":
-        enh_parts.append(f"横截面候选排序 `{signal_ranking}`")
+        enh_parts.append(f"横截面候选排序 `{signal_ranking}`" + ("（普涨期 BTC 让位高弹性龙头）" if deprioritize_btc_broad else ""))
     if enable_chop_mr:
-        enh_parts.append(f"震荡均值回归 (`er4h<0.18 & BTC非单边`, `{chop_leverage:.0f}x`, ≤{chop_margin_ratio*100:.0f}%/${chop_max_margin_cap:.0f})")
+        enh_parts.append(f"震荡均值回归 (`er4h<0.18 & BTC非单边`, `{chop_leverage:.0f}x`, `{chop_cap_desc}`)")
     if enable_chop_b3:
-        enh_parts.append(f"资金费率极值逆向Carry (`B3`, `er4h<0.25`, `{chop_leverage:.0f}x`, ≤{chop_margin_ratio*100:.0f}%/${chop_max_margin_cap:.0f})")
+        enh_parts.append(f"资金费率极值逆向Carry (`B3`, `er4h<0.25`, `{chop_leverage:.0f}x`, `{chop_cap_desc}`)")
+    if real_funding_all:
+        enh_parts.append("全引擎真实历史 8h 资金费率结算")
     enh_line = f"> **震荡引擎与横截面增强**: {'；'.join(enh_parts)}。  \n" if enh_parts else ""
 
     def _fmt_pnl(v: float) -> str:
         return f"+${v:,.2f}" if v >= 0 else f"-${abs(v):,.2f}"
 
     margin_cap_str = "纯权益 20% 比例" if (max_margin_cap is None or max_margin_cap <= 0) else f"min(权益 20%, ${max_margin_cap:,.0f})"
-    md_content = f"""# OKX 永续合约多引擎正交组合策略回测报告（{period_title}）
+    chop_cap_prose = f"纯权益 `{chop_margin_ratio*100:.1f}%` 动态复利比例" if (chop_max_margin_cap is None or chop_max_margin_cap <= 0) else f"≤ 权益 `{chop_margin_ratio*100:.1f}%`（上限 `${chop_max_margin_cap:,.0f}`）"
+    idio_row_md = (
+        f"| ↳ **分化独立放量突破 (`IDIO_SWING`)** | 非共振期个币 4H 放量强趋势 | {idio_stats['n']} 笔 | {idio_stats['wr']:.2f}% | {idio_stats['pf']:.2f} | {_fmt_pnl(idio_stats['pnl'])} | ${idio_stats['fees']:,.2f} | {idio_stats['avg_hold']:.1f}m |\n"
+        if idio_stats["n"] > 0
+        else ""
+    )
+    md_content = f"""# OKX 永续合约多引擎正交组合策略回测报告（Champion C6 - {period_title}）
 
 > **测试标的**: OKX 永续合约 {len(SYMBOLS)} 大主流与高波币种 (`{sym_labels}`)  
 > **覆盖时间**: **{date_range_str}**  
-> **执行与成本模型**: **绝对零未来函数**。信号在第 $i$ 根 K 线收盘产生，次根开盘执行；{exec_desc}。  
-{regime_line}{exit_arch_line}{enh_line}> **风控与定仓**: 单边 `SWING` 采用止损 `{stop_desc}` + 等风险 1.5% 定仓（单笔保证金上限 `{margin_cap_str}`）；震荡期严格隔离独立风控，单笔保证金 ≤ 权益 `{chop_margin_ratio*100:.1f}%`（上限 `${chop_max_margin_cap:,.0f}`）、低杠杆 `{chop_leverage:.0f}x`，趋势恢复立即清仓让位。
+> **执行与成本模型**: **绝对零未来函数**。信号在第 $i$ 根 K 线收盘产生，次根开盘执行；{exec_desc}；全引擎接入真实历史资金费率序列结算。  
+{regime_line}{exit_arch_line}{enh_line}> **风控与定仓**: 单边 `SWING` 采用止损 `{stop_desc}` + 等风险 1.5% 定仓（单笔保证金上限 `{margin_cap_str}`）；震荡期严格隔离独立风控，单笔保证金采用 {chop_cap_prose}、低杠杆 `{chop_leverage:.0f}x`，趋势恢复立即清仓让位。
 
 ---
 
@@ -2171,8 +2519,9 @@ def generate_outputs(
 
 | 策略引擎 | 适用行情 | 交易笔数 | 胜率 | 盈亏比 (PF) | 净损益 (Net PnL) | 手续费 | 平均持仓 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **现有单边波段 (`SWING`)** | 4H+BTC+60%广度单边共振 | {sw_stats['n']} 笔 | {sw_stats['wr']:.2f}% | {sw_stats['pf']:.2f} | **{_fmt_pnl(sw_stats['pnl'])}** | ${sw_stats['fees']:,.2f} | {sw_stats['avg_hold']:.1f}m |
-| **震荡空窗合计 (`CHOP`)** | `regime_dir==0` 非单边窗口 | {ch_stats['n']} 笔 | {ch_stats['wr']:.2f}% | {ch_stats['pf']:.2f} | **{_fmt_pnl(ch_stats['pnl'])}** | ${ch_stats['fees']:,.2f} | {ch_stats['avg_hold']:.1f}m |
+| **趋势波段合计 (`SWING + IDIO`)** | 全市场共振 + BTC独走 + 个币放量突破 | {sw_stats['n']} 笔 | {sw_stats['wr']:.2f}% | {sw_stats['pf']:.2f} | **{_fmt_pnl(sw_stats['pnl'])}** | ${sw_stats['fees']:,.2f} | {sw_stats['avg_hold']:.1f}m |
+| ↳ **主趋势与BTC独走 (`SWING`)** | 4H+BTC+60%广度共振（含4h确认）及BTC独走 | {sw_core_stats['n']} 笔 | {sw_core_stats['wr']:.2f}% | {sw_core_stats['pf']:.2f} | {_fmt_pnl(sw_core_stats['pnl'])} | ${sw_core_stats['fees']:,.2f} | {sw_core_stats['avg_hold']:.1f}m |
+{idio_row_md}| **震荡空窗合计 (`CHOP`)** | `regime_dir==0` 非单边窗口 | {ch_stats['n']} 笔 | {ch_stats['wr']:.2f}% | {ch_stats['pf']:.2f} | **{_fmt_pnl(ch_stats['pnl'])}** | ${ch_stats['fees']:,.2f} | {ch_stats['avg_hold']:.1f}m |
 | ↳ **局部均值回归 (`CHOP_MR`)** | `er4h < 0.18` 且 BTC 非单边 | {mr_stats['n']} 笔 | {mr_stats['wr']:.2f}% | {mr_stats['pf']:.2f} | {_fmt_pnl(mr_stats['pnl'])} | ${mr_stats['fees']:,.2f} | {mr_stats['avg_hold']:.1f}m |
 | ↳ **资金费率逆向Carry (`CHOP_B3`)** | 正费率拥挤衰竭 (`er4h<0.25`) | {b3_stats['n']} 笔 | {b3_stats['wr']:.2f}% | {b3_stats['pf']:.2f} | {_fmt_pnl(b3_stats['pnl'])} | ${b3_stats['fees']:,.2f} | {b3_stats['avg_hold']:.1f}m |
 | **组合合计 (Total Portfolio)** | 全市场全天候轮动 | **{total_trades} 笔** | **{win_rate:.2f}%** | **{profit_factor:.2f}** | **{_fmt_pnl(total_net_pnl)}** | **${total_fees_paid:,.2f}** | **{avg_hold_mins:.1f}m** |
@@ -2222,8 +2571,8 @@ def generate_outputs(
             sw = st[st["net_pnl"] > 0]
             swr = len(sw) / len(st) * 100.0
             spnl = float(st["net_pnl"].sum())
-            ssw = float(st[st["mode"] == "SWING"]["net_pnl"].sum())
-            sch = float(st[st["mode"] != "SWING"]["net_pnl"].sum())
+            ssw = float(st[st["mode"].isin(["SWING", "IDIO_SWING"])]["net_pnl"].sum())
+            sch = float(st[st["mode"].isin(["CHOP_MR", "CHOP_B3"])]["net_pnl"].sum())
             md_content += f"| `{sym}` | {len(st)} | {len(sw)} | {swr:.1f}% | **{_fmt_pnl(spnl)}** | {_fmt_pnl(ssw)} | {_fmt_pnl(sch)} | +${st['net_pnl'].max():.2f} | -${abs(st['net_pnl'].min()):.2f} |\n"
 
     md_content += f"""
@@ -2301,19 +2650,44 @@ if __name__ == "__main__":
     parser.add_argument("--no-chop-mr", dest="enable_chop_mr", action="store_false", help="Disable regime-isolated local mean reversion engine")
     parser.add_argument("--no-chop-b3", dest="enable_chop_b3", action="store_false", help="Disable funding-rate extremes carry engine (B3)")
     parser.set_defaults(enable_chop_mr=True, enable_chop_b3=True)
-    parser.add_argument("--signal-ranking", choices=["none", "causal_roe", "causal_roe_er", "er4h", "multi"], default="causal_roe", help="Cross-sectional SWING signal ranking mode (default: causal_roe)")
+    parser.add_argument("--signal-ranking", choices=["none", "causal_roe", "causal_roe_er", "er4h", "rs_er", "multi"], default="rs_er", help="Cross-sectional SWING signal ranking mode (default: rs_er)")
     parser.add_argument("--chop-margin-ratio", type=float, default=0.05, help="Chop engine max margin fraction per slot (default: 0.05)")
-    parser.add_argument("--chop-max-margin-cap", type=float, default=800.0, help="Chop engine margin hard cap per slot (default: 800)")
+    parser.add_argument("--chop-max-margin-cap", type=float, default=0.0, help="Chop engine margin hard cap per slot (<=0=pure equity ratio, default: 0.0)")
     parser.add_argument("--chop-leverage", type=float, default=3.0, help="Chop engine leverage (default: 3.0)")
+    parser.add_argument("--const-swing-funding", dest="real_funding_all", action="store_false", help="Use constant --funding-rate for SWING/CHOP_MR instead of historical CSV funding")
+    parser.add_argument("--min-regime-age-bars", type=int, default=48, help="Minimum 5m bars in 4H regime before SWING entry unless exempt (default: 48 = 4h)")
+    parser.add_argument("--fresh-regime-scale", type=float, default=0.0, help="Risk multiplier during <min-regime-age-bars (0=block, default: 0.0)")
+    parser.add_argument("--no-slot-recycle", dest="recycle_tp1_slots", action="store_false", help="Disable TP1 zero-risk protected slot recycling")
+    parser.add_argument("--no-btc-deprioritize", dest="deprioritize_btc_broad", action="store_false", help="Do not deprioritize BTC in broad market waves")
+    parser.add_argument("--no-btc-solo", dest="btc_solo_trend", action="store_false", help="Disable Solo-BTC 4H trend breadth exemption")
+    parser.add_argument("--no-idio-swing", dest="enable_idio_swing", action="store_false", help="Disable idiosyncratic volume-confirmed altcoin breakout engine")
+    parser.add_argument("--c5-baseline", action="store_true", help="Run previous C5 baseline configuration for comparison")
+    parser.set_defaults(
+        real_funding_all=True,
+        recycle_tp1_slots=True,
+        deprioritize_btc_broad=True,
+        btc_solo_trend=True,
+        enable_idio_swing=True,
+    )
     parser.add_argument("--isolate-swing-equity", action="store_true", help="Size SWING off SWING-only equity to guarantee zero compounding drift")
     args = parser.parse_args()
+    if args.c5_baseline:
+        args.real_funding_all = False
+        args.signal_ranking = "causal_roe"
+        args.chop_max_margin_cap = 800.0
+        args.min_regime_age_bars = 0
+        args.recycle_tp1_slots = False
+        args.deprioritize_btc_broad = False
+        args.btc_solo_trend = False
+        args.enable_idio_swing = False
     range_desc = f"{args.start_date or 'start'}..{args.end_date or 'end'}" if (args.start_date or args.end_date) else args.period
-    print(f"Starting OKX Multi-Engine Simulation: range={range_desc}, chop_mr={args.enable_chop_mr}, chop_b3={args.enable_chop_b3}, ranking={args.signal_ranking}...")
+    print(f"Starting OKX Multi-Engine Simulation (Champion C6={not args.c5_baseline}): range={range_desc}, chop_mr={args.enable_chop_mr}, chop_b3={args.enable_chop_b3}, ranking={args.signal_ranking}...")
     generate_outputs(
         period=args.period,
         execution=args.execution,
         exit_execution=args.exit_execution,
         funding_rate=args.funding_rate,
+        real_funding_all=args.real_funding_all,
         maintenance_margin_rate=args.maintenance_margin_rate,
         regime_filter=args.regime_filter,
         cooldown_bars=args.cooldown_bars,
@@ -2359,8 +2733,14 @@ if __name__ == "__main__":
         enable_chop_b3=args.enable_chop_b3,
         signal_ranking=args.signal_ranking,
         chop_margin_ratio=args.chop_margin_ratio,
-        chop_max_margin_cap=args.chop_max_margin_cap,
+        chop_max_margin_cap=args.chop_max_margin_cap if args.chop_max_margin_cap > 0 else None,
         chop_leverage=args.chop_leverage,
+        min_regime_age_bars=args.min_regime_age_bars,
+        fresh_regime_scale=args.fresh_regime_scale,
+        recycle_tp1_slots=args.recycle_tp1_slots,
+        deprioritize_btc_broad=args.deprioritize_btc_broad,
+        btc_solo_trend=args.btc_solo_trend,
+        enable_idio_swing=args.enable_idio_swing,
         isolate_swing_equity=args.isolate_swing_equity,
         start_date=args.start_date,
         end_date=args.end_date,

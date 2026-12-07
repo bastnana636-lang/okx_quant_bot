@@ -96,9 +96,31 @@ class MeanReversionSettings(BaseModel):
     chop_mr_min_stop_pct: Decimal = Field(default=Decimal("0.015"), gt=0, lt=1)
     chop_mr_max_stop_pct: Decimal = Field(default=Decimal("0.08"), gt=0, lt=1)
     chop_mr_margin_ratio: Decimal = Field(default=Decimal("0.05"), gt=0, le=1)
-    chop_mr_max_margin_cap: Decimal = Field(default=Decimal("800"), gt=0)
+    chop_mr_max_margin_cap: Optional[Decimal] = Field(default=Decimal("800"), gt=0)
     chop_mr_leverage: int = Field(default=3, ge=1, le=20)
     chop_mr_time_limit: int = Field(default=28800, ge=300)
+
+    # Champion C6 extensions (defaults preserve backward compatibility; enabled in conf/controllers/*.yml)
+    min_regime_age_hours: Decimal = Field(default=Decimal("0"), ge=0)
+    fresh_regime_breadth_exempt: Decimal = Field(default=Decimal("0.85"), ge=0, le=1)
+    recycle_tp1_slots: bool = False
+    max_total_swing_positions: int = Field(default=6, ge=1, le=20)
+    deprioritize_btc_broad: bool = False
+    btc_solo_trend: bool = False
+    solo_min_er4h: Decimal = Field(default=Decimal("0.32"), ge=0, le=1)
+    solo_risk_scale: Decimal = Field(default=Decimal("0.75"), gt=0, le=1)
+    enable_idio_swing: bool = False
+    idio_er_min: Decimal = Field(default=Decimal("0.38"), ge=0, le=1)
+    idio_rs12_min: Decimal = Field(default=Decimal("0.020"), ge=0, lt=1)
+    idio_rvol_min: Decimal = Field(default=Decimal("1.25"), gt=0)
+    idio_risk_frac: Decimal = Field(default=Decimal("0.0075"), gt=0, lt=1)
+
+    @field_validator("chop_mr_max_margin_cap", mode="before")
+    @classmethod
+    def _validate_chop_max_margin_cap(cls, value):
+        if value is None or value == "" or value == "null" or value == "None":
+            return None
+        return value
 
     # Funding-rate extremes carry / exhaustion engine (B3: orthogonal single-leg chop short)
     chop_funding_enabled: bool = False
