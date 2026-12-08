@@ -18,7 +18,7 @@ logger_override_whitelist:
 - hummingbot.strategy.cross_exchange_market_making
 - conf
 
-log_file_path: logs
+log_file_path: /Users/Files/Vibe-Coding/quant_okx_trader/logs
 
 kill_switch_mode: {}
 
@@ -112,7 +112,7 @@ gateway:
 anonymized_metrics_mode:
   anonymized_metrics_interval_min: 15.0
 
-# A source for rate oracle
+# A source for rate oracle, currently okx_perpetual
 rate_oracle_source:
   name: okx_perpetual
 

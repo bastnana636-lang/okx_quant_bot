@@ -1,6 +1,9 @@
+import asyncio
 import io
 import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import typer
@@ -111,6 +114,70 @@ class LoginFirstRunTest(unittest.TestCase):
             pw.unlock_keystore("pw")
             store.assert_called_once()
             security.login.assert_called_once()
+
+
+class SecurityDecryptUnknownConnectorTest(unittest.TestCase):
+    """Pruned connector configs (e.g. legacy okx.yml) must be skipped instead of crashing login."""
+
+    def setUp(self) -> None:
+        from hummingbot.client.config import config_crypt, config_helpers, security
+
+        self._tmpdir = TemporaryDirectory()
+        self._orig_pw_path = config_crypt.PASSWORD_VERIFICATION_PATH
+        self._orig_sec_pw_path = security.PASSWORD_VERIFICATION_PATH
+        self._orig_conn_dir = config_helpers.CONNECTORS_CONF_DIR_PATH
+
+        conf_dir = Path(self._tmpdir.name) / "conf"
+        conn_dir = conf_dir / "connectors"
+        conn_dir.mkdir(parents=True, exist_ok=True)
+        config_crypt.PASSWORD_VERIFICATION_PATH = conf_dir / ".password_verification"
+        security.PASSWORD_VERIFICATION_PATH = config_crypt.PASSWORD_VERIFICATION_PATH
+        config_helpers.CONNECTORS_CONF_DIR_PATH = conn_dir
+        self._conn_dir = conn_dir
+
+    def tearDown(self) -> None:
+        from hummingbot.client.config import config_crypt, config_helpers, security
+        from hummingbot.client.config.security import Security
+        from hummingbot.client.settings import AllConnectorSettings
+
+        config_crypt.PASSWORD_VERIFICATION_PATH = self._orig_pw_path
+        security.PASSWORD_VERIFICATION_PATH = self._orig_sec_pw_path
+        config_helpers.CONNECTORS_CONF_DIR_PATH = self._orig_conn_dir
+        Security.secrets_manager = None
+        Security._secure_configs = {}
+        Security._decryption_done = asyncio.Event()
+        AllConnectorSettings.reset_connector_config_keys("okx_perpetual")
+        self._tmpdir.cleanup()
+
+    def test_login_skips_unknown_connector_yml(self):
+        from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger, store_password_verification
+        from hummingbot.client.config.config_helpers import (
+            ClientConfigAdapter,
+            get_connector_config_yml_path,
+            save_to_yml,
+        )
+        from hummingbot.client.config.security import Security
+        from hummingbot.client.settings import AllConnectorSettings
+
+        secrets_manager = ETHKeyFileSecretManger("test-pw")
+        store_password_verification(secrets_manager)
+        Security.secrets_manager = secrets_manager
+
+        # Valid connector config alongside a legacy/pruned connector config (e.g., okx.yml).
+        AllConnectorSettings.reset_connector_config_keys("okx_perpetual")
+        okx_perp_cfg = ClientConfigAdapter(AllConnectorSettings.get_connector_config_keys("okx_perpetual"))
+        okx_perp_cfg.okx_perpetual_api_key = "k1"
+        okx_perp_cfg.okx_perpetual_secret_key = "s1"
+        okx_perp_cfg.okx_perpetual_passphrase = "p1"
+        save_to_yml(get_connector_config_yml_path("okx_perpetual"), okx_perp_cfg)
+
+        (self._conn_dir / "okx.yml").write_text("connector: okx\n", encoding="utf-8")
+
+        Security.secrets_manager = None
+        self.assertTrue(Security.login(secrets_manager))
+        self.assertTrue(Security.is_decryption_done())
+        self.assertIsNone(Security.decrypted_value("okx"))
+        self.assertEqual(Security.api_keys("okx_perpetual")["okx_perpetual_api_key"], "k1")
 
 
 if __name__ == "__main__":

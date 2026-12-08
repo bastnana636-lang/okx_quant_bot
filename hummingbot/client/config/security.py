@@ -18,6 +18,7 @@ from hummingbot.client.config.config_helpers import (
 
 # from hummingbot.core.utils.async_call_scheduler import AsyncCallScheduler
 # from hummingbot.core.utils.async_utils import safe_ensure_future
+from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.logger import HummingbotLogger
 
 
@@ -70,6 +71,9 @@ class Security:
     @classmethod
     def decrypt_connector_config(cls, file_path: Path):
         connector_name = connector_name_from_file(file_path)
+        if connector_name not in AllConnectorSettings.get_connector_settings():
+            cls.logger().warning(f"Skipping config for unknown connector '{connector_name}' ({file_path.name}).")
+            return
         connector_config = load_connector_config_map_from_file(file_path)
         cls._secure_configs[connector_name] = connector_config
         update_connector_hb_config(connector_config)
