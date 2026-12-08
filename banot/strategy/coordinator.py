@@ -23,10 +23,13 @@ from controllers.market_making.human_swing import (
     chop_funding_snapshot,
     chop_mr_notional,
     chop_mr_snapshot,
+    compute_btc_1d_bull,
     compute_btc_4h_state,
     compute_corr_btc_7d,
     compute_live_dd_risk_mult,
     compute_market_breadth,
+    core_trend_notional,
+    core_trend_snapshot,
     human_swing_notional,
     human_swing_snapshot,
 )
@@ -63,6 +66,8 @@ def required_candles_configs(pairs: Sequence[PairConfig]) -> List[CandlesConfig]
             if (cfg.require_btc_4h or cfg.chop_mr_enabled or cfg.chop_funding_enabled) and cfg.trading_pair != "BTC-USDT":
                 _add(cfg.connector_name, "BTC-USDT", "1h", 180)
                 _add(cfg.connector_name, "BTC-USDT", "4h", 72)
+            if cfg.counter_macro_long_scale < Decimal("1") or cfg.counter_macro_short_scale < Decimal("1"):
+                _add(cfg.connector_name, "BTC-USDT", "1d_utc", 80)
         else:
             _add(cfg.connector_name, cfg.trading_pair, cfg.candles_interval, cfg.candle_records)
 
@@ -77,6 +82,7 @@ class PairController:
         self.snapshot: Any = None
         self.chop_snapshot: Any = None
         self.chop_funding_snapshot: Any = None
+        self.core_snapshot: Any = None
         self.last_entry_candle: Optional[float] = None
         self.cooldown_until: float = 0.0
         self.halted: bool = False
@@ -86,6 +92,7 @@ class PairController:
             "signal": 0,
             "chop_mr_signal": 0,
             "chop_funding_signal": 0,
+            "core_trend_signal": 0,
             "reason": "waiting_for_data",
         }
 
@@ -97,7 +104,12 @@ class PairController:
             or pos.close_type in (CloseType.STOP_LOSS, CloseType.TAKE_PROFIT, CloseType.TIME_LIMIT, CloseType.TRAILING_STOP)
         )
         if is_filled_or_pos:
-            cd = self.config.stop_loss_cooldown_time if pos.close_type == CloseType.STOP_LOSS else self.config.cooldown_time
+            if pos.spec.mode == "CORE_TREND":
+                cd = max(int(self.config.cooldown_time), 14400)
+            elif pos.close_type == CloseType.STOP_LOSS:
+                cd = self.config.stop_loss_cooldown_time
+            else:
+                cd = self.config.cooldown_time
             self.cooldown_until = max(self.cooldown_until, pos.closed_at + float(cd))
 
     def format_status_line(self) -> str:
@@ -145,7 +157,7 @@ class StrategyCoordinator:
         by_pair: Dict[str, Dict[str, np.ndarray]] = {}
         sig_parts = []
         for (pair, interval), ser in sorted(self.market_data.candles.series.items()):
-            if interval not in ("1h", "4h"):
+            if interval not in ("1h", "4h", "1d_utc", "1d"):
                 continue
             arr = ser.as_array(cols=5)
             last_ts = float(arr[-1, 0]) if len(arr) > 0 else 0.0
@@ -168,6 +180,15 @@ class StrategyCoordinator:
             except ValueError:
                 btc_state = None
         btc_4h = (btc_state[0], btc_state[1]) if (require_btc_4h and btc_state is not None) else None
+        btc_1d_bull = True
+        btc_1d_arr = by_pair.get("BTC-USDT", {}).get("1d_utc")
+        if btc_1d_arr is None:
+            btc_1d_arr = by_pair.get("BTC-USDT", {}).get("1d")
+        if btc_1d_arr is not None:
+            try:
+                btc_1d_bull = compute_btc_1d_bull(btc_1d_arr, now)
+            except ValueError:
+                btc_1d_bull = True
         breadth = compute_market_breadth(peer_arrays, now)
 
         btc_1h = by_pair.get("BTC-USDT", {}).get("1h")
@@ -182,6 +203,7 @@ class StrategyCoordinator:
             "key": cache_key,
             "btc_4h": btc_4h,
             "btc_state": btc_state,
+            "btc_1d_bull": btc_1d_bull,
             "breadth": breadth,
             "pair_corrs": pair_corrs,
         }
@@ -286,11 +308,13 @@ class StrategyCoordinator:
         ctrl.snapshot = None
         ctrl.chop_snapshot = None
         ctrl.chop_funding_snapshot = None
+        ctrl.core_snapshot = None
         ctrl.processed_data = {
             "strategy": cfg.signal_mode,
             "signal": 0,
             "chop_mr_signal": 0,
             "chop_funding_signal": 0,
+            "core_trend_signal": 0,
             "reason": "waiting_for_data",
         }
         try:
@@ -324,6 +348,9 @@ class StrategyCoordinator:
                         if v24 > 0:
                             rvol_1h = v1 / v24
 
+                cache = self.market_data.regime_cache
+                shared_btc_1d_bull = cache.get("btc_1d_bull") if isinstance(cache, dict) else None
+
                 snap = human_swing_snapshot(
                     c5,
                     c15,
@@ -335,6 +362,7 @@ class StrategyCoordinator:
                     btc_candles_4h=btc4h if (cfg.require_btc_4h or cfg.min_regime_age_hours > 0) else None,
                     peer_feeds=None,
                     precomputed_btc_4h=shared_btc_4h,
+                    precomputed_btc_1d_bull=shared_btc_1d_bull,
                     precomputed_breadth=shared_breadth,
                     is_btc=(cfg.trading_pair == "BTC-USDT"),
                     rvol_1h=rvol_1h,
@@ -347,9 +375,11 @@ class StrategyCoordinator:
                 elif cfg.trading_pair in self.market_data.xsec_scores and self.market_data.xsec_scores[cfg.trading_pair][0] < float(snap.candle_timestamp):
                     self.market_data.xsec_scores.pop(cfg.trading_pair, None)
 
-                # Feed live 1h ATR into OKXPositionManager for Chandelier trailing
+                # Feed live 1h and 4h ATR into OKXPositionManager for Chandelier trailing
                 if snap.atr1h > s_decimal_0:
                     self.pm.live_atr1h[cfg.trading_pair] = snap.atr1h
+                if snap.atr4h > s_decimal_0:
+                    self.pm.live_atr4h[cfg.trading_pair] = snap.atr4h
 
                 ctrl.processed_data.update(
                     {
@@ -358,16 +388,40 @@ class StrategyCoordinator:
                         "rsi9": snap.rsi9,
                         "atr": snap.atr15,
                         "atr1h": snap.atr1h,
+                        "atr4h": snap.atr4h,
                         "stop_pct": snap.stop_pct,
                         "er4h": snap.er4h,
                         "regime_dir": snap.regime_dir,
+                        "btc_1d_bull": shared_btc_1d_bull,
                         "candle_timestamp": snap.candle_timestamp,
                         "reason": snap.reason,
                     }
                 )
 
-                cache = self.market_data.regime_cache
                 shared_btc_state = cache.get("btc_state") if isinstance(cache, dict) else None
+                if cfg.enable_core_trend and snap.signal == 0:
+                    try:
+                        core_snap = core_trend_snapshot(
+                            c4h,
+                            now,
+                            mid,
+                            cfg,
+                            btc_candles_4h=btc4h,
+                            precomputed_btc_4h=shared_btc_4h,
+                            precomputed_btc_1d_bull=shared_btc_1d_bull,
+                        )
+                        ctrl.core_snapshot = core_snap
+                        if core_snap.atr4h > s_decimal_0:
+                            self.pm.live_atr4h[cfg.trading_pair] = core_snap.atr4h
+                        ctrl.processed_data.update(
+                            {
+                                "core_trend_signal": core_snap.signal,
+                                "core_trend_reason": core_snap.reason,
+                                "reason": core_snap.reason if core_snap.signal else ctrl.processed_data["reason"],
+                            }
+                        )
+                    except ValueError as core_err:
+                        ctrl.processed_data["core_trend_reason"] = str(core_err)
                 if cfg.chop_mr_enabled and snap.signal == 0 and snap.regime_dir == 0:
                     try:
                         mr_snap = chop_mr_snapshot(
@@ -498,7 +552,11 @@ class StrategyCoordinator:
                 else (
                     ctrl.processed_data.get("chop_mr_signal", 0)
                     if pos.spec.mode == "CHOP_MR"
-                    else ctrl.processed_data.get("signal", 0)
+                    else (
+                        ctrl.processed_data.get("core_trend_signal", 0)
+                        if pos.spec.mode == "CORE_TREND"
+                        else ctrl.processed_data.get("signal", 0)
+                    )
                 )
             )
             if expected != side_int:
@@ -507,10 +565,14 @@ class StrategyCoordinator:
         return False
 
     def _active_candle_ts(self, ctrl: PairController) -> Optional[float]:
+        if ctrl.snapshot is not None and getattr(ctrl.snapshot, "signal", 0):
+            return ctrl.snapshot.candle_timestamp
         if ctrl.chop_snapshot is not None and ctrl.chop_snapshot.signal:
             return ctrl.chop_snapshot.candle_timestamp
         if ctrl.chop_funding_snapshot is not None and ctrl.chop_funding_snapshot.signal:
             return ctrl.chop_funding_snapshot.candle_timestamp
+        if ctrl.core_snapshot is not None and ctrl.core_snapshot.signal:
+            return ctrl.core_snapshot.candle_timestamp
         if ctrl.snapshot is not None:
             return ctrl.snapshot.candle_timestamp
         return None
@@ -570,7 +632,15 @@ class StrategyCoordinator:
             and ctrl.chop_funding_snapshot is not None
             and bool(ctrl.chop_funding_snapshot.signal)
         )
-        if not swing_sig and not use_chop_mr and not use_chop_b3:
+        use_core_trend = (
+            swing_sig == 0
+            and not use_chop_mr
+            and not use_chop_b3
+            and cfg.enable_core_trend
+            and ctrl.core_snapshot is not None
+            and bool(ctrl.core_snapshot.signal)
+        )
+        if not swing_sig and not use_chop_mr and not use_chop_b3 and not use_core_trend:
             return
         if not self._can_enter(ctrl, now):
             return
@@ -578,33 +648,60 @@ class StrategyCoordinator:
         is_buy = (
             (swing_sig == 1)
             if swing_sig
-            else ((ctrl.chop_snapshot.signal == 1) if use_chop_mr else (ctrl.chop_funding_snapshot.signal == 1))
+            else (
+                (ctrl.chop_snapshot.signal == 1)
+                if use_chop_mr
+                else (
+                    (ctrl.chop_funding_snapshot.signal == 1)
+                    if use_chop_b3
+                    else (ctrl.core_snapshot.signal == 1)
+                )
+            )
         )
         if not is_buy and cfg.long_only:
             return
 
-        # Global concurrent position limit + C6 TP1 slot recycling
+        # Global concurrent position limits (CORE_TREND runs in its own isolated slot pool)
+        core_open_pairs = {
+            p.trading_pair
+            for p in self.pm.active_positions.values()
+            if p.spec.mode == "CORE_TREND" and p.trading_pair != cfg.trading_pair
+        }
         open_pairs = {p.trading_pair for p in self.okx.account_positions.values() if p.amount != s_decimal_0}
         open_pairs |= {o.trading_pair for o in self.okx.in_flight_orders.values() if not o.is_done}
         open_pairs |= set(self.pm.active_positions.keys())
-        other_open = open_pairs - {cfg.trading_pair}
+        other_open = (open_pairs - {cfg.trading_pair}) - core_open_pairs
 
-        if cfg.recycle_tp1_slots:
-            if len(other_open) >= cfg.max_total_swing_positions:
-                ctrl.processed_data["reason"] = "max_total_swing_positions"
+        if use_core_trend:
+            if len(core_open_pairs) >= cfg.core_trend_max_pos:
+                ctrl.processed_data["reason"] = "max_core_trend_positions"
                 return
-            unprot_other = set()
-            for op_pair in other_open:
-                managed = self.pm.get_active(op_pair)
-                if managed is not None and managed.is_tp1_protected:
-                    continue
-                unprot_other.add(op_pair)
-            if len(unprot_other) >= cfg.max_positions:
+        else:
+            if swing_sig and getattr(ctrl.snapshot, "mode", "SWING") == "IDIO_SWING":
+                idio_open = sum(
+                    1
+                    for p in self.pm.active_positions.values()
+                    if p.spec.mode == "IDIO_SWING" and p.trading_pair != cfg.trading_pair
+                )
+                if idio_open >= cfg.idio_max_positions:
+                    ctrl.processed_data["reason"] = "max_idio_positions"
+                    return
+            if cfg.recycle_tp1_slots:
+                if len(other_open) >= cfg.max_total_swing_positions:
+                    ctrl.processed_data["reason"] = "max_total_swing_positions"
+                    return
+                unprot_other = set()
+                for op_pair in other_open:
+                    managed = self.pm.get_active(op_pair)
+                    if managed is not None and managed.is_tp1_protected:
+                        continue
+                    unprot_other.add(op_pair)
+                if len(unprot_other) >= cfg.max_positions:
+                    ctrl.processed_data["reason"] = "max_concurrent_positions"
+                    return
+            elif len(other_open) >= cfg.max_positions:
                 ctrl.processed_data["reason"] = "max_concurrent_positions"
                 return
-        elif len(other_open) >= cfg.max_positions:
-            ctrl.processed_data["reason"] = "max_concurrent_positions"
-            return
 
         # P1c: Deprioritize BTC in broad market resonance when altcoin candidates compete
         if (
@@ -689,6 +786,40 @@ class StrategyCoordinator:
                     "chop_funding_rate": ctrl.chop_funding_snapshot.funding_rate,
                     "chop_funding_z": ctrl.chop_funding_snapshot.funding_z,
                 }
+            elif use_core_trend:
+                csnap = ctrl.core_snapshot
+                stop_pct = csnap.stop_pct
+                dd_mult = self._dd_risk_mult(cfg, now)
+                eff_core_risk = csnap.eff_risk_frac * dd_mult
+                notional = core_trend_notional(
+                    cap=cfg.total_amount_quote,
+                    equity=effective_equity,
+                    core_leverage=cfg.core_trend_leverage,
+                    eff_risk_frac=eff_core_risk,
+                    stop_pct=stop_pct,
+                )
+                chand4_delta = Decimal(f"{((cfg.core_trend_atr_mult * csnap.atr4h) / price):.6f}")
+                mode = "CORE_TREND"
+                level_id = "core_trend_buy" if is_buy else "core_trend_sell"
+                candle_ts = csnap.candle_timestamp
+                exit_plan = TripleBarrierConfig(
+                    take_profit=csnap.take_profit_pct,
+                    stop_loss=stop_pct,
+                    time_limit=cfg.core_trend_time_limit,
+                    trailing_stop=TrailingStop(activation_price=Decimal("-1"), trailing_delta=chand4_delta),
+                    chandelier_atr4h_mult=cfg.core_trend_atr_mult,
+                    use_gross_pnl_triggers=True,
+                    open_order_type=OrderType.LIMIT_MAKER,
+                    take_profit_order_type=OrderType.LIMIT,
+                    stop_loss_order_type=OrderType.MARKET,
+                    time_limit_order_type=OrderType.MARKET,
+                )
+                reason_tag = "core_trend_entry_submitted"
+                extra = {
+                    "core_trend_atr4h": csnap.atr4h,
+                    "dd_risk_mult": dd_mult,
+                    "eff_risk_frac": eff_core_risk,
+                }
             else:
                 snap = ctrl.snapshot
                 stop_pct = snap.stop_pct
@@ -711,13 +842,14 @@ class StrategyCoordinator:
                 if capped_risk is None:
                     ctrl.processed_data["reason"] = "corr_risk_budget_exhausted"
                     return
+                eff_margin_ratio = min(cfg.margin_ratio, Decimal("0.12")) if snap.mode == "IDIO_SWING" else cfg.margin_ratio
                 notional = human_swing_notional(
                     cap=cfg.total_amount_quote,
                     equity=effective_equity,
                     leverage=cfg.leverage,
                     eff_risk_frac=capped_risk,
                     stop_pct=stop_pct,
-                    margin_ratio=cfg.margin_ratio,
+                    margin_ratio=eff_margin_ratio,
                     max_margin_cap=cfg.max_margin_cap,
                 )
                 soft_be_trig = cfg.soft_be_trig_pct if cfg.soft_be_trig_pct > s_decimal_0 else None
@@ -730,6 +862,9 @@ class StrategyCoordinator:
                 tp1_tp = cfg.tp1_pct if (cfg.tp1_frac > s_decimal_0 and cfg.tp1_pct > s_decimal_0) else None
                 tp1_close = cfg.tp1_frac if tp1_tp is not None else None
                 tp1_be_lock = cfg.tp1_be_lock_pct if tp1_tp is not None else None
+                tp2_tp = cfg.tp2_pct if (cfg.tp2_frac > s_decimal_0 and cfg.tp2_pct > s_decimal_0) else None
+                tp2_close = cfg.tp2_frac if tp2_tp is not None else None
+                tp2_be_lock = cfg.tp2_lock_pct if tp2_tp is not None else None
 
                 if cfg.swing_trail_mode == "chand_1h_live":
                     atr1h_entry = snap.atr1h if snap.atr1h > s_decimal_0 else (snap.atr15 * Decimal("2"))
@@ -743,7 +878,7 @@ class StrategyCoordinator:
                     trailing = TrailingStop(activation_price=snap.trail_trig, trailing_delta=snap.trail_pb)
                     chand_mult = None
                     arm_on_tp1 = False
-                    use_gross = bool(soft_be_trig is not None or tp1_tp is not None)
+                    use_gross = bool(soft_be_trig is not None or tp1_tp is not None or tp2_tp is not None)
 
                 mode = snap.mode
                 level_id = "buy_0" if is_buy else "sell_0"
@@ -763,6 +898,10 @@ class StrategyCoordinator:
                     tp1_close_pct=tp1_close,
                     tp1_order_type=OrderType.LIMIT,
                     tp1_be_stop_loss_pct=tp1_be_lock,
+                    tp2_take_profit=tp2_tp,
+                    tp2_close_pct=tp2_close,
+                    tp2_order_type=OrderType.LIMIT,
+                    tp2_be_stop_loss_pct=tp2_be_lock,
                     trailing_arm_on_tp1=arm_on_tp1,
                     trailing_floor_pct=cfg.trail_floor_pct,
                     chandelier_atr1h_mult=chand_mult,
@@ -772,6 +911,8 @@ class StrategyCoordinator:
                 extra = {
                     "tp1_pct": tp1_tp,
                     "tp1_frac": tp1_close,
+                    "tp2_pct": tp2_tp,
+                    "tp2_frac": tp2_close,
                     "dd_risk_mult": dd_mult,
                     "eff_risk_frac": capped_risk,
                 }
@@ -951,7 +1092,7 @@ class StrategyCoordinator:
                 lines.append(
                     f"  Position[{active.spec.mode}] {active.spec.side.name} {active.status.value} "
                     f"qty={active.remaining_amount} entry={active.entry_price:.4f} "
-                    f"tp1={active.tp1_done} sl_floor={active.effective_sl_floor_pct} upnl={upnl:.2f} USDT"
+                    f"tp1={active.tp1_done} tp2={active.tp2_partial_done} sl_floor={active.effective_sl_floor_pct} upnl={upnl:.2f} USDT"
                 )
         return "\n".join(lines)
 

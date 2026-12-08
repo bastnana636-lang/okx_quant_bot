@@ -1120,6 +1120,9 @@ class PMMSimpleController(ControllerBase):
                 tp1_tp = config.tp1_pct if (config.tp1_frac > 0 and config.tp1_pct > 0) else None
                 tp1_close = config.tp1_frac if tp1_tp is not None else None
                 tp1_be_lock = config.tp1_be_lock_pct if tp1_tp is not None else None
+                tp2_tp = config.tp2_pct if (config.tp2_frac > 0 and config.tp2_pct > 0) else None
+                tp2_close = config.tp2_frac if tp2_tp is not None else None
+                tp2_be_lock = config.tp2_lock_pct if tp2_tp is not None else None
                 if config.swing_trail_mode == "chand_1h_live":
                     atr1h_entry = (
                         self._snapshot.atr1h
@@ -1143,7 +1146,7 @@ class PMMSimpleController(ControllerBase):
                     )
                     chand_mult = None
                     arm_on_tp1 = False
-                    use_gross = bool(soft_be_trig is not None or tp1_tp is not None)
+                    use_gross = bool(soft_be_trig is not None or tp1_tp is not None or tp2_tp is not None)
                 swing_tb_kwargs = {
                     "soft_be_trigger_pct": soft_be_trig,
                     "soft_be_stop_loss_pct": soft_be_lock,
@@ -1151,6 +1154,10 @@ class PMMSimpleController(ControllerBase):
                     "tp1_close_pct": tp1_close,
                     "tp1_order_type": OrderType.LIMIT,
                     "tp1_be_stop_loss_pct": tp1_be_lock,
+                    "tp2_take_profit": tp2_tp,
+                    "tp2_close_pct": tp2_close,
+                    "tp2_order_type": OrderType.LIMIT,
+                    "tp2_be_stop_loss_pct": tp2_be_lock,
                     "trailing_arm_on_tp1": arm_on_tp1,
                     "trailing_floor_pct": config.trail_floor_pct,
                     "chandelier_atr1h_mult": chand_mult,

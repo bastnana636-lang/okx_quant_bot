@@ -108,6 +108,7 @@ CANDLE_INTERVALS = {
     "6h": "6H",
     "12h": "12H",
     "1d": "1D",
+    "1d_utc": "1Dutc",
 }
 
 INTERVAL_SECONDS = {
@@ -122,6 +123,7 @@ INTERVAL_SECONDS = {
     "6h": 21600,
     "12h": 43200,
     "1d": 86400,
+    "1d_utc": 86400,
 }
 
 MAX_CANDLES_PER_REST = 100

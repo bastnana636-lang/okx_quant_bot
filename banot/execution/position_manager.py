@@ -53,8 +53,9 @@ class OKXPositionManager:
         self.active_positions: Dict[str, ManagedPosition] = {}
         self.closed_history: Dict[str, deque[ManagedPosition]] = {}
         self._max_history = max_history_per_pair
-        # Live 1h ATR updated by the strategy coordinator for Chandelier trailing
+        # Live 1h and 4h ATR updated by the strategy coordinator for Chandelier trailing
         self.live_atr1h: Dict[str, Decimal] = {}
+        self.live_atr4h: Dict[str, Decimal] = {}
 
     def get_active(self, trading_pair: str) -> Optional[ManagedPosition]:
         return self.active_positions.get(trading_pair)
@@ -115,6 +116,17 @@ class OKXPositionManager:
             raw = pos.entry_price * (Decimal("1") + tb.tp1_take_profit)
         else:
             raw = pos.entry_price * (Decimal("1") - tb.tp1_take_profit)
+        q = self.okx.quantize_order_price(pos.trading_pair, raw)
+        return q if q > s_decimal_0 else raw
+
+    def _target_tp2_partial_price(self, pos: ManagedPosition) -> Optional[Decimal]:
+        tb = pos.spec.exit_plan
+        if tb.tp2_take_profit is None or pos.entry_price <= s_decimal_0:
+            return None
+        if pos.spec.side == TradeType.BUY:
+            raw = pos.entry_price * (Decimal("1") + tb.tp2_take_profit)
+        else:
+            raw = pos.entry_price * (Decimal("1") - tb.tp2_take_profit)
         q = self.okx.quantize_order_price(pos.trading_pair, raw)
         return q if q > s_decimal_0 else raw
 
@@ -287,6 +299,26 @@ class OKXPositionManager:
             pos.tp1_order = None
             self._persist(pos)
 
+        if pos.tp2_partial_order is not None and pos.tp2_partial_order.is_done:
+            ord_ = pos.tp2_partial_order
+            self._archive_order(pos, ord_, is_open=False)
+            if ord_.executed_amount_base > s_decimal_0:
+                pos.tp2_partial_orders.append(ord_)
+            if ord_.is_filled:
+                pos.tp2_partial_done = True
+                self._apply_tp2_be_lock(pos)
+                logger.info(
+                    "[%s] TP2 partial filled (qty=%s avg=%s); raised SL floor to %s",
+                    pos.trading_pair,
+                    ord_.executed_amount_base,
+                    ord_.average_executed_price,
+                    pos.effective_sl_floor_pct,
+                )
+            elif ord_.is_failure:
+                pos.failed_orders.append(ord_)
+            pos.tp2_partial_order = None
+            self._persist(pos)
+
         if pos.tp2_order is not None and pos.tp2_order.is_done:
             ord_ = pos.tp2_order
             self._archive_order(pos, ord_, is_open=False)
@@ -368,7 +400,12 @@ class OKXPositionManager:
         if pos.status != PositionStatus.ACTIVE:
             return
 
-        # 3. Manage resting TP2 / take-profit order (keeps quantity synced to remaining - resting TP1)
+        # 2b. Manage resting C7 intermediate TP2 partial limit order (if configured)
+        await self._control_tp2_partial(pos)
+        if pos.status != PositionStatus.ACTIVE:
+            return
+
+        # 3. Manage resting final TP / take-profit order (keeps quantity synced to remaining - resting TP1/TP2)
         await self._control_tp2(pos)
 
     async def _check_risk_barriers(self, pos: ManagedPosition, now: float) -> bool:
@@ -411,6 +448,16 @@ class OKXPositionManager:
                     await self._initiate_close(pos, CloseType.STOP_LOSS)
                     return True
 
+        # TP2 partial small-lot skip promotion: raise SL floor lock when price reaches tp2_take_profit
+        if pos.tp2_partial_skipped_small and not pos.tp2_partial_done and tb.tp2_take_profit is not None:
+            if gross_pnl >= tb.tp2_take_profit:
+                pos.tp2_partial_done = True
+                self._apply_tp2_be_lock(pos)
+                self._persist(pos)
+                if pos.effective_sl_floor_pct is not None and pnl_for_triggers <= pos.effective_sl_floor_pct:
+                    await self._initiate_close(pos, CloseType.STOP_LOSS)
+                    return True
+
         # Optional SoftBE
         if (
             not pos.soft_be_triggered
@@ -424,11 +471,15 @@ class OKXPositionManager:
             self._persist(pos)
             logger.info("[%s] SoftBE triggered; SL floor -> %s", pos.trading_pair, pos.effective_sl_floor_pct)
 
-        # Trailing Stop / 1h Chandelier
+        # Trailing Stop / 1h Chandelier / 4h Chandelier (CORE_TREND)
         if tb.trailing_stop is not None:
             if not (tb.trailing_arm_on_tp1 and not pos.tp1_done):
                 delta = tb.trailing_stop.trailing_delta
-                if tb.chandelier_atr1h_mult is not None and pos.entry_price > s_decimal_0:
+                if tb.chandelier_atr4h_mult is not None and pos.entry_price > s_decimal_0:
+                    live_atr4 = self.live_atr4h.get(pos.trading_pair)
+                    if live_atr4 is not None and live_atr4 > s_decimal_0:
+                        delta = (tb.chandelier_atr4h_mult * live_atr4) / pos.entry_price
+                elif tb.chandelier_atr1h_mult is not None and pos.entry_price > s_decimal_0:
                     live_atr = self.live_atr1h.get(pos.trading_pair)
                     if live_atr is not None and live_atr > s_decimal_0:
                         delta = (tb.chandelier_atr1h_mult * live_atr) / pos.entry_price
@@ -436,9 +487,17 @@ class OKXPositionManager:
                 candidate = peak_ref - delta
                 if tb.trailing_floor_pct is not None:
                     candidate = max(candidate, tb.trailing_floor_pct)
+                if tb.chandelier_atr4h_mult is not None and pos.effective_sl_floor_pct is not None:
+                    candidate = max(candidate, pos.effective_sl_floor_pct)
+                elif pos.effective_sl_floor_pct is not None and pos.effective_sl_floor_pct > s_decimal_0:
+                    candidate = max(candidate, pos.effective_sl_floor_pct)
 
                 if pos.trailing_stop_trigger_pct is None:
-                    if pnl_for_triggers > tb.trailing_stop.activation_price or (tb.trailing_arm_on_tp1 and pos.tp1_done):
+                    if (
+                        tb.chandelier_atr4h_mult is not None
+                        or pnl_for_triggers > tb.trailing_stop.activation_price
+                        or (tb.trailing_arm_on_tp1 and pos.tp1_done)
+                    ):
                         pos.trailing_stop_trigger_pct = candidate
                         self._persist(pos)
                 else:
@@ -471,6 +530,13 @@ class OKXPositionManager:
 
     def _apply_tp1_be_lock(self, pos: ManagedPosition) -> None:
         lock = pos.spec.exit_plan.tp1_be_stop_loss_pct
+        if lock is None:
+            return
+        if pos.effective_sl_floor_pct is None or lock > pos.effective_sl_floor_pct:
+            pos.effective_sl_floor_pct = lock
+
+    def _apply_tp2_be_lock(self, pos: ManagedPosition) -> None:
+        lock = pos.spec.exit_plan.tp2_be_stop_loss_pct
         if lock is None:
             return
         if pos.effective_sl_floor_pct is None or lock > pos.effective_sl_floor_pct:
@@ -521,6 +587,68 @@ class OKXPositionManager:
         except Exception as exc:
             logger.warning("[%s] Failed to place TP1 order: %s", pos.trading_pair, exc)
 
+    async def _control_tp2_partial(self, pos: ManagedPosition) -> None:
+        tb = pos.spec.exit_plan
+        if tb.tp2_take_profit is None or tb.tp2_close_pct is None or pos.tp2_partial_done or pos.tp2_partial_skipped_small:
+            return
+        if pos.tp2_partial_order is not None:
+            return
+        if pos.open_order is not None and not pos.open_order.is_done:
+            return
+
+        tp2_px = self._target_tp2_partial_price(pos)
+        if tp2_px is None or tp2_px <= s_decimal_0:
+            return
+
+        tp1_reserved = s_decimal_0
+        if pos.tp1_order is not None and not pos.tp1_order.is_done:
+            tp1_reserved = max(s_decimal_0, pos.tp1_order.amount - pos.tp1_order.executed_amount_base)
+        avail_rem = max(s_decimal_0, pos.remaining_amount - tp1_reserved)
+        base_qty = pos.open_filled_amount if pos.open_filled_amount > s_decimal_0 else pos.remaining_amount
+        raw_tp2_qty = min(avail_rem, base_qty * tb.tp2_close_pct)
+        tp2_qty = self._quantized_amount(pos.trading_pair, raw_tp2_qty)
+        tail_rem = self._quantized_amount(pos.trading_pair, avail_rem - tp2_qty)
+        min_sz, min_notional = self._min_size_and_notional(pos.trading_pair)
+        too_small = (
+            tp2_qty <= s_decimal_0
+            or tail_rem <= s_decimal_0
+            or tp2_qty < min_sz
+            or tail_rem < min_sz
+            or (min_notional > s_decimal_0 and (tp2_qty * tp2_px < min_notional or tail_rem * tp2_px < min_notional))
+        )
+        if too_small:
+            pos.tp2_partial_skipped_small = True
+            self._persist(pos)
+            logger.info(
+                "[%s] TP2 partial skipped (lot too small to split: avail=%s tp2=%s tail=%s)",
+                pos.trading_pair,
+                avail_rem,
+                tp2_qty,
+                tail_rem,
+            )
+            return
+
+        try:
+            pos.tp2_partial_order = await self.okx.place_order(
+                trading_pair=pos.trading_pair,
+                side=self._close_side(pos),
+                order_type=tb.tp2_order_type,
+                amount=tp2_qty,
+                price=tp2_px,
+                position_action=PositionAction.CLOSE,
+                leverage=pos.spec.leverage,
+                reduce_only=True,
+            )
+            logger.info(
+                "[%s] Placed TP2 partial %s order qty=%s px=%s",
+                pos.trading_pair,
+                tb.tp2_order_type.name,
+                tp2_qty,
+                tp2_px,
+            )
+        except Exception as exc:
+            logger.warning("[%s] Failed to place TP2 partial order: %s", pos.trading_pair, exc)
+
     async def _control_tp2(self, pos: ManagedPosition) -> None:
         tb = pos.spec.exit_plan
         if tb.take_profit_order_type != OrderType.LIMIT:
@@ -532,7 +660,12 @@ class OKXPositionManager:
         tp1_reserved = s_decimal_0
         if pos.tp1_order is not None and not pos.tp1_order.is_done:
             tp1_reserved = max(s_decimal_0, pos.tp1_order.amount - pos.tp1_order.executed_amount_base)
-        target_qty = self._quantized_amount(pos.trading_pair, pos.remaining_amount - tp1_reserved)
+        tp2_partial_reserved = s_decimal_0
+        if pos.tp2_partial_order is not None and not pos.tp2_partial_order.is_done:
+            tp2_partial_reserved = max(
+                s_decimal_0, pos.tp2_partial_order.amount - pos.tp2_partial_order.executed_amount_base
+            )
+        target_qty = self._quantized_amount(pos.trading_pair, pos.remaining_amount - tp1_reserved - tp2_partial_reserved)
         min_sz, min_notional = self._min_size_and_notional(pos.trading_pair)
         if target_qty <= s_decimal_0 or target_qty < min_sz or (min_notional > s_decimal_0 and target_qty * tp2_px < min_notional):
             return
@@ -573,6 +706,8 @@ class OKXPositionManager:
             orders.append(pos.open_order)
         if pos.tp1_order is not None and not pos.tp1_order.is_done:
             orders.append(pos.tp1_order)
+        if pos.tp2_partial_order is not None and not pos.tp2_partial_order.is_done:
+            orders.append(pos.tp2_partial_order)
         if pos.tp2_order is not None and not pos.tp2_order.is_done:
             orders.append(pos.tp2_order)
         for ord_ in orders:

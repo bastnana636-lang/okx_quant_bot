@@ -31,6 +31,7 @@ class HumanSwingSnapshot:
     regime_dir: int  # +1 bull, -1 bear, 0 neutral
     reason: str
     atr1h: Decimal = Decimal("0")
+    atr4h: Decimal = Decimal("0")
     mode: str = "SWING"  # "SWING" or "IDIO_SWING"
     is_solo: bool = False
 
@@ -229,6 +230,13 @@ def compute_btc_4h_regime(btc_candles_4h: CandleSource, now: float) -> Tuple[boo
     return btc_bull_4h, btc_bear_4h
 
 
+def compute_btc_1d_bull(btc_candles_1d: CandleSource, now: float) -> bool:
+    """Compute strictly causal BTC 1D macro bull flag (completed 1D close > EMA50_1D)."""
+    _, _, _, _, c1d = _extract_completed_ohlcv(btc_candles_1d, 86400, now, 51)
+    e50_1d, _ = _ewm_last_two(c1d, 2.0 / 51.0)
+    return bool(float(c1d[-1]) > e50_1d)
+
+
 def compute_market_breadth(
     peer_feeds: Dict[str, Tuple[CandleSource, CandleSource]],
     now: float,
@@ -270,9 +278,11 @@ def human_swing_snapshot(
     settings: MeanReversionSettings,
     *,
     btc_candles_4h: Optional[CandleSource] = None,
+    btc_candles_1d: Optional[CandleSource] = None,
     peer_feeds: Optional[Dict[str, Tuple[CandleSource, CandleSource]]] = None,
     same_side_unprotected_count: int = 0,
     precomputed_btc_4h: Optional[Tuple[bool, bool]] = None,
+    precomputed_btc_1d_bull: Optional[bool] = None,
     precomputed_breadth: Optional[Tuple[float, float, float]] = None,
     is_btc: bool = False,
     rvol_1h: Optional[float] = None,
@@ -284,7 +294,7 @@ def human_swing_snapshot(
     ts5, o5, h5, l5, c5 = _extract_completed_ohlcv(candles_5m, 300, now, 290)
     _, _, h15, l15, c15 = _extract_completed_ohlcv(candles_15m, 900, now, max(settings.atr_length + 2, 16))
     _, _, h1h, l1h, c1h = _extract_completed_ohlcv(candles_1h, 3600, now, 22)
-    _, _, _, _, c4 = _extract_completed_ohlcv(candles_4h, 14400, now, 52)
+    _, _, h4, l4, c4 = _extract_completed_ohlcv(candles_4h, 14400, now, 52)
 
     last_ts = float(ts5[-1])
     if now - (last_ts + 300) > 330:
@@ -320,9 +330,10 @@ def human_swing_snapshot(
     mom_bear = macd_hist < 0.0 and 50.0 <= rsi9 <= 68.0
     raw_short = macro_bear and tested_res and closed_weak and mom_bear
 
-    # 15m ATR & 1h ATR stop / Chandelier
+    # 15m ATR, 1h ATR, and 4h ATR stop / Chandelier
     atr15 = _wilder_atr_last_arr(h15, l15, c15, period=settings.atr_length)
     atr1h = _wilder_atr_last_arr(h1h, l1h, c1h, period=settings.atr_length)
+    atr4h = _wilder_atr_last_arr(h4, l4, c4, period=settings.atr_length)
     mid_f = float(mid)
     atr15_pct = atr15 / mid_f
     stop_pct_f = float(settings.atr_stop_multiplier) * atr15_pct
@@ -392,19 +403,37 @@ def human_swing_snapshot(
         if not (sym_aged_ok and btc_aged_ok) and not (cur_br >= exempt_br and er4h_18 >= 0.35):
             fresh_blocked = True
 
+    # C7 Pillar 1: Asymmetric 1D BTC macro trend flag (fail-open to True if 1D feed unavailable)
+    if precomputed_btc_1d_bull is not None:
+        btc_1d_bull = bool(precomputed_btc_1d_bull)
+    elif btc_candles_1d is not None:
+        try:
+            btc_1d_bull = compute_btc_1d_bull(btc_candles_1d, now)
+        except ValueError:
+            btc_1d_bull = True
+    else:
+        btc_1d_bull = True
+
+    idio_mode = str(getattr(settings, "idio_trigger_mode", "pullback"))
+    idio_er_min = float(getattr(settings, "idio_er_min", Decimal("0.38")))
+    idio_rs12_min = float(getattr(settings, "idio_rs12_min", Decimal("0.020")))
+    idio_rvol_min = float(getattr(settings, "idio_rvol_min", Decimal("1.25")))
+    idio_rvol_ok = rvol_1h is None or (np.isfinite(rvol_1h) and rvol_1h >= idio_rvol_min)
+
     signal = 0
     snap_mode = "SWING"
     reason = "outside_swing_setup"
     if raw_long:
         if not long_regime_ok:
             if (
-                bool(getattr(settings, "enable_idio_swing", False))
+                idio_mode == "pullback"
+                and bool(getattr(settings, "enable_idio_swing", False))
                 and not is_btc
                 and sym_bull_4h
                 and not btc_bear_4h
-                and er4h_18 >= float(getattr(settings, "idio_er_min", Decimal("0.38")))
-                and (sym_ret12 - med_ret12) >= float(getattr(settings, "idio_rs12_min", Decimal("0.020")))
-                and (rvol_1h is None or rvol_1h >= float(getattr(settings, "idio_rvol_min", Decimal("1.25"))))
+                and er4h_18 >= idio_er_min
+                and (sym_ret12 - med_ret12) >= idio_rs12_min
+                and idio_rvol_ok
             ):
                 signal = 1
                 snap_mode = "IDIO_SWING"
@@ -425,13 +454,14 @@ def human_swing_snapshot(
             reason = "long_only_blocked_short"
         elif not short_regime_ok:
             if (
-                bool(getattr(settings, "enable_idio_swing", False))
+                idio_mode == "pullback"
+                and bool(getattr(settings, "enable_idio_swing", False))
                 and not is_btc
                 and sym_bear_4h
                 and not btc_bull_4h
-                and er4h_18 >= float(getattr(settings, "idio_er_min", Decimal("0.38")))
-                and (med_ret12 - sym_ret12) >= float(getattr(settings, "idio_rs12_min", Decimal("0.020")))
-                and (rvol_1h is None or rvol_1h >= float(getattr(settings, "idio_rvol_min", Decimal("1.25"))))
+                and er4h_18 >= idio_er_min
+                and (med_ret12 - sym_ret12) >= idio_rs12_min
+                and idio_rvol_ok
             ):
                 signal = -1
                 snap_mode = "IDIO_SWING"
@@ -450,12 +480,78 @@ def human_swing_snapshot(
     elif regime_dir == 0:
         reason = "regime_neutral"
 
+    # C7 Pillar 1 & Pillar 2: Macro 1D asymmetric gate + 1H climax volume guard (primary SWING only)
+    macro_scale_mult = 1.0
+    rvol_scale_mult = 1.0
+    if signal != 0 and snap_mode == "SWING":
+        cm_long = float(getattr(settings, "counter_macro_long_scale", Decimal("1.0")))
+        cm_short = float(getattr(settings, "counter_macro_short_scale", Decimal("1.0")))
+        if signal == 1 and (not btc_1d_bull) and cm_long < 1.0:
+            if cm_long <= 0.0:
+                signal = 0
+                reason = "counter_macro_1d_blocked_long"
+            else:
+                macro_scale_mult = cm_long
+        elif signal == -1 and btc_1d_bull and cm_short < 1.0:
+            if cm_short <= 0.0:
+                signal = 0
+                reason = "counter_macro_1d_blocked_short"
+            else:
+                macro_scale_mult = cm_short
+
+    if signal != 0 and snap_mode == "SWING":
+        max_rv = float(getattr(settings, "max_rvol_1h", Decimal("0")))
+        rv_sc = float(getattr(settings, "rvol_climax_scale", Decimal("0")))
+        if max_rv > 0.0 and rvol_1h is not None and np.isfinite(rvol_1h) and rvol_1h > max_rv:
+            if rv_sc <= 0.0:
+                signal = 0
+                reason = "climax_rvol_blocked"
+            else:
+                rvol_scale_mult = rv_sc
+
+    # C7 Pillar 4: Idiosyncratic altcoin 12h Donchian volume-confirmed breakout (decoupled from RSI pullback)
+    if (
+        signal == 0
+        and idio_mode == "breakout"
+        and bool(getattr(settings, "enable_idio_swing", False))
+        and not is_btc
+        and idio_rvol_ok
+        and er4h_18 >= idio_er_min
+    ):
+        bw = max(12, int(getattr(settings, "idio_breakout_bars", 144)))
+        if len(c5) >= bw + 1:
+            hh_prev = float(np.max(h5[-(bw + 1) : -1]))
+            ll_prev = float(np.min(l5[-(bw + 1) : -1]))
+            if (
+                c_last > hh_prev
+                and not long_regime_ok
+                and sym_bull_4h
+                and not btc_bear_4h
+                and (sym_ret12 - med_ret12) >= idio_rs12_min
+            ):
+                signal = 1
+                snap_mode = "IDIO_SWING"
+                reason = "idio_breakout_long"
+            elif (
+                not settings.long_only
+                and c_last < ll_prev
+                and not short_regime_ok
+                and sym_bear_4h
+                and not btc_bull_4h
+                and (med_ret12 - sym_ret12) >= idio_rs12_min
+            ):
+                signal = -1
+                snap_mode = "IDIO_SWING"
+                reason = "idio_breakout_short"
+
     if snap_mode == "IDIO_SWING":
         eff_risk = float(getattr(settings, "idio_risk_frac", Decimal("0.0075")))
     else:
         eff_risk = float(settings.risk_frac)
         if is_solo_entry:
             eff_risk *= float(getattr(settings, "solo_risk_scale", Decimal("0.75")))
+        eff_risk *= macro_scale_mult
+        eff_risk *= rvol_scale_mult
         if float(settings.er4h_soft_thresh) > 0 and er4h_18 < float(settings.er4h_soft_thresh):
             eff_risk *= float(settings.er4h_soft_scale)
         if same_side_unprotected_count == 1:
@@ -476,6 +572,7 @@ def human_swing_snapshot(
         regime_dir=regime_dir,
         reason=reason,
         atr1h=Decimal(f"{atr1h:.8f}"),
+        atr4h=Decimal(f"{atr4h:.8f}"),
         mode=snap_mode,
         is_solo=is_solo_entry,
     )
@@ -570,7 +667,7 @@ def estimate_open_swing_risk_items(
             continue
         seen_pairs.add(pair)
         meta = (open_risk_meta or {}).get(pair)
-        if isinstance(meta, dict) and meta.get("mode") in ("CHOP_MR", "CHOP_B3"):
+        if isinstance(meta, dict) and meta.get("mode") in ("CHOP_MR", "CHOP_B3", "CORE_TREND"):
             continue
         sgn = 1.0 if amt > 0 else -1.0
         qty = abs(amt)
@@ -997,3 +1094,100 @@ def chop_funding_snapshot(
         regime_dir=regime_dir,
         reason=reason,
     )
+
+
+@dataclass(frozen=True)
+class CoreTrendSnapshot:
+    candle_timestamp: float
+    signal: int  # +1 LONG, -1 SHORT, 0 NONE
+    stop_pct: Decimal
+    take_profit_pct: Decimal
+    atr4h: Decimal
+    eff_risk_frac: Decimal
+    reason: str
+
+
+def core_trend_snapshot(
+    candles_4h: CandleSource,
+    now: float,
+    mid: Decimal,
+    settings: MeanReversionSettings,
+    *,
+    btc_candles_4h: Optional[CandleSource] = None,
+    precomputed_btc_4h: Optional[Tuple[bool, bool]] = None,
+    precomputed_btc_1d_bull: Optional[bool] = None,
+    btc_candles_1d: Optional[CandleSource] = None,
+) -> CoreTrendSnapshot:
+    """C7 Pillar 5: Slow 4H Donchian-20 structural trend core sleeve (aligned with okx_human_trader.py)."""
+    if not mid.is_finite() or mid <= 0:
+        raise ValueError("Invalid mid price")
+    ts4, _, h4, l4, c4 = _extract_completed_ohlcv(candles_4h, 14400, now, 52)
+    last_ts = float(ts4[-1])
+    atr4h = _wilder_atr_last_arr(h4, l4, c4, period=int(getattr(settings, "atr_length", 14)))
+    sym_bull_4h, sym_bear_4h, _, _ = _four_hour_structure_arr(c4)
+
+    if precomputed_btc_4h is not None:
+        btc_bull_4h, btc_bear_4h = precomputed_btc_4h
+    elif btc_candles_4h is not None:
+        btc_bull_4h, btc_bear_4h = compute_btc_4h_regime(btc_candles_4h, now)
+    else:
+        btc_bull_4h, btc_bear_4h = sym_bull_4h, sym_bear_4h
+
+    if precomputed_btc_1d_bull is not None:
+        btc_1d_bull = bool(precomputed_btc_1d_bull)
+    elif btc_candles_1d is not None:
+        try:
+            btc_1d_bull = compute_btc_1d_bull(btc_candles_1d, now)
+        except ValueError:
+            btc_1d_bull = True
+    else:
+        btc_1d_bull = True
+
+    hh20 = float(np.max(h4[-21:-1]))
+    ll20 = float(np.min(l4[-21:-1]))
+    c4_last = float(c4[-1])
+
+    atr_mult = float(getattr(settings, "core_trend_atr_mult", Decimal("3.0")))
+    stop_pct_f = float(np.clip(atr_mult * (atr4h / float(mid)), 0.025, 0.14))
+    eff_risk = float(getattr(settings, "core_trend_risk_pct", Decimal("0.004")))
+    cm_long = float(getattr(settings, "counter_macro_long_scale", Decimal("1.0")))
+
+    signal = 0
+    reason = "core_trend_no_breakout"
+    if c4_last > hh20 and sym_bull_4h and btc_bull_4h:
+        if (not btc_1d_bull) and cm_long <= 0.0:
+            reason = "core_trend_macro_blocked_long"
+        else:
+            if (not btc_1d_bull) and cm_long < 1.0:
+                eff_risk *= cm_long
+            signal = 1
+            reason = "core_trend_4h_donchian_long"
+    elif (not settings.long_only) and c4_last < ll20 and sym_bear_4h and btc_bear_4h:
+        signal = -1
+        reason = "core_trend_4h_donchian_short"
+
+    return CoreTrendSnapshot(
+        candle_timestamp=last_ts,
+        signal=signal,
+        stop_pct=Decimal(f"{stop_pct_f:.6f}"),
+        take_profit_pct=Decimal("0.50"),
+        atr4h=Decimal(f"{atr4h:.8f}"),
+        eff_risk_frac=Decimal(f"{eff_risk:.6f}"),
+        reason=reason,
+    )
+
+
+def core_trend_notional(
+    cap: Decimal,
+    equity: Decimal,
+    core_leverage: int,
+    eff_risk_frac: Decimal,
+    stop_pct: Decimal,
+    max_margin_ratio: Decimal = Decimal("0.12"),
+) -> Decimal:
+    """Compute conservative 3x-capped equal-risk notional for slow 4H CORE_TREND sleeve."""
+    if cap <= 0 or equity <= 0 or core_leverage <= 0 or eff_risk_frac <= 0 or stop_pct <= 0:
+        return Decimal("0")
+    risk_notional = (equity * eff_risk_frac) / stop_pct
+    margin_notional = equity * max_margin_ratio * Decimal(core_leverage)
+    return min(cap, risk_notional, margin_notional)

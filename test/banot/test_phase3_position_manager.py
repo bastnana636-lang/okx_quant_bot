@@ -288,3 +288,135 @@ async def test_entry_refresh_timeout_and_partial_fill_handling():
     assert pos2.status == PositionStatus.ACTIVE
     assert pos2.open_filled_amount == Decimal("0.40")
     assert pos2.remaining_amount == Decimal("0.40")
+
+
+@pytest.mark.asyncio
+async def test_c7_three_stage_tp1_tp2_partial_and_recovery(tmp_path: Path):
+    """Verify C7 Pillar 3: 40% TP1 @ +2% (+0.5% BE), 30% TP2 @ +4.5% (+1.5% lock), 30% tail @ +15%, + DB recovery."""
+    okx = FakeOKXClient()
+    md = FakeMarketData(Decimal("100000"))
+    db = LedgerDB(db_path=tmp_path / "c7_tp2.sqlite")
+    pm = OKXPositionManager(okx, md, ledger=db)
+    pm.live_atr1h["BTC-USDT"] = Decimal("1000")  # 1.5 * 1000 / 100000 = 1.5%
+    try:
+        spec = PositionSpec(
+            controller_id="okx_pmm_btc",
+            trading_pair="BTC-USDT",
+            side=TradeType.BUY,
+            amount=Decimal("1.0"),
+            entry_price=Decimal("100000"),
+            leverage=15,
+            mode="SWING",
+            level_id="buy_0",
+            refresh_time_s=300,
+            created_at=1000.0,
+            exit_plan=TripleBarrierConfig(
+                stop_loss=Decimal("0.015"),
+                take_profit=Decimal("0.15"),
+                time_limit=259200,
+                trailing_stop=TrailingStop(activation_price=Decimal("0.020"), trailing_delta=Decimal("0.015")),
+                tp1_take_profit=Decimal("0.020"),
+                tp1_close_pct=Decimal("0.40"),
+                tp1_order_type=OrderType.LIMIT,
+                tp1_be_stop_loss_pct=Decimal("0.005"),
+                tp2_take_profit=Decimal("0.045"),
+                tp2_close_pct=Decimal("0.30"),
+                tp2_order_type=OrderType.LIMIT,
+                tp2_be_stop_loss_pct=Decimal("0.015"),
+                trailing_arm_on_tp1=True,
+                trailing_floor_pct=Decimal("0.005"),
+                chandelier_atr1h_mult=Decimal("1.5"),
+                use_gross_pnl_triggers=True,
+            ),
+        )
+        pos = await pm.open_position(spec)
+        okx.fill_order(pos.open_order, Decimal("1.0"), Decimal("100000"))
+        await pm.on_tick(now=1010.0)
+
+        # All 3 reduce-only resting orders sum to exact 1.00 (40% + 30% + 30%)
+        assert pos.tp1_order is not None and pos.tp1_order.amount == Decimal("0.40")
+        assert pos.tp1_order.price == Decimal("102000.0")
+        assert pos.tp2_partial_order is not None and pos.tp2_partial_order.amount == Decimal("0.30")
+        assert pos.tp2_partial_order.price == Decimal("104500.0")
+        assert pos.tp2_order is not None and pos.tp2_order.amount == Decimal("0.30")
+        assert pos.tp2_order.price == Decimal("115000.0")
+
+        # TP1 fills -> +0.5% BE lock, remaining 0.60, TP2 partial + tail stay untouched
+        md.mid = Decimal("102100")
+        okx.fill_order(pos.tp1_order, Decimal("0.40"), Decimal("102000.0"))
+        await pm.on_tick(now=1020.0)
+        assert pos.tp1_done is True
+        assert pos.tp2_partial_done is False
+        assert pos.effective_sl_floor_pct == Decimal("0.005")
+        assert pos.remaining_amount == Decimal("0.60")
+        assert pos.tp2_partial_order is not None and pos.tp2_partial_order.amount == Decimal("0.30")
+        assert pos.tp2_order is not None and pos.tp2_order.amount == Decimal("0.30")
+
+        # TP2 partial fills at +4.5% -> SL floor ratchets to +1.5%, remaining 0.30 tail
+        md.mid = Decimal("104600")
+        okx.fill_order(pos.tp2_partial_order, Decimal("0.30"), Decimal("104500.0"))
+        await pm.on_tick(now=1030.0)
+        assert pos.tp2_partial_done is True
+        assert pos.effective_sl_floor_pct == Decimal("0.015")
+        assert pos.remaining_amount == Decimal("0.30")
+        assert pos.tp2_order is not None and pos.tp2_order.amount == Decimal("0.30")
+
+        # Crash/restart recovery preserves tp2_partial_done & +1.5% SL floor
+        pm2 = OKXPositionManager(okx, md, ledger=db)
+        assert pm2.recover_from_db() == 1
+        rec = pm2.get_active("BTC-USDT")
+        assert rec is not None
+        assert rec.tp1_done is True
+        assert rec.tp2_partial_done is True
+        assert rec.effective_sl_floor_pct == Decimal("0.015")
+        assert rec.remaining_amount == Decimal("0.30")
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_c7_core_trend_4h_chandelier_trailing():
+    """Verify C7 Pillar 5: CORE_TREND immediate 4H Chandelier trailing stop ratchets and closes."""
+    okx = FakeOKXClient()
+    md = FakeMarketData(Decimal("100000"))
+    pm = OKXPositionManager(okx, md)
+    pm.live_atr4h["BTC-USDT"] = Decimal("2000")  # 3.0 * 2000 / 100000 = 6.0%
+
+    spec = PositionSpec(
+        controller_id="okx_pmm_btc",
+        trading_pair="BTC-USDT",
+        side=TradeType.BUY,
+        amount=Decimal("0.20"),
+        entry_price=Decimal("100000"),
+        leverage=15,
+        mode="CORE_TREND",
+        level_id="core_trend_buy",
+        refresh_time_s=300,
+        created_at=1000.0,
+        exit_plan=TripleBarrierConfig(
+            stop_loss=Decimal("0.06"),
+            take_profit=Decimal("0.50"),
+            time_limit=1209600,
+            trailing_stop=TrailingStop(activation_price=Decimal("-1"), trailing_delta=Decimal("0.06")),
+            chandelier_atr4h_mult=Decimal("3.0"),
+            use_gross_pnl_triggers=True,
+        ),
+    )
+    pos = await pm.open_position(spec)
+    okx.fill_order(pos.open_order, Decimal("0.20"), Decimal("100000"))
+    await pm.on_tick(now=1010.0)
+    assert pos.status == PositionStatus.ACTIVE
+    # Immediately armed at -6% (floor = -stop_loss)
+    assert pos.trailing_stop_trigger_pct == Decimal("-0.06")
+
+    # Rally to +12% -> 4H Chandelier ratchets to +12% - 6% = +6%
+    md.mid = Decimal("112000")
+    await pm.on_tick(now=1020.0)
+    assert pos.trailing_stop_trigger_pct == Decimal("0.06")
+
+    # Pull back to +5.8% (< +6%) -> closes via TRAILING_STOP
+    md.mid = Decimal("105800")
+    await pm.on_tick(now=1030.0)
+    assert pos.status == PositionStatus.CLOSING
+    assert pos.close_type == CloseType.TRAILING_STOP
+    assert pos.close_order is not None and pos.close_order.amount == Decimal("0.20")

@@ -51,6 +51,14 @@ FEATURE_NAMES: List[str] = [
     "cos_utc_hour",
 ]
 
+FEATURE_NAMES_V2: List[str] = FEATURE_NAMES + [
+    "btc_1d_aligned",
+    "counter_macro_long",
+    "rvol_climax_flag",
+    "rs24_sweet_dev",
+    "er4h_30d_med",
+]
+
 
 @dataclass
 class MetaFeatureStore:
@@ -193,6 +201,24 @@ def extract_feature_row(store: MetaFeatureStore, sym: str, side: str, i: int) ->
     )
 
 
+def extract_feature_row_v2(store: MetaFeatureStore, sym: str, side: str, i: int) -> np.ndarray:
+    """Extract 22 strictly causal V2 features (17 base + 5 macro/microstructure interaction features)."""
+    base = extract_feature_row(store, sym, side, i)
+    rf = store.reg_feats[sym]
+    btc_1d_bull = float(rf["btc_1d_bull"][i]) if "btc_1d_bull" in rf else 1.0
+    is_long = 1.0 if side == "LONG" else 0.0
+    btc_1d_aligned = btc_1d_bull if is_long > 0.5 else (1.0 - btc_1d_bull)
+    counter_macro_long = 1.0 if (is_long > 0.5 and btc_1d_bull < 0.5) else 0.0
+    rv = float(base[12])
+    rvol_climax_flag = 1.0 if rv > 1.6 else 0.0
+    rs24_aln = float(base[8])
+    rs24_sweet_dev = abs(rs24_aln - 0.012)
+    er30 = float(rf["er4h_30d_med"][i]) if "er4h_30d_med" in rf else 0.25
+    return np.concatenate(
+        [base, np.array([btc_1d_aligned, counter_macro_long, rvol_climax_flag, rs24_sweet_dev, er30], dtype=np.float64)]
+    )
+
+
 def simulate_standalone_candidate_outcome(
     store: MetaFeatureStore,
     sym: str,
@@ -321,10 +347,13 @@ def build_candidate_dataset(
     *,
     use_vol_tp1: bool = True,
     dedup_bars: int = 12,
+    use_v2_features: bool = False,
 ) -> pd.DataFrame:
     """Build full chronological candidate signal table with entry_dt, exit_dt, features, and R-outcome."""
     rows = []
     n_bars = len(store.common_ts)
+    fnames = FEATURE_NAMES_V2 if use_v2_features else FEATURE_NAMES
+    f_fn = extract_feature_row_v2 if use_v2_features else extract_feature_row
     for sym in store.symbols:
         raw_arr = raw_side_map[sym]
         l_ok, s_ok = reg_masks[sym]
@@ -342,7 +371,7 @@ def build_candidate_dataset(
             xb, r_val = simulate_standalone_candidate_outcome(
                 store, sym, side, i, use_vol_tp1=use_vol_tp1
             )
-            feats = extract_feature_row(store, sym, side, i)
+            feats = f_fn(store, sym, side, i)
             rec = {
                 "sig_bar": i,
                 "entry_dt": store.common_ts[i + 1],
@@ -353,7 +382,7 @@ def build_candidate_dataset(
                 "r_net": r_val,
                 "y_win": int(r_val > 0.0),
             }
-            for fname, fval in zip(FEATURE_NAMES, feats):
+            for fname, fval in zip(fnames, feats):
                 rec[fname] = fval
             rows.append(rec)
     df = pd.DataFrame(rows).sort_values("sig_bar").reset_index(drop=True)
@@ -471,15 +500,30 @@ def build_walkforward_meta_scorer(
     high_prob: float = 0.60,
     min_scale: float = 0.55,
     max_scale: float = 1.30,
+    use_v2_features: bool = False,
+    weight_by_abs_r: bool = False,
 ) -> Callable[[str, str, int], Tuple[bool, float, float]]:
     """Strictly causal expanding-window walk-forward scorer.
 
     For each refit date `T_k`, fits a fresh pipeline EXCLUSIVELY on candidate trades
     whose `exit_dt < T_k` (strict purge!), and uses it only for bars in `[T_k, T_{k+1})`.
     """
+    fnames = FEATURE_NAMES_V2 if use_v2_features else FEATURE_NAMES
+    f_fn = extract_feature_row_v2 if use_v2_features else extract_feature_row
     ts_idx = pd.DatetimeIndex(store.common_ts)
     t_start = pd.Timestamp(first_eval_start, tz="UTC")
     t_end = ts_idx[-1] + pd.Timedelta(days=1)
+
+    def _fit_model(sub_df: pd.DataFrame) -> Pipeline:
+        m_obj = model_factory()
+        X_tr = sub_df[fnames].to_numpy(dtype=np.float64)
+        y_tr = sub_df["y_win"].to_numpy(dtype=int)
+        if weight_by_abs_r and "r_net" in sub_df.columns:
+            sw = np.clip(np.abs(sub_df["r_net"].to_numpy(dtype=np.float64)), 0.25, 3.0)
+            m_obj.fit(X_tr, y_tr, clf__sample_weight=sw)
+        else:
+            m_obj.fit(X_tr, y_tr)
+        return m_obj
 
     # Build refit boundaries: [-inf -> t_start) uses initial train model; then quarterly steps
     boundaries: List[pd.Timestamp] = [t_start]
@@ -490,8 +534,7 @@ def build_walkforward_meta_scorer(
 
     # Initial model fitted strictly on purged TRAIN (exit_dt < t_start)
     train_init = cand_df[cand_df["exit_dt"] < t_start]
-    init_model = model_factory()
-    init_model.fit(train_init[FEATURE_NAMES].to_numpy(dtype=np.float64), train_init["y_win"].to_numpy(dtype=int))
+    init_model = _fit_model(train_init)
 
     window_models: List[Tuple[pd.Timestamp, pd.Timestamp, Pipeline]] = [
         (pd.Timestamp("2000-01-01", tz="UTC"), t_start, init_model)
@@ -500,9 +543,7 @@ def build_walkforward_meta_scorer(
         w_start = boundaries[idx_b]
         w_end = boundaries[idx_b + 1]
         purged_hist = cand_df[cand_df["exit_dt"] < w_start]
-        m = model_factory()
-        m.fit(purged_hist[FEATURE_NAMES].to_numpy(dtype=np.float64), purged_hist["y_win"].to_numpy(dtype=int))
-        window_models.append((w_start, w_end, m))
+        window_models.append((w_start, w_end, _fit_model(purged_hist)))
 
     # Batch predict each raw signal bar using ONLY the model active for that bar's timestamp
     prob_lookup: Dict[Tuple[str, str, int], float] = {}
@@ -517,7 +558,7 @@ def build_walkforward_meta_scorer(
                 continue
             bt = store.common_ts[b_int]
             side = "LONG" if arr[b_int] == 1 else "SHORT"
-            frow = extract_feature_row(store, sym, side, b_int)
+            frow = f_fn(store, sym, side, b_int)
             for w_i, (ws, we, _) in enumerate(window_models):
                 if ws <= bt < we:
                     by_win[w_i].append((sym, side, b_int, frow))

@@ -18,13 +18,14 @@ from banot.strategy.coordinator import StrategyCoordinator, required_candles_con
 from banot.types import BookTicker, CloseType, OrderState, OrderType, PositionAction, PositionStatus, TrackedOrder, TradeType, TradingRule
 
 
-def test_required_candles_deduplicates_44_feeds():
+def test_required_candles_deduplicates_45_feeds_with_btc_1d():
     bot_cfg = load_bot_config("conf_okx_multi.yml")
     configs = required_candles_configs(bot_cfg.pairs)
-    # 11 pairs x 4 timeframes (5m, 15m, 1h, 4h) = 44 unique feeds
-    assert len(configs) == 44
+    # 11 pairs x 4 timeframes (5m, 15m, 1h, 4h) + 1 BTC 1d_utc macro feed = 45 unique feeds
+    assert len(configs) == 45
     keys = {(c.trading_pair, c.interval) for c in configs}
-    assert len(keys) == 44
+    assert len(keys) == 45
+    assert ("BTC-USDT", "1d_utc") in keys
 
 
 @pytest.mark.asyncio
@@ -111,3 +112,257 @@ async def test_coordinator_chop_regime_recovery_early_stop_and_status():
 
     structured = coord.get_structured_status()
     assert "okx_pmm_btc" in structured["controllers"]
+
+
+def test_c7_live_five_pillars_signals_and_core_notional():
+    """Verify live causal C7 Pillar 1 (1D macro), Pillar 2 (1H climax RVOL), Pillar 4 (IDIO breakout), Pillar 5 (CORE_TREND)."""
+    import pandas as pd
+    from controllers.market_making.human_swing import (
+        compute_btc_1d_bull,
+        core_trend_notional,
+        core_trend_snapshot,
+        human_swing_snapshot,
+    )
+
+    now = 1800000000.0
+
+    def _trend_df(n: int, step_s: int, base: float, slope: float) -> pd.DataFrame:
+        ts = np.array([now - (n - i) * step_s for i in range(n)], dtype=np.float64)
+        c = base + slope * np.arange(n, dtype=np.float64)
+        o = c - slope * 0.4
+        h = np.maximum(o, c) + abs(slope) * 0.5 + base * 0.001
+        l = np.minimum(o, c) - abs(slope) * 0.5 - base * 0.001
+        return pd.DataFrame({"timestamp": ts, "open": o, "high": h, "low": l, "close": c})
+
+    # Pillar 1: BTC 1D bull vs bear
+    btc_1d_bull_df = _trend_df(65, 86400, 50000.0, 400.0)
+    btc_1d_bear_df = _trend_df(65, 86400, 80000.0, -400.0)
+    assert compute_btc_1d_bull(btc_1d_bull_df, now) is True
+    assert compute_btc_1d_bull(btc_1d_bear_df, now) is False
+
+    # Construct 5m pullback setup + strong 4H bull trend (guaranteed signal == 1, RSI9 ~44.7, MACD hist > 0)
+    c5 = _trend_df(310, 300, 100.0, 0.06)
+    peak = float(c5.loc[287, "close"])
+    for k, idx in enumerate(range(288, 303), 1):
+        val = peak - 0.16 * k
+        c5.loc[idx, ["open", "high", "low", "close"]] = [val + 0.03, val + 0.05, val - 0.03, val]
+    bot = float(c5.loc[302, "close"])
+    for k, idx in enumerate(range(303, 309), 1):
+        val = bot + 0.08 * k
+        c5.loc[idx, ["open", "high", "low", "close"]] = [val - 0.02, val + 0.03, val - 0.04, val]
+    e12_approx = float(c5["close"].ewm(span=12, adjust=False).mean().iloc[308])
+    c5.loc[309, ["open", "high", "low", "close"]] = [e12_approx - 0.02, e12_approx + 0.07, e12_approx - 0.05, e12_approx + 0.05]
+
+    c15 = _trend_df(40, 900, 100.0, 0.15)
+    c1h = _trend_df(40, 3600, 100.0, 0.50)
+    c4h = _trend_df(72, 14400, 80.0, 0.80)
+    mid = Decimal(str(round(float(c5["close"].iloc[-1]), 4)))
+
+    cfg = PairConfig(
+        id="okx_pmm_sol",
+        trading_pair="SOL-USDT",
+        total_amount_quote=Decimal("200000"),
+        leverage=10,
+        signal_mode="human_swing",
+        long_only=False,
+        risk_frac=Decimal("0.015"),
+        swing_tp_pct=Decimal("0.15"),
+        tp1_frac=Decimal("0.40"),
+        tp1_pct=Decimal("0.020"),
+        tp2_frac=Decimal("0.30"),
+        tp2_pct=Decimal("0.045"),
+        tp2_lock_pct=Decimal("0.015"),
+        counter_macro_long_scale=Decimal("0.50"),
+        max_rvol_1h=Decimal("1.60"),
+        rvol_climax_scale=Decimal("0.40"),
+        enable_idio_swing=True,
+        idio_trigger_mode="breakout",
+        idio_breakout_bars=144,
+        idio_er_min=Decimal("0.35"),
+        idio_rs12_min=Decimal("0.020"),
+        idio_rvol_min=Decimal("1.25"),
+        enable_core_trend=True,
+        core_trend_risk_pct=Decimal("0.004"),
+        core_trend_leverage=3,
+        core_trend_atr_mult=Decimal("3.0"),
+    )
+
+    # Pillar 1 & 2 verification on primary SWING:
+    snap_bull_calm = human_swing_snapshot(
+        c5, c15, c1h, c4h, now, mid, cfg,
+        precomputed_btc_4h=(True, False),
+        precomputed_btc_1d_bull=True,
+        precomputed_breadth=(0.80, 0.10, 0.02),
+        rvol_1h=1.10,
+    )
+    snap_bear_1d = human_swing_snapshot(
+        c5, c15, c1h, c4h, now, mid, cfg,
+        precomputed_btc_4h=(True, False),
+        precomputed_btc_1d_bull=False,
+        precomputed_breadth=(0.80, 0.10, 0.02),
+        rvol_1h=1.10,
+    )
+    snap_climax = human_swing_snapshot(
+        c5, c15, c1h, c4h, now, mid, cfg,
+        precomputed_btc_4h=(True, False),
+        precomputed_btc_1d_bull=True,
+        precomputed_breadth=(0.80, 0.10, 0.02),
+        rvol_1h=2.10,
+    )
+    assert snap_bull_calm.signal == 1
+    assert snap_bull_calm.mode == "SWING"
+    assert snap_bear_1d.signal == 1
+    assert snap_bear_1d.eff_risk_frac == snap_bull_calm.eff_risk_frac * Decimal("0.50")
+    assert snap_climax.signal == 1
+    assert snap_climax.eff_risk_frac == snap_bull_calm.eff_risk_frac * Decimal("0.40")
+
+    # Pillar 4: IDIO 12h Donchian breakout triggers even without RSI pullback when breadth is below 60%
+    c5_brk = _trend_df(310, 300, 100.0, 0.05)
+    c5_brk.loc[309, "close"] = float(c5_brk["high"].iloc[165:309].max()) + 1.5
+    c5_brk.loc[309, "high"] = c5_brk.loc[309, "close"] + 0.2
+    mid_brk = Decimal(str(round(float(c5_brk["close"].iloc[-1]), 4)))
+    snap_idio = human_swing_snapshot(
+        c5_brk, c15, c1h, c4h, now, mid_brk, cfg,
+        precomputed_btc_4h=(False, False),  # BTC neutral -> primary SWING off, IDIO allowed
+        precomputed_btc_1d_bull=True,
+        precomputed_breadth=(0.30, 0.30, 0.0),
+        rvol_1h=1.50,
+    )
+    assert snap_idio.signal == 1
+    assert snap_idio.mode == "IDIO_SWING"
+    assert snap_idio.reason == "idio_breakout_long"
+    assert snap_idio.eff_risk_frac == Decimal("0.007500")
+
+    # Pillar 5: CORE_TREND 4H Donchian-20 breakout + macro scaling + 3x capped notional
+    c4_brk = _trend_df(72, 14400, 80.0, 0.80)
+    c4_brk.loc[71, "close"] = float(c4_brk["high"].iloc[51:71].max()) + 2.0
+    c4_brk.loc[71, "high"] = c4_brk.loc[71, "close"] + 0.5
+    mid_c4 = Decimal(str(round(float(c4_brk["close"].iloc[-1]), 4)))
+    cs_bull = core_trend_snapshot(
+        c4_brk, now, mid_c4, cfg,
+        precomputed_btc_4h=(True, False),
+        precomputed_btc_1d_bull=True,
+    )
+    cs_bear = core_trend_snapshot(
+        c4_brk, now, mid_c4, cfg,
+        precomputed_btc_4h=(True, False),
+        precomputed_btc_1d_bull=False,
+    )
+    assert cs_bull.signal == 1
+    assert cs_bull.reason == "core_trend_4h_donchian_long"
+    assert cs_bull.eff_risk_frac == Decimal("0.004000")
+    assert cs_bear.eff_risk_frac == Decimal("0.002000")
+    # 3x capped notional <= 0.12 * 3 * equity = 36% equity
+    nom = core_trend_notional(
+        cap=Decimal("200000"),
+        equity=Decimal("10000"),
+        core_leverage=3,
+        eff_risk_frac=cs_bull.eff_risk_frac,
+        stop_pct=cs_bull.stop_pct,
+    )
+    assert Decimal("0") < nom <= Decimal("3600")
+
+
+@pytest.mark.asyncio
+async def test_c7_coordinator_core_trend_slot_isolation():
+    """Verify active CORE_TREND positions do NOT consume SWING's max_positions slots, and respect core_trend_max_pos."""
+    from controllers.market_making.human_swing import CoreTrendSnapshot, HumanSwingSnapshot
+
+    cfgs = [
+        PairConfig(
+            id=f"okx_pmm_{p.split('-')[0].lower()}",
+            trading_pair=p,
+            total_amount_quote=Decimal("200000"),
+            leverage=15 if p in ("BTC-USDT", "ETH-USDT") else 10,
+            signal_mode="human_swing",
+            long_only=False,
+            max_positions=1,
+            swing_tp_pct=Decimal("0.15"),
+            tp1_frac=Decimal("0.40"),
+            tp1_pct=Decimal("0.020"),
+            tp2_frac=Decimal("0.30"),
+            tp2_pct=Decimal("0.045"),
+            tp2_lock_pct=Decimal("0.015"),
+            enable_core_trend=True,
+            core_trend_max_pos=1,
+        )
+        for p in ("BTC-USDT", "ETH-USDT", "SOL-USDT")
+    ]
+    client = OKXPerpClient(api_key="k", secret_key="s", passphrase="p", trading_pairs=["BTC-USDT", "ETH-USDT", "SOL-USDT"])
+    for p, lev in [("BTC-USDT", 15), ("ETH-USDT", 15), ("SOL-USDT", 10)]:
+        client.trading_rules[p] = TradingRule(
+            trading_pair=p,
+            inst_id=f"{p}-SWAP",
+            contract_size=Decimal("0.01"),
+            min_order_size=Decimal("0.01"),
+            min_price_increment=Decimal("0.01"),
+            min_base_amount_increment=Decimal("0.01"),
+        )
+        client._contract_sizes[p] = Decimal("0.01")
+        client._leverage_by_pair[p] = lev
+    client._account_balances["USDT"] = Decimal("10000")
+    client._account_available_balances["USDT"] = Decimal("10000")
+    client._ready_flags.update({"trading_rules": True, "balances": True, "positions": True})
+
+    store = MarketDataStore(client, required_candles_configs(cfgs))
+    for p, px in [("BTC-USDT", Decimal("100")), ("ETH-USDT", Decimal("100")), ("SOL-USDT", Decimal("100"))]:
+        store.tickers[p] = BookTicker(trading_pair=p, best_bid=px - Decimal("0.02"), best_ask=px + Decimal("0.02"), updated_at=1000.0)
+
+    placed = []
+
+    async def fake_place(**kwargs):
+        ord_ = TrackedOrder(
+            client_order_id=f"bnt_{len(placed)+1}",
+            trading_pair=kwargs["trading_pair"],
+            trade_type=kwargs["side"],
+            order_type=kwargs["order_type"],
+            amount=kwargs["amount"],
+            price=kwargs.get("price") or Decimal("100"),
+            position_action=kwargs.get("position_action", PositionAction.OPEN),
+            state=OrderState.OPEN,
+        )
+        placed.append(kwargs)
+        return ord_
+
+    client.place_order = fake_place  # type: ignore[assignment]
+    pm = OKXPositionManager(client, store)
+    coord = StrategyCoordinator(cfgs, client, store, pm)
+
+    # 1. BTC opens a CORE_TREND position (core_trend_max_pos=1)
+    btc_ctrl = coord.controllers["BTC-USDT"]
+    btc_ctrl.snapshot = HumanSwingSnapshot(
+        candle_timestamp=1000.0, signal=0, stop_pct=Decimal("0.015"), trail_trig=Decimal("0.015"),
+        trail_pb=Decimal("0.005"), atr15=Decimal("0.5"), rsi9=Decimal("55"), er4h=Decimal("0.4"),
+        eff_risk_frac=Decimal("0.015"), regime_dir=1, reason="outside_swing_setup",
+    )
+    btc_ctrl.core_snapshot = CoreTrendSnapshot(
+        candle_timestamp=1000.0, signal=1, stop_pct=Decimal("0.05"), take_profit_pct=Decimal("0.50"),
+        atr4h=Decimal("1.5"), eff_risk_frac=Decimal("0.004"), reason="core_trend_4h_donchian_long",
+    )
+    await coord._human_swing_entry(btc_ctrl, now=1050.0)
+    assert pm.get_active("BTC-USDT") is not None
+    assert pm.get_active("BTC-USDT").spec.mode == "CORE_TREND"
+
+    # 2. ETH tries to open a second CORE_TREND -> blocked by core_trend_max_pos=1
+    eth_ctrl = coord.controllers["ETH-USDT"]
+    eth_ctrl.snapshot = btc_ctrl.snapshot
+    eth_ctrl.core_snapshot = btc_ctrl.core_snapshot
+    await coord._human_swing_entry(eth_ctrl, now=1050.0)
+    assert pm.get_active("ETH-USDT") is None
+    assert eth_ctrl.processed_data["reason"] == "max_core_trend_positions"
+
+    # 3. SOL tries to open a primary SWING (max_positions=1) -> ALLOWED despite BTC holding CORE_TREND!
+    sol_ctrl = coord.controllers["SOL-USDT"]
+    sol_ctrl.snapshot = HumanSwingSnapshot(
+        candle_timestamp=1000.0, signal=1, stop_pct=Decimal("0.015"), trail_trig=Decimal("0.015"),
+        trail_pb=Decimal("0.005"), atr15=Decimal("0.5"), rsi9=Decimal("42"), er4h=Decimal("0.4"),
+        eff_risk_frac=Decimal("0.015"), regime_dir=1, reason="human_swing_long", atr1h=Decimal("1.0"),
+    )
+    await coord._human_swing_entry(sol_ctrl, now=1050.0)
+    sol_pos = pm.get_active("SOL-USDT")
+    assert sol_pos is not None
+    assert sol_pos.spec.mode == "SWING"
+    assert sol_pos.spec.leverage == 10
+    assert sol_pos.spec.exit_plan.tp2_take_profit == Decimal("0.045")
+    assert sol_pos.spec.exit_plan.tp2_close_pct == Decimal("0.30")
+    assert sol_pos.spec.exit_plan.tp2_be_stop_loss_pct == Decimal("0.015")

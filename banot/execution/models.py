@@ -21,7 +21,7 @@ class TrailingStop(BaseModel):
 
 
 class TripleBarrierConfig(BaseModel):
-    """Exit barrier specification supporting full C6 SWING, CHOP_MR, CHOP_B3, reversion, and momentum."""
+    """Exit barrier specification supporting full C7 SWING (3-stage TP), CORE_TREND, CHOP_MR, CHOP_B3, reversion, and momentum."""
 
     stop_loss: Optional[Decimal] = None
     take_profit: Optional[Decimal] = None
@@ -38,9 +38,14 @@ class TripleBarrierConfig(BaseModel):
     tp1_close_pct: Optional[Decimal] = None
     tp1_order_type: OrderType = OrderType.LIMIT
     tp1_be_stop_loss_pct: Optional[Decimal] = None
+    tp2_take_profit: Optional[Decimal] = None
+    tp2_close_pct: Optional[Decimal] = None
+    tp2_order_type: OrderType = OrderType.LIMIT
+    tp2_be_stop_loss_pct: Optional[Decimal] = None
     trailing_arm_on_tp1: bool = False
     trailing_floor_pct: Optional[Decimal] = None
     chandelier_atr1h_mult: Optional[Decimal] = None
+    chandelier_atr4h_mult: Optional[Decimal] = None
     use_gross_pnl_triggers: bool = False
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -70,9 +75,14 @@ class TripleBarrierConfig(BaseModel):
             tp1_close_pct=self.tp1_close_pct,
             tp1_order_type=self.tp1_order_type,
             tp1_be_stop_loss_pct=self.tp1_be_stop_loss_pct * vol if self.tp1_be_stop_loss_pct is not None else None,
+            tp2_take_profit=self.tp2_take_profit * vol if self.tp2_take_profit is not None else None,
+            tp2_close_pct=self.tp2_close_pct,
+            tp2_order_type=self.tp2_order_type,
+            tp2_be_stop_loss_pct=self.tp2_be_stop_loss_pct * vol if self.tp2_be_stop_loss_pct is not None else None,
             trailing_arm_on_tp1=self.trailing_arm_on_tp1,
             trailing_floor_pct=self.trailing_floor_pct * vol if self.trailing_floor_pct is not None else None,
             chandelier_atr1h_mult=self.chandelier_atr1h_mult,
+            chandelier_atr4h_mult=self.chandelier_atr4h_mult,
             use_gross_pnl_triggers=self.use_gross_pnl_triggers,
         )
 
@@ -111,6 +121,8 @@ class ManagedPosition:
     open_order: Optional[TrackedOrder] = None
     tp1_order: Optional[TrackedOrder] = None
     tp1_orders: List[TrackedOrder] = field(default_factory=list)
+    tp2_partial_order: Optional[TrackedOrder] = None
+    tp2_partial_orders: List[TrackedOrder] = field(default_factory=list)
     tp2_order: Optional[TrackedOrder] = None
     close_order: Optional[TrackedOrder] = None
     failed_orders: List[TrackedOrder] = field(default_factory=list)
@@ -122,9 +134,11 @@ class ManagedPosition:
     cum_close_quote: Decimal = s_decimal_0
     cum_fees_quote: Decimal = s_decimal_0
 
-    # C6 exit progression state
+    # C6 / C7 exit progression state
     tp1_done: bool = False
     tp1_skipped_small: bool = False
+    tp2_partial_done: bool = False
+    tp2_partial_skipped_small: bool = False
     soft_be_triggered: bool = False
     peak_gross_pnl_pct: Optional[Decimal] = None
     trailing_stop_trigger_pct: Optional[Decimal] = None
@@ -173,6 +187,8 @@ class ManagedPosition:
             amt += self.close_order.executed_amount_base
         if self.tp1_order is not None and self.tp1_order is not self.close_order:
             amt += self.tp1_order.executed_amount_base
+        if self.tp2_partial_order is not None and self.tp2_partial_order is not self.close_order:
+            amt += self.tp2_partial_order.executed_amount_base
         if self.tp2_order is not None and self.tp2_order is not self.close_order:
             amt += self.tp2_order.executed_amount_base
         return amt
@@ -194,7 +210,7 @@ class ManagedPosition:
     @property
     def total_fees_quote(self) -> Decimal:
         fees = self.cum_fees_quote
-        for ord_ in (self.open_order, self.tp1_order, self.tp2_order, self.close_order):
+        for ord_ in (self.open_order, self.tp1_order, self.tp2_partial_order, self.tp2_order, self.close_order):
             if ord_ is not None:
                 fees += ord_.cumulative_fee_paid_quote
         return fees
@@ -220,7 +236,7 @@ class ManagedPosition:
         if closed_qty <= s_decimal_0 or self.entry_price <= s_decimal_0:
             return s_decimal_0
         close_quote = self.cum_close_quote
-        for ord_ in (self.tp1_order, self.tp2_order, self.close_order):
+        for ord_ in (self.tp1_order, self.tp2_partial_order, self.tp2_order, self.close_order):
             if ord_ is not None:
                 close_quote += ord_.executed_amount_quote
         if close_quote <= s_decimal_0:
@@ -267,6 +283,8 @@ class ManagedPosition:
             "status": self.status.value,
             "tp1_done": self.tp1_done,
             "tp1_skipped_small": self.tp1_skipped_small,
+            "tp2_partial_done": self.tp2_partial_done,
+            "tp2_partial_skipped_small": self.tp2_partial_skipped_small,
             "soft_be_triggered": self.soft_be_triggered,
             "peak_gross_pnl_pct": str(self.peak_gross_pnl_pct) if self.peak_gross_pnl_pct is not None else None,
             "trailing_stop_trigger_pct": (
@@ -281,7 +299,14 @@ class ManagedPosition:
     @classmethod
     def from_recovery_dict(cls, data: Dict[str, Any], exchange_amount: Decimal, exchange_entry_px: Decimal) -> "ManagedPosition":
         raw_plan = dict(data.get("exit_plan") or {})
-        for k in ("open_order_type", "take_profit_order_type", "stop_loss_order_type", "time_limit_order_type", "tp1_order_type"):
+        for k in (
+            "open_order_type",
+            "take_profit_order_type",
+            "stop_loss_order_type",
+            "time_limit_order_type",
+            "tp1_order_type",
+            "tp2_order_type",
+        ):
             if k in raw_plan and isinstance(raw_plan[k], int):
                 raw_plan[k] = OrderType(raw_plan[k])
             elif k in raw_plan and isinstance(raw_plan[k], str):
@@ -312,6 +337,8 @@ class ManagedPosition:
             opened_at=float(data.get("opened_at") or data.get("created_at") or time.time()),
             tp1_done=bool(data.get("tp1_done", False)),
             tp1_skipped_small=bool(data.get("tp1_skipped_small", False)),
+            tp2_partial_done=bool(data.get("tp2_partial_done", False)),
+            tp2_partial_skipped_small=bool(data.get("tp2_partial_skipped_small", False)),
             soft_be_triggered=bool(data.get("soft_be_triggered", False)),
             peak_gross_pnl_pct=(
                 Decimal(str(data["peak_gross_pnl_pct"])) if data.get("peak_gross_pnl_pct") is not None else None

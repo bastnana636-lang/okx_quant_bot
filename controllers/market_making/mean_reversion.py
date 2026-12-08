@@ -53,6 +53,10 @@ class MeanReversionSettings(BaseModel):
     tp1_frac: Decimal = Field(default=Decimal("0"), ge=0, le=1)
     tp1_pct: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
     tp1_be_lock_pct: Decimal = Field(default=Decimal("0.005"), gt=-1, lt=1)
+    # Champion C7 Pillar 3: optional 3-stage Maker TP2 partial exit + lock
+    tp2_frac: Decimal = Field(default=Decimal("0"), ge=0, le=1)
+    tp2_pct: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
+    tp2_lock_pct: Decimal = Field(default=Decimal("0.015"), gt=-1, lt=1)
     swing_trail_mode: Literal["pct", "chand_1h_live"] = "pct"
     trail_arm_mode: Literal["trig", "tp1", "trig_or_tp1"] = "trig"
     trail_atr_pb_mult: Decimal = Field(default=Decimal("1.5"), gt=0)
@@ -114,6 +118,20 @@ class MeanReversionSettings(BaseModel):
     idio_rs12_min: Decimal = Field(default=Decimal("0.020"), ge=0, lt=1)
     idio_rvol_min: Decimal = Field(default=Decimal("1.25"), gt=0)
     idio_risk_frac: Decimal = Field(default=Decimal("0.0075"), gt=0, lt=1)
+    # Champion C7 extensions (default-OFF for backward compatibility; enabled in conf/controllers/*.yml)
+    counter_macro_long_scale: Decimal = Field(default=Decimal("1.0"), ge=0, le=1)
+    counter_macro_short_scale: Decimal = Field(default=Decimal("1.0"), ge=0, le=1)
+    max_rvol_1h: Decimal = Field(default=Decimal("0"), ge=0)
+    rvol_climax_scale: Decimal = Field(default=Decimal("0"), ge=0, le=1)
+    idio_trigger_mode: Literal["pullback", "breakout"] = "pullback"
+    idio_breakout_bars: int = Field(default=144, ge=12, le=1000)
+    idio_max_positions: int = Field(default=2, ge=1, le=20)
+    enable_core_trend: bool = False
+    core_trend_risk_pct: Decimal = Field(default=Decimal("0.004"), gt=0, lt=1)
+    core_trend_leverage: int = Field(default=3, ge=1, le=20)
+    core_trend_max_pos: int = Field(default=2, ge=1, le=20)
+    core_trend_atr_mult: Decimal = Field(default=Decimal("3.0"), gt=0)
+    core_trend_time_limit: int = Field(default=1209600, ge=3600)
 
     @field_validator("chop_mr_max_margin_cap", mode="before")
     @classmethod
@@ -150,6 +168,13 @@ class MeanReversionSettings(BaseModel):
             raise ValueError("Order refresh must be shorter than the position time limit")
         if self.tp1_frac > 0 and self.tp1_pct > 0 and self.tp1_pct >= self.swing_tp_pct:
             raise ValueError("tp1_pct must be strictly smaller than swing_tp_pct")
+        if self.tp2_frac > 0 and self.tp2_pct > 0:
+            if self.tp2_pct >= self.swing_tp_pct:
+                raise ValueError("tp2_pct must be strictly smaller than swing_tp_pct")
+            if self.tp1_frac > 0 and self.tp1_pct > 0 and self.tp2_pct <= self.tp1_pct:
+                raise ValueError("tp2_pct must be strictly greater than tp1_pct")
+            if self.tp1_frac + self.tp2_frac >= Decimal("1"):
+                raise ValueError("tp1_frac + tp2_frac must be strictly less than 1")
         return self
 
     @property

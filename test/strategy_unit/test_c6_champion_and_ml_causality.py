@@ -144,3 +144,114 @@ def test_ml_meta_feature_store_zero_lookahead_and_purged_walkforward():
     )
     allow, mult, _ = wf_sc("ETH-USDT-SWAP", "LONG", 725)
     assert isinstance(allow, bool) and mult >= 0.0
+
+
+def test_c7_champion_features_zero_lookahead_and_accounting():
+    """Perturbing bars > cut_bar must not alter any trade or equity bar < cut_bar under Champion C7."""
+    ts, orig_data = _build_trending_synthetic_universe(n_bars=1800, seed=47)
+    cut_bar = 1250
+
+    c7_kwargs = dict(
+        execution="maker",
+        exit_execution="taker",
+        initial_capital=10000.0,
+        regime_filter=True,
+        enable_chop_mr=True,
+        enable_chop_b3=True,
+        chop_max_margin_cap=None,
+        chop_margin_ratio=0.05,
+        min_regime_age_bars=12,
+        fresh_regime_scale=0.0,
+        fresh_regime_breadth_exempt=0.85,
+        recycle_tp1_slots=True,
+        max_total_swing_positions=6,
+        signal_ranking="rs_er",
+        deprioritize_btc_broad=True,
+        btc_solo_trend=True,
+        solo_min_er4h=0.25,
+        solo_risk_scale=0.75,
+        # C7 5-pillar upgrades
+        counter_macro_long_scale=0.50,
+        max_rvol_1h=1.60,
+        rvol_climax_scale=0.40,
+        tp1_frac=0.40,
+        tp2_frac=0.30,
+        tp2_pct=0.045,
+        swing_tp=0.15,
+        tp2_lock_pct=0.015,
+        enable_idio_swing=True,
+        idio_trigger_mode="breakout",
+        idio_breakout_bars=72,
+        idio_er_min=0.25,
+        idio_rs12_min=0.005,
+        idio_rvol_min=1.05,
+        enable_core_trend=True,
+        core_trend_risk_pct=0.004,
+        core_trend_leverage=3.0,
+        core_trend_max_pos=2,
+        core_trend_atr_mult=3.0,
+    )
+
+    cash_o, trades_o, eq_o = trader.run_human_trading_simulation(
+        preloaded_data=(ts, orig_data),
+        **c7_kwargs,
+    )
+    pnl_sum = float(trades_o["net_pnl"].sum()) if len(trades_o) else 0.0
+    assert abs((10000.0 + pnl_sum) - cash_o) < 0.10
+    assert abs(float(eq_o["equity"].iloc[-1]) - cash_o) < 0.10
+
+    pert_data = {s: {k: v.copy() for k, v in d.items()} for s, d in orig_data.items()}
+    for s in trader.SYMBOLS:
+        for col in ("o", "h", "l", "c", "v", "ema12", "ema36", "ema144", "ema288", "atr14"):
+            pert_data[s][col][cut_bar + 1 :] *= 1.75
+
+    _, trades_p, eq_p = trader.run_human_trading_simulation(
+        preloaded_data=(ts, pert_data),
+        **c7_kwargs,
+    )
+    cut_ts = ts[cut_bar]
+    pd.testing.assert_frame_equal(
+        eq_o[eq_o["dt"] < cut_ts].reset_index(drop=True),
+        eq_p[eq_p["dt"] < cut_ts].reset_index(drop=True),
+    )
+    if len(trades_o) > 0:
+        cutoff_str = cut_ts.strftime("%Y-%m-%d %H:%M UTC")
+        pd.testing.assert_frame_equal(
+            trades_o[trades_o["exit_time"] < cutoff_str].reset_index(drop=True),
+            trades_p[trades_p["exit_time"] < cutoff_str].reset_index(drop=True),
+        )
+
+
+def test_c7_hybrid_chase_and_ml_v2_causality():
+    """Verify hybrid_chase entry mode accounting & V2 ML features zero-lookahead invariance."""
+    from ml_meta_filter import FEATURE_NAMES_V2, extract_feature_row_v2
+
+    ts, orig_data = _build_trending_synthetic_universe(n_bars=1200, seed=71)
+    cut = 850
+    pert_data = {s: {k: v.copy() for k, v in d.items()} for s, d in orig_data.items()}
+    for s in trader.SYMBOLS:
+        for col in ("o", "h", "l", "c", "v"):
+            pert_data[s][col][cut + 1 :] *= 2.1
+
+    reg_o = precompute_regime_features(ts, orig_data, trader.SYMBOLS)
+    reg_p = precompute_regime_features(ts, pert_data, trader.SYMBOLS)
+    cfg = RegimeConfig(require_btc_4h=True, min_breadth_frac=0.60)
+    st_o = build_meta_feature_store(ts, orig_data, trader.SYMBOLS, reg_o, compute_regime_masks(reg_o, trader.SYMBOLS, cfg), None)
+    st_p = build_meta_feature_store(ts, pert_data, trader.SYMBOLS, reg_p, compute_regime_masks(reg_p, trader.SYMBOLS, cfg), None)
+    for b in (400, 700, cut):
+        f_o = extract_feature_row_v2(st_o, "BTC-USDT-SWAP", "LONG", b)
+        f_p = extract_feature_row_v2(st_p, "BTC-USDT-SWAP", "LONG", b)
+        assert len(f_o) == len(FEATURE_NAMES_V2)
+        assert np.allclose(f_o, f_p, atol=1e-12, equal_nan=True)
+
+    cash_hc, tr_hc, eq_hc = trader.run_human_trading_simulation(
+        preloaded_data=(ts, orig_data),
+        entry_fill_mode="hybrid_chase",
+        tp1_frac=0.40,
+        tp2_frac=0.30,
+        tp2_pct=0.045,
+        swing_tp=0.15,
+    )
+    pnl_hc = float(tr_hc["net_pnl"].sum()) if len(tr_hc) else 0.0
+    assert abs((10000.0 + pnl_hc) - cash_hc) < 0.10
+    assert abs(float(eq_hc["equity"].iloc[-1]) - cash_hc) < 0.10

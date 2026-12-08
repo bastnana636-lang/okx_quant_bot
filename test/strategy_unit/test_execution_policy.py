@@ -304,12 +304,15 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.dd_derisk_thresh == D('0.08')
         assert runtime.dd_derisk_scale == D('0.50')
         assert runtime.eq_ma_days == 30
-        assert runtime.swing_tp_pct == D('0.08')
+        assert runtime.swing_tp_pct == D('0.15')
         assert runtime.soft_be_trig_pct == D('0')
         assert runtime.soft_be_lock_atr15_mult == D('-99.0')
-        assert runtime.tp1_frac == D('0.50')
+        assert runtime.tp1_frac == D('0.40')
         assert runtime.tp1_pct == D('0.020')
         assert runtime.tp1_be_lock_pct == D('0.005')
+        assert runtime.tp2_frac == D('0.30')
+        assert runtime.tp2_pct == D('0.045')
+        assert runtime.tp2_lock_pct == D('0.015')
         assert runtime.swing_trail_mode == 'chand_1h_live'
         assert runtime.trail_arm_mode == 'tp1'
         assert runtime.trail_atr_pb_mult == D('1.5')
@@ -331,10 +334,25 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.solo_min_er4h == D('0.32')
         assert runtime.solo_risk_scale == D('0.75')
         assert runtime.enable_idio_swing is True
-        assert runtime.idio_er_min == D('0.38')
+        assert runtime.idio_er_min == D('0.35')
         assert runtime.idio_rs12_min == D('0.020')
         assert runtime.idio_rvol_min == D('1.25')
         assert runtime.idio_risk_frac == D('0.0075')
+        assert runtime.counter_macro_long_scale == D('0.50')
+        assert runtime.counter_macro_short_scale == D('1.0')
+        assert runtime.max_rvol_1h == D('1.60')
+        assert runtime.rvol_climax_scale == D('0.40')
+        assert runtime.idio_trigger_mode == 'breakout'
+        assert runtime.idio_breakout_bars == 144
+        assert runtime.idio_max_positions == 2
+        assert runtime.enable_core_trend is (
+            runtime.trading_pair in {'BTC-USDT', 'ETH-USDT', 'SOL-USDT', 'XRP-USDT', 'SUI-USDT'}
+        )
+        assert runtime.core_trend_risk_pct == D('0.004')
+        assert runtime.core_trend_leverage == 3
+        assert runtime.core_trend_max_pos == 2
+        assert runtime.core_trend_atr_mult == D('3.0')
+        assert runtime.core_trend_time_limit == 1209600
 
 
 def test_human_swing_bidirectional_entry_and_sizing(policy):
@@ -791,13 +809,16 @@ def test_human_swing_champion_exit_barriers_configured_from_yaml(policy):
     actions = controller.create_actions_proposal()
     assert len(actions) == 1
     tb = actions[0].executor_config.triple_barrier_config
-    assert tb.take_profit == D("0.08")
+    assert tb.take_profit == D("0.15")
     assert tb.time_limit == 259200
     assert tb.soft_be_trigger_pct is None
     assert tb.soft_be_stop_loss_pct is None
     assert tb.tp1_take_profit == D("0.020")
-    assert tb.tp1_close_pct == D("0.50")
+    assert tb.tp1_close_pct == D("0.40")
     assert tb.tp1_be_stop_loss_pct == D("0.005")
+    assert tb.tp2_take_profit == D("0.045")
+    assert tb.tp2_close_pct == D("0.30")
+    assert tb.tp2_be_stop_loss_pct == D("0.015")
     assert tb.trailing_arm_on_tp1 is True
     assert tb.trailing_floor_pct == D("0.005")
     assert tb.chandelier_atr1h_mult == D("1.5")

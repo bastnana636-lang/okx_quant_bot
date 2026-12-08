@@ -42,7 +42,16 @@ def test_load_real_multi_pair_bot_config():
     assert btc.position_mode == PositionMode.ONEWAY
     assert btc.signal_mode == "human_swing"
     assert btc.tp1_pct == Decimal("0.020")
-    assert btc.tp1_frac == Decimal("0.50")
+    assert btc.tp1_frac == Decimal("0.40")
+    assert btc.tp2_pct == Decimal("0.045")
+    assert btc.tp2_frac == Decimal("0.30")
+    assert btc.tp2_lock_pct == Decimal("0.015")
+    assert btc.swing_tp_pct == Decimal("0.15")
+    assert btc.counter_macro_long_scale == Decimal("0.50")
+    assert btc.max_rvol_1h == Decimal("1.60")
+    assert btc.rvol_climax_scale == Decimal("0.40")
+    assert btc.idio_trigger_mode == "breakout"
+    assert btc.enable_core_trend is True
 
 
 def test_secrets_roundtrip_and_scrypt_compat(tmp_path: Path):
