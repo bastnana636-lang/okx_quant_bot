@@ -74,8 +74,9 @@ def policy():
     # Execute the real barrier method without importing the compiled exchange stack.
     tree = ast.parse((ROOT / 'hummingbot/strategy_v2/executors/position_executor/position_executor.py').read_text())
     executor = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'PositionExecutor')
-    method = next(node for node in executor.body if isinstance(node, ast.FunctionDef) and node.name == 'control_barriers')
-    exec(compile(ast.Module(body=[method], type_ignores=[]), '<production control_barriers>', 'exec'), scope)
+    for mname in ('control_barriers', 'control_tp2', 'control_trailing_stop', 'control_stop_loss', '_apply_sl_floor_lock', '_apply_tp2_be_lock'):
+        method = next(node for node in executor.body if isinstance(node, ast.FunctionDef) and node.name == mname)
+        exec(compile(ast.Module(body=[method], type_ignores=[]), f'<production {mname}>', 'exec'), scope)
     return SimpleNamespace(**scope)
 
 
@@ -286,12 +287,15 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.dd_derisk_thresh == D('0.08')
         assert runtime.dd_derisk_scale == D('0.50')
         assert runtime.eq_ma_days == 30
-        assert runtime.swing_tp_pct == D('0.08')
+        assert runtime.swing_tp_pct == D('0.15')
         assert runtime.soft_be_trig_pct == D('0')
         assert runtime.soft_be_lock_atr15_mult == D('-99.0')
-        assert runtime.tp1_frac == D('0.50')
+        assert runtime.tp1_frac == D('0.40')
         assert runtime.tp1_pct == D('0.020')
         assert runtime.tp1_be_lock_pct == D('0.005')
+        assert runtime.tp2_frac == D('0.30')
+        assert runtime.tp2_pct == D('0.045')
+        assert runtime.tp2_lock_pct == D('0.015')
         assert runtime.swing_trail_mode == 'chand_1h_live'
         assert runtime.trail_arm_mode == 'tp1'
         assert runtime.trail_atr_pb_mult == D('1.5')
@@ -313,10 +317,25 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.solo_min_er4h == D('0.32')
         assert runtime.solo_risk_scale == D('0.75')
         assert runtime.enable_idio_swing is True
-        assert runtime.idio_er_min == D('0.38')
+        assert runtime.idio_er_min == D('0.35')
         assert runtime.idio_rs12_min == D('0.020')
         assert runtime.idio_rvol_min == D('1.25')
         assert runtime.idio_risk_frac == D('0.0075')
+        assert runtime.counter_macro_long_scale == D('0.50')
+        assert runtime.counter_macro_short_scale == D('1.0')
+        assert runtime.max_rvol_1h == D('1.60')
+        assert runtime.rvol_climax_scale == D('0.40')
+        assert runtime.idio_trigger_mode == 'breakout'
+        assert runtime.idio_breakout_bars == 144
+        assert runtime.idio_max_positions == 2
+        assert runtime.enable_core_trend is (
+            runtime.trading_pair in {'BTC-USDT', 'ETH-USDT', 'SOL-USDT', 'XRP-USDT', 'SUI-USDT'}
+        )
+        assert runtime.core_trend_risk_pct == D('0.004')
+        assert runtime.core_trend_leverage == 3
+        assert runtime.core_trend_max_pos == 2
+        assert runtime.core_trend_atr_mult == D('3.0')
+        assert runtime.core_trend_time_limit == 1209600
 
 
 def test_human_swing_bidirectional_entry_and_sizing(policy):
@@ -773,13 +792,16 @@ def test_human_swing_champion_exit_barriers_configured_from_yaml(policy):
     actions = controller.create_actions_proposal()
     assert len(actions) == 1
     tb = actions[0].executor_config.triple_barrier_config
-    assert tb.take_profit == D("0.08")
+    assert tb.take_profit == D("0.15")
     assert tb.time_limit == 259200
     assert tb.soft_be_trigger_pct is None
     assert tb.soft_be_stop_loss_pct is None
     assert tb.tp1_take_profit == D("0.020")
-    assert tb.tp1_close_pct == D("0.50")
+    assert tb.tp1_close_pct == D("0.40")
     assert tb.tp1_be_stop_loss_pct == D("0.005")
+    assert tb.tp2_take_profit == D("0.045")
+    assert tb.tp2_close_pct == D("0.30")
+    assert tb.tp2_be_stop_loss_pct == D("0.015")
     assert tb.trailing_arm_on_tp1 is True
     assert tb.trailing_floor_pct == D("0.005")
     assert tb.chandelier_atr1h_mult == D("1.5")
@@ -797,6 +819,177 @@ def test_human_swing_champion_exit_barriers_configured_from_yaml(policy):
     # -0.8 * 0.75 / 99.98 = -0.006001
     assert tb_opt.soft_be_stop_loss_pct < Decimal("0")
     assert abs(tb_opt.soft_be_stop_loss_pct - D("-0.006001")) <= D("0.00001")
+
+
+def test_c7_core_trend_entry_isolated_slots_and_idio_cap(policy):
+    from controllers.market_making.human_swing import CoreTrendSnapshot, HumanSwingSnapshot
+
+    provider = MagicMock()
+    provider.time.return_value = 1800000000
+    provider.ready = True
+    provider._human_swing_open_risk_meta = {
+        "ETH-USDT": {"mode": "SWING", "side": 1, "entry_price": 2000.0, "stop_loss": 1950.0},
+        "SOL-USDT": {"mode": "SWING", "side": 1, "entry_price": 100.0, "stop_loss": 97.0},
+        "XRP-USDT": {"mode": "SWING", "side": 1, "entry_price": 1.0, "stop_loss": 0.97},
+    }
+    connector = provider.get_connector.return_value
+    connector.account_positions = {
+        "ETH-USDT": SimpleNamespace(trading_pair="ETH-USDT", amount=D("1"), unrealized_pnl=D("0")),
+        "SOL-USDT": SimpleNamespace(trading_pair="SOL-USDT", amount=D("1"), unrealized_pnl=D("0")),
+        "XRP-USDT": SimpleNamespace(trading_pair="XRP-USDT", amount=D("1"), unrealized_pnl=D("0")),
+    }
+    connector.in_flight_orders = {}
+    connector.get_leverage.return_value = 15
+    connector.get_balance.return_value = D("10000")
+    connector.get_available_balance.return_value = D("10000")
+    provider.get_price_by_type.side_effect = lambda c, p, kind: {
+        PriceType.BestBid: D("99.98"), PriceType.BestAsk: D("100.02"), PriceType.MidPrice: D("100.00"),
+    }[kind]
+    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
+    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
+    provider.get_trading_rules.return_value = SimpleNamespace(
+        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0")
+    )
+
+    cfg_data = yaml.safe_load((ROOT / "conf/controllers/conf_okx_pmm_btc.yml").read_text())
+    cfg_data["id"] = "test_core_btc"
+    controller = policy.PMMSimpleController(policy.PMMSimpleConfig(**cfg_data), provider)
+    controller._snapshot = HumanSwingSnapshot(
+        candle_timestamp=1799999700, signal=0, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
+        rsi9=D("55.0"), er4h=D("0.35"), eff_risk_frac=D("0.015"),
+        regime_dir=1, reason="outside_swing_setup", atr1h=D("1.20"), atr4h=D("2.50"),
+    )
+    controller._core_snapshot = CoreTrendSnapshot(
+        candle_timestamp=1799995200, signal=1, stop_pct=D("0.075"),
+        take_profit_pct=D("0.50"), atr4h=D("2.50"), eff_risk_frac=D("0.004"),
+        reason="core_trend_4h_donchian_long",
+    )
+    # 3 SWING slots full, yet CORE_TREND uses its own isolated pool (core_trend_max_pos=2)
+    actions = controller.create_actions_proposal()
+    assert len(actions) == 1
+    ex_cfg = actions[0].executor_config
+    assert ex_cfg.level_id == "core_trend_buy"
+    assert ex_cfg.triple_barrier_config.chandelier_atr4h_mult == D("3.0")
+    assert ex_cfg.triple_barrier_config.time_limit == 1209600
+    assert ex_cfg.triple_barrier_config.take_profit == D("0.50")
+    assert provider._human_swing_open_risk_meta["BTC-USDT"]["mode"] == "CORE_TREND"
+
+    # When 2 OTHER CORE_TREND positions are already open, a 3rd CORE_TREND is blocked
+    provider._human_swing_open_risk_meta["SUI-USDT"] = {"mode": "CORE_TREND", "side": 1, "entry_price": 2.0, "stop_loss": 1.8}
+    provider._human_swing_open_risk_meta["ETH-USDT"] = {"mode": "CORE_TREND", "side": 1, "entry_price": 2000.0, "stop_loss": 1850.0}
+    controller._last_entry_candle = None
+    assert controller.create_actions_proposal() == []
+    assert controller.processed_data["reason"] == "max_core_trend_positions"
+
+    # IDIO_SWING respects idio_max_positions=2
+    cfg_ada = yaml.safe_load((ROOT / "conf/controllers/conf_okx_pmm_ada.yml").read_text())
+    cfg_ada["id"] = "test_idio_ada"
+    ctrl_ada = policy.PMMSimpleController(policy.PMMSimpleConfig(**cfg_ada), provider)
+    connector.get_leverage.return_value = 10
+    provider._human_swing_open_risk_meta = {
+        "DOGE-USDT": {"mode": "IDIO_SWING", "side": 1, "entry_price": 0.1, "stop_loss": 0.095},
+        "XRP-USDT": {"mode": "IDIO_SWING", "side": 1, "entry_price": 1.0, "stop_loss": 0.95},
+    }
+    connector.account_positions = {
+        "DOGE-USDT": SimpleNamespace(trading_pair="DOGE-USDT", amount=D("10"), unrealized_pnl=D("0")),
+        "XRP-USDT": SimpleNamespace(trading_pair="XRP-USDT", amount=D("10"), unrealized_pnl=D("0")),
+    }
+    ctrl_ada._snapshot = HumanSwingSnapshot(
+        candle_timestamp=1799999700, signal=1, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
+        rsi9=D("42.0"), er4h=D("0.40"), eff_risk_frac=D("0.0075"),
+        regime_dir=0, reason="idio_breakout_long", mode="IDIO_SWING",
+    )
+    assert ctrl_ada.create_actions_proposal() == []
+    assert ctrl_ada.processed_data["reason"] == "max_idio_positions"
+
+
+def test_triple_barrier_c7_tp2_and_chand4h_fields(policy):
+    tb = policy.TripleBarrierConfig(
+        take_profit=D("0.15"),
+        stop_loss=D("0.015"),
+        tp1_take_profit=D("0.020"),
+        tp1_close_pct=D("0.40"),
+        tp1_be_stop_loss_pct=D("0.005"),
+        tp2_take_profit=D("0.045"),
+        tp2_close_pct=D("0.30"),
+        tp2_order_type=OrderType.LIMIT,
+        tp2_be_stop_loss_pct=D("0.015"),
+        trailing_stop=policy.TrailingStop(activation_price=D("0.020"), trailing_delta=D("0.015")),
+        chandelier_atr4h_mult=D("3.0"),
+        use_gross_pnl_triggers=True,
+    )
+    scaled = tb.new_instance_with_adjusted_volatility(2.0)
+    assert scaled.tp2_take_profit == D("0.090")
+    assert scaled.tp2_close_pct == D("0.30")
+    assert scaled.tp2_be_stop_loss_pct == D("0.030")
+    assert scaled.chandelier_atr4h_mult == D("3.0")
+
+    # Verify control_tp2 splits 30% of original entry amount even after 40% TP1 filled, and raises SL floor to +1.5%
+    tb_swing = policy.TripleBarrierConfig(
+        take_profit=D("0.15"),
+        stop_loss=D("0.015"),
+        tp1_take_profit=D("0.020"),
+        tp1_close_pct=D("0.40"),
+        tp1_be_stop_loss_pct=D("0.005"),
+        tp2_take_profit=D("0.045"),
+        tp2_close_pct=D("0.30"),
+        tp2_order_type=OrderType.LIMIT,
+        tp2_be_stop_loss_pct=D("0.015"),
+        trailing_stop=policy.TrailingStop(activation_price=D("0.020"), trailing_delta=D("0.015")),
+        trailing_arm_on_tp1=True,
+        trailing_floor_pct=D("0.005"),
+        use_gross_pnl_triggers=True,
+    )
+    ex = MagicMock()
+    ex.config = SimpleNamespace(
+        id="ex1", connector_name="okx_perpetual", trading_pair="BTC-USDT",
+        side=TradeType.BUY, triple_barrier_config=tb_swing,
+    )
+    ex.entry_price = D("100")
+    ex.open_filled_amount = D("10")
+    ex.amount_to_close = D("6")  # 40% TP1 already filled
+    ex._open_order = None
+    ex._tp1_limit_order = None
+    ex._tp1_done = True
+    ex._tp2_limit_order = None
+    ex._tp2_done = False
+    ex._tp2_skipped_small = False
+    ex._tp2_orders = []
+    ex._cum_close_filled_amount = D("4")
+    ex._effective_sl_floor_pct = D("0.005")
+    ex.tp2_price = D("104.5")
+    ex.close_position_action = "CLOSE"
+    ex.close_order_side = TradeType.SELL
+    ex.trading_rules = SimpleNamespace(min_order_size=D("0.01"), min_notional_size=D("1"))
+    ex.connectors = {"okx_perpetual": SimpleNamespace(quantize_order_amount=lambda trading_pair, amount: amount.quantize(D("0.01")))}
+    ex.place_order.return_value = "tp2_ord_1"
+
+    policy.control_tp2.__globals__["TrackedOrder"] = lambda order_id: SimpleNamespace(
+        order_id=order_id, is_filled=True, is_done=True, executed_amount_base=D("3")
+    )
+    policy.control_tp2(ex)
+    ex.place_order.assert_called_once()
+    assert ex.place_order.call_args.kwargs["amount"] == D("3.00")
+    assert ex.place_order.call_args.kwargs["price"] == D("104.5")
+
+    # Simulate TP2 fill -> SL floor promoted to +1.5% and Chandelier trailing honors +1.5% floor
+    ex._apply_sl_floor_lock = lambda lock: policy._apply_sl_floor_lock(ex, lock)
+    ex._apply_tp2_be_lock = lambda: policy._apply_tp2_be_lock(ex)
+    ex.control_stop_loss = lambda: policy.control_stop_loss(ex)
+    ex.current_gross_pnl_pct = D("0.046")
+    ex._peak_gross_pnl_pct = D("0.046")
+    ex._trailing_stop_trigger_pct = None
+    ex.status = policy.RunnableStatus.RUNNING
+    policy.control_tp2(ex)
+    assert ex._tp2_done is True
+    assert ex._effective_sl_floor_pct == D("0.015")
+
+    # Even if Chandelier delta is wide (4%), candidate is floored at +1.5%
+    ex.config.triple_barrier_config.trailing_stop.trailing_delta = D("0.040")
+    policy.control_trailing_stop(ex)
+    assert ex._trailing_stop_trigger_pct == D("0.015")
 
 
 

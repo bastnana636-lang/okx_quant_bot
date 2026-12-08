@@ -102,6 +102,7 @@ def precompute_regime_features(
 
         atr15 = _wilder_atr(df15["h"], df15["l"], df15["c"], period=14)
         atr1h = _wilder_atr(df1h["h"], df1h["l"], df1h["c"], period=14)
+        atr4h = _wilder_atr(df4h["h"], df4h["l"], df4h["c"], period=14)
 
         ema20_1h = df1h["c"].ewm(span=20, adjust=False).mean()
         df1h["ema20"] = ema20_1h
@@ -116,22 +117,36 @@ def precompute_regime_features(
         er4h_net = (df4h["c"] - df4h["c"].shift(18)).abs()
         er4h_path = df4h["c"].diff().abs().rolling(18, min_periods=18).sum().replace(0.0, np.nan)
         er4h_18 = er4h_net / er4h_path
+        hh4h_20 = df4h["h"].rolling(20, min_periods=20).max().shift(1)
+        ll4h_20 = df4h["l"].rolling(20, min_periods=20).min().shift(1)
+        brk_4h_long = df4h["c"] > hh4h_20
+        brk_4h_short = df4h["c"] < ll4h_20
         df4h["ema20"] = ema20_4h
         sym_4h[s] = df4h
 
         features[s] = {
             "atr15m": _align(atr15),
             "atr1h": _align(atr1h),
+            "atr4h": _align(atr4h),
             "bull_4h": _align(bull_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "bear_4h": _align(bear_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "er4h_18": _align(er4h_18, fill_val=0.0, dtype=np.float64),
             "ret12h": _align(df1h["ret12"], fill_val=0.0, dtype=np.float64),
+            "brk_4h_long": _align(brk_4h_long.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
+            "brk_4h_short": _align(brk_4h_short.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
         }
 
-    # Causal 7-day (168h) rolling return correlation with BTC on completed 1H bars
+    # Causal 24h (1D) BTC macro trend on completed UTC-aligned 24h bars
     btc_sym = "BTC-USDT-SWAP" if "BTC-USDT-SWAP" in features else symbols[0]
+    btc_sd = market_data[btc_sym]
+    df_btc_1d = _resample_completed(btc_sd["o"], btc_sd["h"], btc_sd["l"], btc_sd["c"], btc_sd["v"], bar_start_idx, "24h")
+    ema50_1d = df_btc_1d["c"].ewm(span=50, adjust=False).mean()
+    btc_1d_bull = _align((df_btc_1d["c"] > ema50_1d).astype(float), fill_val=1.0, dtype=np.float64) > 0.5
+
+    # Causal 7-day (168h) rolling return correlation with BTC on completed 1H bars
     btc_ret1h = sym_1h[btc_sym]["ret1h"]
     for s in symbols:
+        features[s]["btc_1d_bull"] = btc_1d_bull
         if s == btc_sym:
             features[s]["corr_btc_7d"] = np.ones(n_bars, dtype=np.float64)
         else:
@@ -342,7 +357,7 @@ def compute_dd_derisk_multiplier(
     eq_ma_days: int = 30,
     eq_ma_min_days: int = 10,
 ) -> float:
-    """Scale down risk when drawdown >= dd_thresh and equity < its trailing daily MA."""
+    """Scale down risk when drawdown >= dd_thresh and equity is below its daily MA."""
     if peak_equity <= 0.0 or curr_equity <= 0.0 or dd_thresh <= 0.0 or dd_scale >= 1.0:
         return 1.0
     curr_dd = (peak_equity - curr_equity) / peak_equity

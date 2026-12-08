@@ -137,6 +137,7 @@ def _ref_snapshot(c5, c15, c1h, c4h, now, mid, settings, btc4h=None, peer_feeds=
 
     atr15 = _ref_wilder_atr(f15, period=settings.atr_length)
     atr1h = _ref_wilder_atr(f1h, period=settings.atr_length)
+    atr4h = _ref_wilder_atr(f4, period=settings.atr_length)
     atr15_pct = atr15 / float(mid)
     stop_pct_f = max(float(settings.min_stop_loss), float(settings.atr_stop_multiplier) * atr15_pct)
     if settings.adaptive_trail:
@@ -205,6 +206,7 @@ def _ref_snapshot(c5, c15, c1h, c4h, now, mid, settings, btc4h=None, peer_feeds=
         regime_dir=regime_dir,
         reason=reason,
         atr1h=Decimal(f"{atr1h:.8f}"),
+        atr4h=Decimal(f"{atr4h:.8f}"),
     )
 
 

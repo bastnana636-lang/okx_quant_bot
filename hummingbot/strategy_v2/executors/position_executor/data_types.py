@@ -30,9 +30,14 @@ class TripleBarrierConfig(BaseModel):
     tp1_close_pct: Optional[Decimal] = None
     tp1_order_type: OrderType = OrderType.LIMIT
     tp1_be_stop_loss_pct: Optional[Decimal] = None
+    tp2_take_profit: Optional[Decimal] = None
+    tp2_close_pct: Optional[Decimal] = None
+    tp2_order_type: OrderType = OrderType.LIMIT
+    tp2_be_stop_loss_pct: Optional[Decimal] = None
     trailing_arm_on_tp1: bool = False
     trailing_floor_pct: Optional[Decimal] = None
     chandelier_atr1h_mult: Optional[Decimal] = None
+    chandelier_atr4h_mult: Optional[Decimal] = None
     use_gross_pnl_triggers: bool = False
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -61,9 +66,14 @@ class TripleBarrierConfig(BaseModel):
             tp1_close_pct=self.tp1_close_pct,
             tp1_order_type=self.tp1_order_type,
             tp1_be_stop_loss_pct=self.tp1_be_stop_loss_pct * vol if self.tp1_be_stop_loss_pct is not None else None,
+            tp2_take_profit=self.tp2_take_profit * vol if self.tp2_take_profit is not None else None,
+            tp2_close_pct=self.tp2_close_pct,
+            tp2_order_type=self.tp2_order_type,
+            tp2_be_stop_loss_pct=self.tp2_be_stop_loss_pct * vol if self.tp2_be_stop_loss_pct is not None else None,
             trailing_arm_on_tp1=self.trailing_arm_on_tp1,
             trailing_floor_pct=self.trailing_floor_pct * vol if self.trailing_floor_pct is not None else None,
             chandelier_atr1h_mult=self.chandelier_atr1h_mult,
+            chandelier_atr4h_mult=self.chandelier_atr4h_mult,
             use_gross_pnl_triggers=self.use_gross_pnl_triggers,
         )
 
