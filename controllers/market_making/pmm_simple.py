@@ -5,19 +5,19 @@ from typing import Literal, Optional, Tuple
 
 from pydantic import Field, field_validator
 
-from controllers.market_making.mean_reversion import MeanReversionSettings, calculate_barriers, calculate_snapshot
-from hummingbot.core.data_type.common import MarketDict, OrderType, PositionAction, PositionMode, PriceType, TradeType
-from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
-from hummingbot.strategy_v2.controllers.controller_base import ControllerBase, ControllerConfigBase
-from hummingbot.strategy_v2.executors.data_types import ConnectorPair
-from hummingbot.strategy_v2.executors.position_executor.data_types import (
+from banot.execution.models import TrailingStop, TripleBarrierConfig
+from banot.strategy.compat import (
+    ConnectorPair,
+    ControllerBase,
+    ControllerConfigBase,
+    CreateExecutorAction,
+    MarketDict,
     PositionExecutorConfig,
-    TrailingStop,
-    TripleBarrierConfig,
+    StopExecutorAction,
+    parse_enum_value,
 )
-from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
-from hummingbot.strategy_v2.models.executors import CloseType
-from hummingbot.strategy_v2.utils.common import parse_enum_value
+from banot.types import CandlesConfig, CloseType, OrderType, PositionAction, PositionMode, PriceType, TradeType
+from controllers.market_making.mean_reversion import MeanReversionSettings, calculate_barriers, calculate_snapshot
 
 
 class PMMSimpleConfig(ControllerConfigBase, MeanReversionSettings):
@@ -226,7 +226,7 @@ class PMMSimpleController(ControllerBase):
     def _limit_close_exchange_position(self, target_quote: Decimal):
         from decimal import Decimal
 
-        from hummingbot.core.data_type.common import OrderType, PositionAction, PriceType
+        from banot.types import OrderType, PositionAction, PriceType
 
         connector = self.market_data_provider.get_connector(self.config.connector_name)
         rules = self.market_data_provider.get_trading_rules(self.config.connector_name, self.config.trading_pair)

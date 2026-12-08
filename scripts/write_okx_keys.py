@@ -1,6 +1,6 @@
 """Encrypt OKX API credentials locally for banot.
 
-Writes encrypted credentials via ``Security.update_secure_config`` using
+Writes encrypted credentials via ``banot.config.secrets.save_okx_credentials`` using
 ``conf/.setup_keys.json`` and ``HBOT_PASSWORD``. Always deletes the plaintext
 key file before exiting.
 """
@@ -24,28 +24,23 @@ def main() -> None:
         sys.exit(1)
     try:
         payload = json.loads(KEYS_PATH.read_text(encoding="utf-8"))
-        from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger, store_password_verification
-        from hummingbot.client.config.config_helpers import ClientConfigAdapter
-        from hummingbot.client.config.security import Security
-        from hummingbot.client.settings import AllConnectorSettings
-
-        secrets = ETHKeyFileSecretManger(password)
-        if Security.new_password_required():
-            store_password_verification(secrets)
-        if not Security.login(secrets):
-            sys.stderr.write("invalid password\n")
-            sys.exit(1)
-        config_keys = AllConnectorSettings.get_connector_config_keys("okx_perpetual")
-        if config_keys is None:
-            sys.stderr.write("okx_perpetual connector is unavailable\n")
-            sys.exit(1)
-        cfg = ClientConfigAdapter(config_keys)
         for field in ("okx_perpetual_api_key", "okx_perpetual_secret_key", "okx_perpetual_passphrase"):
             if not payload.get(field):
                 sys.stderr.write(f"missing {field}\n")
                 sys.exit(1)
-            setattr(cfg, field, payload[field])
-        Security.update_secure_config(cfg)
+
+        from banot.config.secrets import save_okx_credentials
+
+        save_okx_credentials(
+            password=password,
+            api_key=payload["okx_perpetual_api_key"],
+            secret_key=payload["okx_perpetual_secret_key"],
+            passphrase=payload["okx_perpetual_passphrase"],
+            conf_dir=ROOT / "conf",
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
     finally:
         KEYS_PATH.unlink(missing_ok=True)
     print("okx_perpetual keys saved")

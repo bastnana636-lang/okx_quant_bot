@@ -18,10 +18,10 @@ else
 fi
 
 if [ "$action" = status ]; then
-    exec "$PYTHON" -m hummingbot.cli.main status
+    exec "$PYTHON" -m banot.cli.main status
 fi
 
-if output=$("$PYTHON" -m hummingbot.cli.main stop 2>&1); then
+if output=$("$PYTHON" -m banot.cli.main stop 2>&1); then
     printf '%s\n' "$output"
 else
     code=$?

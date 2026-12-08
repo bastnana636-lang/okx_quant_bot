@@ -189,7 +189,7 @@ def _local_python_exec(password: str, script: str) -> subprocess.CompletedProces
 def verify_password(password: str) -> None:
     script = (
         "import os, sys\n"
-        "from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger, validate_password\n"
+        "from banot.config.secrets import ETHKeyFileSecretManger, validate_password\n"
         "ok = validate_password(ETHKeyFileSecretManger(os.environ['HBOT_PASSWORD']))\n"
         "sys.exit(0 if ok else 1)\n"
     )

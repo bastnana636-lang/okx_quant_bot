@@ -1,0 +1,290 @@
+"""Phase 3 unit tests: OKXPositionManager C6 exit lifecycle, partial fills, and restart recovery."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import pytest
+
+from banot.execution.models import PositionSpec, TrailingStop, TripleBarrierConfig
+from banot.execution.position_manager import OKXPositionManager
+from banot.storage.db import LedgerDB
+from banot.types import (
+    BookTicker,
+    CloseType,
+    ExchangePosition,
+    OrderState,
+    OrderType,
+    PositionAction,
+    PositionSide,
+    PositionStatus,
+    PriceType,
+    TrackedOrder,
+    TradeFillEvent,
+    TradeType,
+    TradingRule,
+)
+
+
+class FakeOKXClient:
+    def __init__(self):
+        self.name = "okx_perpetual"
+        self.trading_pairs = ["BTC-USDT"]
+        self.trading_rules = {
+            "BTC-USDT": TradingRule(
+                trading_pair="BTC-USDT",
+                inst_id="BTC-USDT-SWAP",
+                contract_size=Decimal("0.01"),
+                min_order_size=Decimal("0.01"),
+                min_price_increment=Decimal("0.1"),
+                min_base_amount_increment=Decimal("0.01"),
+                min_notional_size=Decimal("5"),
+            )
+        }
+        self.account_positions: Dict[str, ExchangePosition] = {}
+        self.orders: Dict[str, TrackedOrder] = {}
+        self.placed: List[TrackedOrder] = []
+        self.cancelled: List[str] = []
+        self._seq = 0
+
+    def get_trading_rule(self, pair: str) -> TradingRule:
+        return self.trading_rules[pair]
+
+    def get_position(self, pair: str) -> Optional[ExchangePosition]:
+        return self.account_positions.get(pair)
+
+    def quantize_order_price(self, pair: str, price: Decimal) -> Decimal:
+        step = self.trading_rules[pair].min_price_increment
+        return (price / step).to_integral_value() * step
+
+    def quantize_order_amount(self, pair: str, amount: Decimal) -> Decimal:
+        rule = self.trading_rules[pair]
+        q = (amount // rule.min_base_amount_increment) * rule.min_base_amount_increment
+        return q if q >= rule.min_order_size else Decimal("0")
+
+    async def place_order(
+        self,
+        *,
+        trading_pair: str,
+        side: TradeType,
+        order_type: OrderType,
+        amount: Decimal,
+        price: Optional[Decimal] = None,
+        position_action: PositionAction = PositionAction.OPEN,
+        leverage: Optional[int] = None,
+        reduce_only: bool = False,
+        client_order_id: Optional[str] = None,
+    ) -> TrackedOrder:
+        self._seq += 1
+        cid = client_order_id or f"bnt_test_{self._seq}"
+        ord_ = TrackedOrder(
+            client_order_id=cid,
+            trading_pair=trading_pair,
+            trade_type=side,
+            order_type=order_type,
+            amount=self.quantize_order_amount(trading_pair, amount),
+            price=price or Decimal("0"),
+            position_action=position_action,
+            leverage=leverage or 1,
+            exchange_order_id=f"ex_{self._seq}",
+            state=OrderState.OPEN,
+        )
+        self.orders[cid] = ord_
+        self.placed.append(ord_)
+        return ord_
+
+    async def cancel_order(self, trading_pair: str, client_order_id: str) -> bool:
+        self.cancelled.append(client_order_id)
+        ord_ = self.orders[client_order_id]
+        ord_.transition_state(OrderState.CANCELED)
+        return True
+
+    def fill_order(self, order: TrackedOrder, qty: Decimal, px: Decimal, fee: Decimal = Decimal("0")) -> None:
+        self._seq += 1
+        fill = TradeFillEvent(
+            trade_id=f"t_{self._seq}",
+            client_order_id=order.client_order_id,
+            exchange_order_id=order.exchange_order_id or "",
+            trading_pair=order.trading_pair,
+            trade_type=order.trade_type,
+            order_type=order.order_type,
+            fill_price=px,
+            fill_base_amount=qty,
+            fill_quote_amount=qty * px,
+            fee_quote=fee,
+            fee_asset="USDT",
+            timestamp=1000.0 + self._seq,
+            position_action=order.position_action,
+        )
+        order.apply_fill(fill)
+        # Update simulated exchange net position
+        signed = qty if order.trade_type == TradeType.BUY else -qty
+        prev = self.account_positions.get(order.trading_pair)
+        new_amt = (prev.amount if prev else Decimal("0")) + signed
+        if new_amt == 0:
+            self.account_positions.pop(order.trading_pair, None)
+        else:
+            self.account_positions[order.trading_pair] = ExchangePosition(
+                trading_pair=order.trading_pair,
+                position_side=PositionSide.LONG if new_amt > 0 else PositionSide.SHORT,
+                amount=new_amt,
+                entry_price=px,
+            )
+
+
+class FakeMarketData:
+    def __init__(self, mid: Decimal):
+        self.mid = mid
+
+    def get_price_by_type(self, _conn: str, _pair: str, _ptype: PriceType) -> Decimal:
+        return self.mid
+
+
+def _c6_swing_spec(amount: Decimal = Decimal("1.0"), entry_px: Decimal = Decimal("100000")) -> PositionSpec:
+    return PositionSpec(
+        controller_id="okx_pmm_btc",
+        trading_pair="BTC-USDT",
+        side=TradeType.BUY,
+        amount=amount,
+        entry_price=entry_px,
+        leverage=15,
+        mode="SWING",
+        refresh_time_s=300,
+        created_at=1000.0,
+        exit_plan=TripleBarrierConfig(
+            stop_loss=Decimal("0.02"),
+            take_profit=Decimal("0.08"),
+            time_limit=259200,
+            trailing_stop=TrailingStop(activation_price=Decimal("0.02"), trailing_delta=Decimal("0.015")),
+            open_order_type=OrderType.LIMIT_MAKER,
+            take_profit_order_type=OrderType.LIMIT,
+            stop_loss_order_type=OrderType.MARKET,
+            time_limit_order_type=OrderType.MARKET,
+            tp1_take_profit=Decimal("0.02"),
+            tp1_close_pct=Decimal("0.50"),
+            tp1_order_type=OrderType.LIMIT,
+            tp1_be_stop_loss_pct=Decimal("0.005"),
+            trailing_arm_on_tp1=True,
+            trailing_floor_pct=Decimal("0.005"),
+            chandelier_atr1h_mult=Decimal("1.5"),
+            use_gross_pnl_triggers=True,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_c6_full_swing_tp1_be_lock_chandelier_exit(tmp_path: Path):
+    okx = FakeOKXClient()
+    md = FakeMarketData(Decimal("100000"))
+    db = LedgerDB(db_path=tmp_path / "test.sqlite")
+    closed: list = []
+    pm = OKXPositionManager(okx, md, ledger=db, on_position_closed=closed.append)
+    pm.live_atr1h["BTC-USDT"] = Decimal("1000")  # 1.5 * 1000 / 100000 = 1.5% pullback
+
+    try:
+        pos = await pm.open_position(_c6_swing_spec())
+        assert pos.status == PositionStatus.OPENING
+        assert pos.open_order is not None
+
+        # Entry fills completely
+        okx.fill_order(pos.open_order, Decimal("1.0"), Decimal("100000"))
+        await pm.on_tick(now=1010.0)
+
+        assert pos.status == PositionStatus.ACTIVE
+        assert pos.tp1_order is not None and pos.tp1_order.amount == Decimal("0.50")
+        assert pos.tp1_order.price == Decimal("102000.0")
+        assert pos.tp2_order is not None and pos.tp2_order.amount == Decimal("0.50")
+        assert pos.tp2_order.price == Decimal("108000.0")
+        assert pos.is_tp1_protected is False
+
+        # TP1 fills at +2%
+        md.mid = Decimal("102100")
+        okx.fill_order(pos.tp1_order, Decimal("0.50"), Decimal("102000.0"))
+        await pm.on_tick(now=1020.0)
+
+        assert pos.tp1_done is True
+        assert pos.is_tp1_protected is True
+        assert pos.effective_sl_floor_pct == Decimal("0.005")
+        assert pos.remaining_amount == Decimal("0.50")
+        # Chandelier armed: peak=0.021, delta=0.015 -> candidate=0.006 (> floor 0.005)
+        assert pos.trailing_stop_trigger_pct == Decimal("0.006")
+
+        # Surge to +5% -> Chandelier ratchets to 0.05 - 0.015 = 0.035
+        md.mid = Decimal("105000")
+        await pm.on_tick(now=1030.0)
+        assert pos.trailing_stop_trigger_pct == Decimal("0.035")
+
+        # Pull back to +3.4% (< 0.035) -> triggers TRAILING_STOP market close for remaining 0.50
+        md.mid = Decimal("103400")
+        await pm.on_tick(now=1040.0)
+        assert pos.status == PositionStatus.CLOSING
+        assert pos.close_type == CloseType.TRAILING_STOP
+        assert pos.tp2_order is None  # resting TP2 was cancelled
+        assert pos.close_order is not None
+        assert pos.close_order.order_type == OrderType.MARKET
+        assert pos.close_order.amount == Decimal("0.50")
+
+        # Close order fills -> CLOSED
+        okx.fill_order(pos.close_order, Decimal("0.50"), Decimal("103400"))
+        await pm.on_tick(now=1041.0)
+        assert pos.status == PositionStatus.CLOSED
+        assert len(closed) == 1
+        assert pm.get_active("BTC-USDT") is None
+        assert db.load_active_positions() == {}
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_tp1_small_lot_skip_and_restart_recovery(tmp_path: Path):
+    okx = FakeOKXClient()
+    md = FakeMarketData(Decimal("100000"))
+    db = LedgerDB(db_path=tmp_path / "recover.sqlite")
+    pm = OKXPositionManager(okx, md, ledger=db)
+    try:
+        # 0.01 BTC cannot be split into two >= 0.01 legs
+        pos = await pm.open_position(_c6_swing_spec(amount=Decimal("0.01")))
+        okx.fill_order(pos.open_order, Decimal("0.01"), Decimal("100000"))
+        await pm.on_tick(now=1010.0)
+        assert pos.tp1_skipped_small is True
+        assert pos.tp1_order is None
+
+        # Price reaches +2.1% -> promotes tp1_done & BE lock +0.5%
+        md.mid = Decimal("102100")
+        await pm.on_tick(now=1020.0)
+        assert pos.tp1_done is True
+        assert pos.effective_sl_floor_pct == Decimal("0.005")
+
+        # Simulate process restart with a brand new OKXPositionManager reading SQLite
+        pm2 = OKXPositionManager(okx, md, ledger=db)
+        assert pm2.recover_from_db() == 1
+        rec = pm2.get_active("BTC-USDT")
+        assert rec is not None
+        assert rec.tp1_done is True
+        assert rec.effective_sl_floor_pct == Decimal("0.005")
+        assert rec.remaining_amount == Decimal("0.01")
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_entry_refresh_timeout_and_partial_fill_handling():
+    okx = FakeOKXClient()
+    md = FakeMarketData(Decimal("100000"))
+    pm = OKXPositionManager(okx, md)
+
+    # Case 1: completely unfilled entry expires at 300s
+    pos = await pm.open_position(_c6_swing_spec())
+    await pm.on_tick(now=1301.0)
+    assert pos.status == PositionStatus.CLOSED
+    assert pos.close_type == CloseType.EXPIRED
+
+    # Case 2: partially filled entry at timeout transitions to ACTIVE with exact filled qty
+    pos2 = await pm.open_position(_c6_swing_spec(amount=Decimal("1.0")))
+    okx.fill_order(pos2.open_order, Decimal("0.40"), Decimal("100000"))
+    await pm.on_tick(now=1301.0)
+    assert pos2.status == PositionStatus.ACTIVE
+    assert pos2.open_filled_amount == Decimal("0.40")
+    assert pos2.remaining_amount == Decimal("0.40")

@@ -1,16 +1,7 @@
-#!/usr/bin/python
+"""Ensure the repository root precedes bin/ on sys.path."""
+import os
+import sys
 
-if "hummingbot-dist" in __file__:
-    # Dist environment.
-    import os
-    import sys
-    sys.path.append(sys.path.pop(0))
-    sys.path.insert(0, os.getcwd())
-
-    import hummingbot
-    hummingbot.set_prefix_path(os.getcwd())
-else:
-    # Dev environment.
-    import sys
-    from os.path import join, realpath
-    sys.path.insert(0, realpath(join(__file__, "../../")))
+_REPO_ROOT = os.path.realpath(os.path.join(__file__, "../../"))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)

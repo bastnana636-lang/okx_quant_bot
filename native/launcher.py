@@ -67,8 +67,8 @@ def sync_payload(source: Path, destination: Path, version: str = RELEASE_VERSION
     destination = destination.resolve()
     if source == destination:
         return destination
-    if not (source / "scripts" / "v2_with_controllers.py").is_file():
-        raise LauncherError(f"安装包内容不完整：找不到 {source / 'scripts' / 'v2_with_controllers.py'}")
+    if not (source / "banot" / "cli" / "main.py").is_file():
+        raise LauncherError(f"安装包内容不完整：找不到 {source / 'banot' / 'cli' / 'main.py'}")
     marker = destination / ".native-version"
     if marker.is_file() and marker.read_text(encoding="utf-8").strip() == version:
         return destination
@@ -148,7 +148,7 @@ def start_bot() -> int:
         raise LauncherError("本机配置缺少 HBOT_PASSWORD")
     proc_env = _build_env(root, env)
     run([py, "-m", "scripts.validate_mean_reversion", "--config", CONFIG], root, env=proc_env)
-    run([py, "-m", "hummingbot.cli.main", "start", CONFIG, "--v2-script", "--replace"], root, env=proc_env)
+    run([py, "-m", "banot.cli.main", "start", CONFIG, "--replace"], root, env=proc_env)
     run([py, "-m", "scripts.wait_for_bot_ready", "--config", CONFIG, "--timeout", str(READY_TIMEOUT)],
         root, env=proc_env)
     print(f"{APP_NAME} 已启动。", flush=True)
@@ -159,7 +159,7 @@ def stop_bot() -> int:
     root = prepare()
     py = python_executable(root)
     proc_env = _build_env(root)
-    stopped = run([py, "-m", "hummingbot.cli.main", "stop"], root, env=proc_env, check=False)
+    stopped = run([py, "-m", "banot.cli.main", "stop"], root, env=proc_env, check=False)
     if stopped.returncode not in (0, 2, 3):
         raise LauncherError("机器人停止失败，请检查本地进程状态。")
     print(f"{APP_NAME} 已停止。", flush=True)
@@ -170,14 +170,14 @@ def status_bot() -> int:
     root = prepare()
     py = python_executable(root)
     proc_env = _build_env(root)
-    return run([py, "-m", "hummingbot.cli.main", "status"], root, env=proc_env, check=False).returncode
+    return run([py, "-m", "banot.cli.main", "status"], root, env=proc_env, check=False).returncode
 
 
 def logs_bot() -> int:
     root = prepare()
     py = python_executable(root)
     proc_env = _build_env(root)
-    return run([py, "-m", "hummingbot.cli.main", "logs", "-f"], root, env=proc_env, check=False).returncode
+    return run([py, "-m", "banot.cli.main", "logs", "-f"], root, env=proc_env, check=False).returncode
 
 
 def replace_keys() -> int:

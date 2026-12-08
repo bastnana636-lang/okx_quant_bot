@@ -15,11 +15,6 @@ git -C "${ROOT}" archive --format=tar HEAD | tar -x -C "${CONTENTS}/Resources/pa
 if [ -d "${ROOT}/.venv" ]; then
   cp -a "${ROOT}/.venv" "${CONTENTS}/Resources/payload/.venv"
 fi
-find "${ROOT}/hummingbot" -name "*.so" | while read -r so_file; do
-  rel="${so_file#${ROOT}/}"
-  mkdir -p "$(dirname "${CONTENTS}/Resources/payload/${rel}")"
-  cp -a "${so_file}" "${CONTENTS}/Resources/payload/${rel}"
-done
 cp "${ROOT}/native/macos/menu.sh" "${CONTENTS}/Resources/bin/menu.sh"
 chmod +x "${CONTENTS}/Resources/bin/menu.sh"
 

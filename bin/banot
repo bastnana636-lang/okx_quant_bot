@@ -4,7 +4,7 @@ import sys
 
 import path_util  # noqa: F401  (puts the repo root ahead of bin/ on sys.path)
 
-from hummingbot.cli.main import main
+from banot.cli.main import main
 
 if __name__ == "__main__":
     sys.exit(main())

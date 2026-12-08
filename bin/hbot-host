@@ -15,12 +15,12 @@ REPO_ROOT="$(cd -P "$(dirname "$SOURCE")/.." >/dev/null 2>&1 && pwd)"
 
 if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
     exec "$REPO_ROOT/.venv/bin/python" \
-        -c "import sys; sys.path.insert(0, '$REPO_ROOT'); sys.argv[0]='banot'; from hummingbot.cli.main import main; sys.exit(main())" "$@"
+        -c "import sys; sys.path.insert(0, '$REPO_ROOT'); sys.argv[0]='banot'; from banot.cli.main import main; sys.exit(main())" "$@"
 fi
 
 if command -v python3 >/dev/null 2>&1; then
     exec python3 \
-        -c "import sys; sys.path.insert(0, '$REPO_ROOT'); sys.argv[0]='banot'; from hummingbot.cli.main import main; sys.exit(main())" "$@"
+        -c "import sys; sys.path.insert(0, '$REPO_ROOT'); sys.argv[0]='banot'; from banot.cli.main import main; sys.exit(main())" "$@"
 fi
 
 echo "banot: no Python environment found (run 'make install' in $REPO_ROOT)." >&2

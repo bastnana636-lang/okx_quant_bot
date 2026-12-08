@@ -1,0 +1,640 @@
+"""Strategy-native OKXPositionManager replacing Hummingbot's ExecutorOrchestrator + PositionExecutor.
+
+Implements the exact live execution lifecycle directly in clean, readable Python:
+  - LIMIT_MAKER (post_only) entry with refresh timeout & partial-fill accounting
+  - SWING C6 exits: optional SoftBE -> TP1 50% limit + +0.5% BE lock -> 1h Chandelier live ATR
+    trailing stop -> TP2 8% limit (auto-synced to remaining qty) -> ATR SL & 72h time limit
+  - CHOP_MR / CHOP_B3 fixed TP / ATR SL / time limit / regime-recovery early stop
+  - Reversion / Momentum exit modes
+  - SQLite active-position state persistence for crash/restart recovery
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import deque
+from decimal import Decimal
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from banot.execution.models import ManagedPosition, PositionSpec, s_decimal_0
+from banot.market.store import MarketDataStore
+from banot.okx.client import OKXPerpClient
+from banot.storage.db import LedgerDB
+from banot.types import (
+    CloseType,
+    OrderType,
+    PositionAction,
+    PositionStatus,
+    PriceType,
+    TrackedOrder,
+    TradeType,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class OKXPositionManager:
+    """Manages active & historical ManagedPositions across all OKX perpetual pairs."""
+
+    def __init__(
+        self,
+        okx_client: OKXPerpClient,
+        market_data: MarketDataStore,
+        *,
+        ledger: Optional[LedgerDB] = None,
+        on_position_closed: Optional[Callable[[ManagedPosition], None]] = None,
+        max_history_per_pair: int = 50,
+    ):
+        self.okx = okx_client
+        self.market_data = market_data
+        self.ledger = ledger
+        self._on_position_closed = on_position_closed
+        self.active_positions: Dict[str, ManagedPosition] = {}
+        self.closed_history: Dict[str, deque[ManagedPosition]] = {}
+        self._max_history = max_history_per_pair
+        # Live 1h ATR updated by the strategy coordinator for Chandelier trailing
+        self.live_atr1h: Dict[str, Decimal] = {}
+
+    def get_active(self, trading_pair: str) -> Optional[ManagedPosition]:
+        return self.active_positions.get(trading_pair)
+
+    def get_all_active(self) -> List[ManagedPosition]:
+        return list(self.active_positions.values())
+
+    def get_closed_for_pair(self, trading_pair: str) -> List[ManagedPosition]:
+        return list(self.closed_history.get(trading_pair, ()))
+
+    def _close_side(self, pos: ManagedPosition) -> TradeType:
+        return TradeType.SELL if pos.spec.side == TradeType.BUY else TradeType.BUY
+
+    def _market_price(self, trading_pair: str) -> Decimal:
+        px = self.market_data.get_price_by_type(self.okx.name, trading_pair, PriceType.MidPrice)
+        if px.is_finite() and px > s_decimal_0:
+            return px
+        return s_decimal_0
+
+    def _persist(self, pos: ManagedPosition) -> None:
+        if self.ledger is None:
+            return
+        try:
+            if pos.is_done:
+                self.ledger.delete_active_position(pos.trading_pair)
+            else:
+                self.ledger.save_active_position(pos.trading_pair, pos.id, pos.to_recovery_dict())
+        except Exception:
+            logger.exception("Failed to persist active position %s", pos.trading_pair)
+
+    def _archive_order(self, pos: ManagedPosition, order: TrackedOrder, *, is_open: bool) -> None:
+        """Roll an archived/canceled/completed order's executed fill into cumulative totals."""
+        if is_open:
+            pos.cum_open_filled += order.executed_amount_base
+            pos.cum_open_quote += order.executed_amount_quote
+        else:
+            pos.cum_close_filled += order.executed_amount_base
+            pos.cum_close_quote += order.executed_amount_quote
+        pos.cum_fees_quote += order.cumulative_fee_paid_quote
+
+    def _quantized_amount(self, trading_pair: str, amount: Decimal) -> Decimal:
+        if amount <= s_decimal_0:
+            return s_decimal_0
+        return self.okx.quantize_order_amount(trading_pair, amount)
+
+    def _min_size_and_notional(self, trading_pair: str) -> Tuple[Decimal, Decimal]:
+        try:
+            rule = self.okx.get_trading_rule(trading_pair)
+            return rule.min_order_size, max(rule.min_notional_size, rule.min_order_value)
+        except KeyError:
+            return s_decimal_0, s_decimal_0
+
+    def _target_tp1_price(self, pos: ManagedPosition) -> Optional[Decimal]:
+        tb = pos.spec.exit_plan
+        if tb.tp1_take_profit is None or pos.entry_price <= s_decimal_0:
+            return None
+        if pos.spec.side == TradeType.BUY:
+            raw = pos.entry_price * (Decimal("1") + tb.tp1_take_profit)
+        else:
+            raw = pos.entry_price * (Decimal("1") - tb.tp1_take_profit)
+        q = self.okx.quantize_order_price(pos.trading_pair, raw)
+        return q if q > s_decimal_0 else raw
+
+    def _target_tp2_price(self, pos: ManagedPosition) -> Optional[Decimal]:
+        tb = pos.spec.exit_plan
+        ep = pos.entry_price
+        if ep <= s_decimal_0:
+            return None
+        if tb.take_profit is not None:
+            if pos.spec.side == TradeType.BUY:
+                raw = ep * (Decimal("1") + tb.take_profit)
+            else:
+                raw = ep * (Decimal("1") - tb.take_profit)
+            q = self.okx.quantize_order_price(pos.trading_pair, raw)
+            return q if q > s_decimal_0 else raw
+        if tb.take_profit_quote is not None and pos.open_filled_amount > s_decimal_0:
+            delta = tb.take_profit_quote / pos.open_filled_amount
+            raw = (ep + delta) if pos.spec.side == TradeType.BUY else (ep - delta)
+            q = self.okx.quantize_order_price(pos.trading_pair, raw)
+            return q if q > s_decimal_0 else raw
+        return None
+
+    # --- Public Commands ---
+
+    async def open_position(self, spec: PositionSpec) -> ManagedPosition:
+        if spec.trading_pair in self.active_positions:
+            raise RuntimeError(f"Active position already exists for {spec.trading_pair}")
+
+        pos = ManagedPosition(spec=spec, created_at=spec.created_at or time.time())
+        try:
+            order = await self.okx.place_order(
+                trading_pair=spec.trading_pair,
+                side=spec.side,
+                order_type=spec.exit_plan.open_order_type,
+                amount=spec.amount,
+                price=spec.entry_price if spec.exit_plan.open_order_type.is_limit_type() else None,
+                position_action=PositionAction.OPEN,
+                leverage=spec.leverage,
+            )
+            pos.open_order = order
+            self.active_positions[spec.trading_pair] = pos
+            self._persist(pos)
+            logger.info(
+                "[%s] Opened %s %s entry=%s qty=%s mode=%s order=%s",
+                spec.trading_pair,
+                spec.side.name,
+                spec.exit_plan.open_order_type.name,
+                spec.entry_price,
+                order.amount,
+                spec.mode,
+                order.client_order_id,
+            )
+            return pos
+        except Exception as exc:
+            pos.status = PositionStatus.CLOSED
+            pos.close_type = CloseType.FAILED
+            pos.closed_at = time.time()
+            logger.warning("[%s] Entry order submission failed: %s", spec.trading_pair, exc)
+            self._finish_position(pos, CloseType.FAILED)
+            return pos
+
+    async def stop_position(
+        self,
+        trading_pair: str,
+        *,
+        close_type: CloseType = CloseType.EARLY_STOP,
+        keep_position: bool = False,
+    ) -> None:
+        pos = self.active_positions.get(trading_pair)
+        if pos is None or pos.is_done:
+            return
+        if keep_position:
+            await self._cancel_resting_orders(pos, include_open=True)
+            self._finish_position(pos, CloseType.POSITION_HOLD)
+            return
+        await self._initiate_close(pos, close_type)
+
+    async def cancel_all_unfilled_entries(self) -> int:
+        """Used on graceful shutdown: cancel unfilled entry orders without dumping active swings."""
+        count = 0
+        for pos in list(self.active_positions.values()):
+            if pos.open_order is not None and not pos.open_order.is_done:
+                try:
+                    await self.okx.cancel_order(pos.trading_pair, pos.open_order.client_order_id)
+                    count += 1
+                except Exception as exc:
+                    logger.warning("[%s] Failed to cancel entry on shutdown: %s", pos.trading_pair, exc)
+        return count
+
+    def recover_from_db(self) -> int:
+        """Restore persisted ActivePositions that still have a live exchange position on OKX."""
+        if self.ledger is None:
+            return 0
+        saved = self.ledger.load_active_positions()
+        recovered = 0
+        for pair, payload in saved.items():
+            if pair in self.active_positions:
+                continue
+            ex_pos = self.okx.get_position(pair)
+            if ex_pos is None or ex_pos.amount == s_decimal_0:
+                self.ledger.delete_active_position(pair)
+                continue
+            try:
+                pos = ManagedPosition.from_recovery_dict(payload, ex_pos.amount, ex_pos.entry_price)
+                self.active_positions[pair] = pos
+                recovered += 1
+                logger.info(
+                    "[%s] Recovered active %s position (qty=%s entry=%s tp1_done=%s sl_floor=%s)",
+                    pair,
+                    pos.spec.mode,
+                    pos.remaining_amount,
+                    pos.entry_price,
+                    pos.tp1_done,
+                    pos.effective_sl_floor_pct,
+                )
+            except Exception:
+                logger.exception("[%s] Failed to recover persisted position; clearing stale row", pair)
+                self.ledger.delete_active_position(pair)
+        return recovered
+
+    # --- Main 1s Tick Driver ---
+
+    async def on_tick(self, now: Optional[float] = None) -> None:
+        ts = now if now is not None else time.time()
+        for pair in list(self.active_positions.keys()):
+            pos = self.active_positions.get(pair)
+            if pos is None or pos.is_done:
+                continue
+            try:
+                await self._step_position(pos, ts)
+            except Exception:
+                logger.exception("[%s] Error stepping ManagedPosition %s", pair, pos.id)
+
+    async def _step_position(self, pos: ManagedPosition, now: float) -> None:
+        self._settle_finished_orders(pos)
+
+        if pos.status == PositionStatus.OPENING:
+            await self._step_opening(pos, now)
+        elif pos.status == PositionStatus.ACTIVE:
+            await self._step_active(pos, now)
+        elif pos.status == PositionStatus.CLOSING:
+            await self._step_closing(pos, now)
+
+    def _settle_finished_orders(self, pos: ManagedPosition) -> None:
+        """Archive any terminal orders into cumulative totals so remaining_amount is always exact."""
+        if pos.open_order is not None and pos.open_order.is_done:
+            ord_ = pos.open_order
+            self._archive_order(pos, ord_, is_open=True)
+            if ord_.is_failure:
+                pos.failed_orders.append(ord_)
+            pos.open_order = None
+
+        if pos.tp1_order is not None and pos.tp1_order.is_done:
+            ord_ = pos.tp1_order
+            self._archive_order(pos, ord_, is_open=False)
+            if ord_.executed_amount_base > s_decimal_0:
+                pos.tp1_orders.append(ord_)
+            if ord_.is_filled:
+                pos.tp1_done = True
+                self._apply_tp1_be_lock(pos)
+                logger.info(
+                    "[%s] TP1 filled (qty=%s avg=%s); raised SL floor to %s",
+                    pos.trading_pair,
+                    ord_.executed_amount_base,
+                    ord_.average_executed_price,
+                    pos.effective_sl_floor_pct,
+                )
+            elif ord_.is_failure:
+                pos.failed_orders.append(ord_)
+            pos.tp1_order = None
+            self._persist(pos)
+
+        if pos.tp2_order is not None and pos.tp2_order.is_done:
+            ord_ = pos.tp2_order
+            self._archive_order(pos, ord_, is_open=False)
+            if ord_.is_failure:
+                pos.failed_orders.append(ord_)
+            pos.tp2_order = None
+
+        if pos.close_order is not None and pos.close_order.is_done:
+            ord_ = pos.close_order
+            self._archive_order(pos, ord_, is_open=False)
+            if ord_.is_failure:
+                pos.failed_orders.append(ord_)
+                pos.close_retries += 1
+            pos.close_order = None
+
+    async def _step_opening(self, pos: ManagedPosition, now: float) -> None:
+        # Transition to ACTIVE as soon as any fill occurs AND open order is settled,
+        # or if open order filled completely.
+        if pos.open_order is None:
+            if pos.open_filled_amount > s_decimal_0:
+                pos.status = PositionStatus.ACTIVE
+                pos.opened_at = now
+                self._persist(pos)
+                await self._step_active(pos, now)
+            else:
+                reason = CloseType.FAILED if pos.failed_orders else CloseType.EXPIRED
+                self._finish_position(pos, reason)
+            return
+
+        # Still open: check entry refresh timeout
+        age = now - pos.created_at
+        if age >= pos.spec.refresh_time_s:
+            logger.info("[%s] Cancelling stale unfilled entry order %s (age=%.1fs)", pos.trading_pair, pos.open_order.client_order_id, age)
+            try:
+                await self.okx.cancel_order(pos.trading_pair, pos.open_order.client_order_id)
+            except Exception as exc:
+                logger.warning("[%s] Failed to cancel stale entry %s: %s", pos.trading_pair, pos.open_order.client_order_id, exc)
+            self._settle_finished_orders(pos)
+            if pos.open_order is None:
+                if pos.open_filled_amount > s_decimal_0:
+                    pos.status = PositionStatus.ACTIVE
+                    pos.opened_at = now
+                    self._persist(pos)
+                else:
+                    self._finish_position(pos, CloseType.EXPIRED)
+            return
+
+        # If partially filled while still open, run risk checks on filled portion immediately
+        if pos.open_filled_amount > s_decimal_0:
+            await self._check_risk_barriers(pos, now)
+
+    async def _step_active(self, pos: ManagedPosition, now: float) -> None:
+        min_sz, _ = self._min_size_and_notional(pos.trading_pair)
+        rem = pos.remaining_amount
+        if rem <= s_decimal_0 or (min_sz > s_decimal_0 and self._quantized_amount(pos.trading_pair, rem) < min_sz):
+            await self._cancel_resting_orders(pos, include_open=True)
+            self._finish_position(pos, pos.close_type or CloseType.TAKE_PROFIT)
+            return
+
+        # Detect external exchange liquidation / manual close after a 5s grace window
+        ex_pos = self.okx.get_position(pos.trading_pair)
+        if ex_pos is None or ex_pos.amount == s_decimal_0:
+            if pos.last_zero_exchange_pos_since is None:
+                pos.last_zero_exchange_pos_since = now
+            elif now - pos.last_zero_exchange_pos_since >= 15.0 and (pos.opened_at is None or now - pos.opened_at >= 15.0):
+                logger.warning("[%s] Exchange position is flat for >15s; closing ManagedPosition as COMPLETED", pos.trading_pair)
+                await self._cancel_resting_orders(pos, include_open=True)
+                self._finish_position(pos, CloseType.COMPLETED)
+                return
+        else:
+            pos.last_zero_exchange_pos_since = None
+
+        # 1. Time limit, Stop Loss, SoftBE, TP1, Trailing/Chandelier, TP2
+        if await self._check_risk_barriers(pos, now):
+            return
+
+        # 2. Manage resting TP1 limit order (if configured and not yet done)
+        await self._control_tp1(pos)
+        if pos.status != PositionStatus.ACTIVE:
+            return
+
+        # 3. Manage resting TP2 / take-profit order (keeps quantity synced to remaining - resting TP1)
+        await self._control_tp2(pos)
+
+    async def _check_risk_barriers(self, pos: ManagedPosition, now: float) -> bool:
+        """Evaluate time limit, stop loss, SoftBE, TP1-small-skip, and trailing/Chandelier. Returns True if closing."""
+        tb = pos.spec.exit_plan
+
+        # Time limit
+        if tb.time_limit is not None and (now - pos.created_at) >= tb.time_limit:
+            logger.info("[%s] Time limit reached (%ds); closing position", pos.trading_pair, tb.time_limit)
+            await self._initiate_close(pos, CloseType.TIME_LIMIT)
+            return True
+
+        mkt_px = self._market_price(pos.trading_pair)
+        if mkt_px <= s_decimal_0:
+            return False
+
+        gross_pnl = pos.gross_pnl_pct(mkt_px)
+        pnl_for_triggers = gross_pnl if tb.use_gross_pnl_triggers else pos.net_pnl_pct(mkt_px)
+        if pos.peak_gross_pnl_pct is None or gross_pnl > pos.peak_gross_pnl_pct:
+            pos.peak_gross_pnl_pct = gross_pnl
+
+        # Stop loss (against dynamic effective_sl_floor_pct which rises on SoftBE / TP1)
+        if pos.effective_sl_floor_pct is not None and pnl_for_triggers <= pos.effective_sl_floor_pct:
+            logger.info(
+                "[%s] Stop loss triggered (pnl=%.4f <= floor=%.4f)",
+                pos.trading_pair,
+                pnl_for_triggers,
+                pos.effective_sl_floor_pct,
+            )
+            await self._initiate_close(pos, CloseType.STOP_LOSS)
+            return True
+
+        # TP1 small-lot skip promotion: promote BE lock & arm trailing when price reaches tp1_take_profit
+        if pos.tp1_skipped_small and not pos.tp1_done and tb.tp1_take_profit is not None:
+            if gross_pnl >= tb.tp1_take_profit:
+                pos.tp1_done = True
+                self._apply_tp1_be_lock(pos)
+                self._persist(pos)
+                if pos.effective_sl_floor_pct is not None and pnl_for_triggers <= pos.effective_sl_floor_pct:
+                    await self._initiate_close(pos, CloseType.STOP_LOSS)
+                    return True
+
+        # Optional SoftBE
+        if (
+            not pos.soft_be_triggered
+            and tb.soft_be_trigger_pct is not None
+            and tb.soft_be_stop_loss_pct is not None
+            and gross_pnl >= tb.soft_be_trigger_pct
+        ):
+            pos.soft_be_triggered = True
+            if pos.effective_sl_floor_pct is None or tb.soft_be_stop_loss_pct > pos.effective_sl_floor_pct:
+                pos.effective_sl_floor_pct = tb.soft_be_stop_loss_pct
+            self._persist(pos)
+            logger.info("[%s] SoftBE triggered; SL floor -> %s", pos.trading_pair, pos.effective_sl_floor_pct)
+
+        # Trailing Stop / 1h Chandelier
+        if tb.trailing_stop is not None:
+            if not (tb.trailing_arm_on_tp1 and not pos.tp1_done):
+                delta = tb.trailing_stop.trailing_delta
+                if tb.chandelier_atr1h_mult is not None and pos.entry_price > s_decimal_0:
+                    live_atr = self.live_atr1h.get(pos.trading_pair)
+                    if live_atr is not None and live_atr > s_decimal_0:
+                        delta = (tb.chandelier_atr1h_mult * live_atr) / pos.entry_price
+                peak_ref = pos.peak_gross_pnl_pct if tb.use_gross_pnl_triggers else pnl_for_triggers
+                candidate = peak_ref - delta
+                if tb.trailing_floor_pct is not None:
+                    candidate = max(candidate, tb.trailing_floor_pct)
+
+                if pos.trailing_stop_trigger_pct is None:
+                    if pnl_for_triggers > tb.trailing_stop.activation_price or (tb.trailing_arm_on_tp1 and pos.tp1_done):
+                        pos.trailing_stop_trigger_pct = candidate
+                        self._persist(pos)
+                else:
+                    if pnl_for_triggers < pos.trailing_stop_trigger_pct:
+                        logger.info(
+                            "[%s] Trailing/Chandelier stop triggered (pnl=%.4f < trig=%.4f)",
+                            pos.trading_pair,
+                            pnl_for_triggers,
+                            pos.trailing_stop_trigger_pct,
+                        )
+                        await self._initiate_close(pos, CloseType.TRAILING_STOP)
+                        return True
+                    if candidate > pos.trailing_stop_trigger_pct:
+                        pos.trailing_stop_trigger_pct = candidate
+                        self._persist(pos)
+
+        # Cash take-profit target (reversion mode)
+        if tb.take_profit_quote is not None and tb.take_profit_order_type == OrderType.MARKET:
+            if pos.net_pnl_quote(mkt_px) >= tb.take_profit_quote:
+                await self._initiate_close(pos, CloseType.TAKE_PROFIT)
+                return True
+
+        # Percentage market take-profit (when take_profit_order_type == MARKET)
+        if tb.take_profit is not None and tb.take_profit_order_type == OrderType.MARKET:
+            if pnl_for_triggers >= tb.take_profit:
+                await self._initiate_close(pos, CloseType.TAKE_PROFIT)
+                return True
+
+        return False
+
+    def _apply_tp1_be_lock(self, pos: ManagedPosition) -> None:
+        lock = pos.spec.exit_plan.tp1_be_stop_loss_pct
+        if lock is None:
+            return
+        if pos.effective_sl_floor_pct is None or lock > pos.effective_sl_floor_pct:
+            pos.effective_sl_floor_pct = lock
+
+    async def _control_tp1(self, pos: ManagedPosition) -> None:
+        tb = pos.spec.exit_plan
+        if tb.tp1_take_profit is None or tb.tp1_close_pct is None or pos.tp1_done or pos.tp1_skipped_small:
+            return
+        if pos.tp1_order is not None:
+            return
+        if pos.open_order is not None and not pos.open_order.is_done:
+            return
+
+        tp1_px = self._target_tp1_price(pos)
+        if tp1_px is None or tp1_px <= s_decimal_0:
+            return
+
+        total_rem = pos.remaining_amount
+        tp1_qty = self._quantized_amount(pos.trading_pair, total_rem * tb.tp1_close_pct)
+        rem_qty = self._quantized_amount(pos.trading_pair, total_rem - tp1_qty)
+        min_sz, min_notional = self._min_size_and_notional(pos.trading_pair)
+        too_small = (
+            tp1_qty <= s_decimal_0
+            or rem_qty <= s_decimal_0
+            or tp1_qty < min_sz
+            or rem_qty < min_sz
+            or (min_notional > s_decimal_0 and (tp1_qty * tp1_px < min_notional or rem_qty * tp1_px < min_notional))
+        )
+        if too_small:
+            pos.tp1_skipped_small = True
+            self._persist(pos)
+            logger.info("[%s] TP1 skipped (lot too small to split: total=%s tp1=%s rem=%s)", pos.trading_pair, total_rem, tp1_qty, rem_qty)
+            return
+
+        try:
+            pos.tp1_order = await self.okx.place_order(
+                trading_pair=pos.trading_pair,
+                side=self._close_side(pos),
+                order_type=tb.tp1_order_type,
+                amount=tp1_qty,
+                price=tp1_px,
+                position_action=PositionAction.CLOSE,
+                leverage=pos.spec.leverage,
+                reduce_only=True,
+            )
+            logger.info("[%s] Placed TP1 %s order qty=%s px=%s", pos.trading_pair, tb.tp1_order_type.name, tp1_qty, tp1_px)
+        except Exception as exc:
+            logger.warning("[%s] Failed to place TP1 order: %s", pos.trading_pair, exc)
+
+    async def _control_tp2(self, pos: ManagedPosition) -> None:
+        tb = pos.spec.exit_plan
+        if tb.take_profit_order_type != OrderType.LIMIT:
+            return
+        tp2_px = self._target_tp2_price(pos)
+        if tp2_px is None or tp2_px <= s_decimal_0:
+            return
+
+        tp1_reserved = s_decimal_0
+        if pos.tp1_order is not None and not pos.tp1_order.is_done:
+            tp1_reserved = max(s_decimal_0, pos.tp1_order.amount - pos.tp1_order.executed_amount_base)
+        target_qty = self._quantized_amount(pos.trading_pair, pos.remaining_amount - tp1_reserved)
+        min_sz, min_notional = self._min_size_and_notional(pos.trading_pair)
+        if target_qty <= s_decimal_0 or target_qty < min_sz or (min_notional > s_decimal_0 and target_qty * tp2_px < min_notional):
+            return
+
+        # If a TP2 limit order is already resting, verify its remaining size matches target_qty
+        if pos.tp2_order is not None and not pos.tp2_order.is_done:
+            resting_rem = max(s_decimal_0, pos.tp2_order.amount - pos.tp2_order.executed_amount_base)
+            step = self.okx.trading_rules[pos.trading_pair].min_base_amount_increment if pos.trading_pair in self.okx.trading_rules else Decimal("1e-8")
+            if abs(resting_rem - target_qty) < step:
+                return
+            # Quantity mismatch (e.g. after TP1 filled or partial fill): cancel & re-place
+            try:
+                await self.okx.cancel_order(pos.trading_pair, pos.tp2_order.client_order_id)
+                self._settle_finished_orders(pos)
+            except Exception as exc:
+                logger.warning("[%s] Failed to cancel mismatched TP2 order: %s", pos.trading_pair, exc)
+                return
+
+        if pos.tp2_order is None:
+            try:
+                pos.tp2_order = await self.okx.place_order(
+                    trading_pair=pos.trading_pair,
+                    side=self._close_side(pos),
+                    order_type=OrderType.LIMIT,
+                    amount=target_qty,
+                    price=tp2_px,
+                    position_action=PositionAction.CLOSE,
+                    leverage=pos.spec.leverage,
+                    reduce_only=True,
+                )
+                logger.info("[%s] Placed TP2 LIMIT order qty=%s px=%s", pos.trading_pair, target_qty, tp2_px)
+            except Exception as exc:
+                logger.warning("[%s] Failed to place TP2 order: %s", pos.trading_pair, exc)
+
+    async def _cancel_resting_orders(self, pos: ManagedPosition, *, include_open: bool = True) -> None:
+        orders: List[TrackedOrder] = []
+        if include_open and pos.open_order is not None and not pos.open_order.is_done:
+            orders.append(pos.open_order)
+        if pos.tp1_order is not None and not pos.tp1_order.is_done:
+            orders.append(pos.tp1_order)
+        if pos.tp2_order is not None and not pos.tp2_order.is_done:
+            orders.append(pos.tp2_order)
+        for ord_ in orders:
+            try:
+                await self.okx.cancel_order(pos.trading_pair, ord_.client_order_id)
+            except Exception as exc:
+                logger.warning("[%s] Cancel resting order %s failed: %s", pos.trading_pair, ord_.client_order_id, exc)
+        self._settle_finished_orders(pos)
+
+    async def _initiate_close(self, pos: ManagedPosition, close_type: CloseType) -> None:
+        pos.status = PositionStatus.CLOSING
+        pos.close_type = close_type
+        await self._cancel_resting_orders(pos, include_open=True)
+        await self._step_closing(pos, time.time())
+
+    async def _step_closing(self, pos: ManagedPosition, now: float) -> None:
+        self._settle_finished_orders(pos)
+        min_sz, _ = self._min_size_and_notional(pos.trading_pair)
+        rem_q = self._quantized_amount(pos.trading_pair, pos.remaining_amount)
+        if rem_q <= s_decimal_0 or rem_q < min_sz:
+            self._finish_position(pos, pos.close_type or CloseType.COMPLETED)
+            return
+
+        if pos.close_order is not None and not pos.close_order.is_done:
+            return
+
+        if pos.close_retries >= pos.max_retries:
+            logger.error("[%s] Exhausted %d close retries; terminating ManagedPosition", pos.trading_pair, pos.max_retries)
+            self._finish_position(pos, CloseType.FAILED)
+            return
+
+        try:
+            pos.close_order = await self.okx.place_order(
+                trading_pair=pos.trading_pair,
+                side=self._close_side(pos),
+                order_type=OrderType.MARKET,
+                amount=rem_q,
+                position_action=PositionAction.CLOSE,
+                leverage=pos.spec.leverage,
+                reduce_only=True,
+            )
+            logger.info(
+                "[%s] Placed MARKET close order (%s) qty=%s order=%s",
+                pos.trading_pair,
+                pos.close_type.name if pos.close_type else "CLOSE",
+                rem_q,
+                pos.close_order.client_order_id,
+            )
+        except Exception as exc:
+            pos.close_retries += 1
+            logger.warning("[%s] Close order failed (%d/%d): %s", pos.trading_pair, pos.close_retries, pos.max_retries, exc)
+
+    def _finish_position(self, pos: ManagedPosition, close_type: CloseType) -> None:
+        pos.status = PositionStatus.CLOSED
+        pos.close_type = close_type
+        pos.closed_at = time.time()
+        self.active_positions.pop(pos.trading_pair, None)
+        hist = self.closed_history.setdefault(pos.trading_pair, deque(maxlen=self._max_history))
+        hist.append(pos)
+        self._persist(pos)
+        if self._on_position_closed is not None:
+            try:
+                self._on_position_closed(pos)
+            except Exception:
+                logger.exception("on_position_closed callback failed for %s", pos.trading_pair)

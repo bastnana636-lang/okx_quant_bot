@@ -1,5 +1,5 @@
 .ONESHELL:
-.PHONY: test run run_coverage report_coverage development-diff-cover uninstall build-ext install link-cli start stop status logs wait-ready
+.PHONY: test run_coverage report_coverage uninstall install link-cli start stop status logs wait-ready validate doctor
 
 VENV_DIR := .venv
 VENV_PY := $(VENV_DIR)/bin/python
@@ -9,18 +9,7 @@ CONFIG ?= conf_okx_multi.yml
 READY_TIMEOUT ?= 120
 
 test:
-	$(PYTHON) -m coverage run -m pytest \
-		test/strategy_unit/ \
-		test/hummingbot/connector/derivative/okx_perpetual/ \
-		test/hummingbot/data_feed/candles_feed/okx_perpetual_candles/ \
-		test/hummingbot/data_feed/candles_feed/test_candles_base.py \
-		test/hummingbot/data_feed/candles_feed/test_candles_factory.py \
-		test/hummingbot/strategy/test_strategy_v2_base.py \
-		test/hummingbot/strategy_v2/executors/position_executor/ \
-		test/hummingbot/strategy_v2/executors/test_executor_base.py \
-		test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py \
-		test/hummingbot/strategy_v2/controllers/ \
-		test/hummingbot/cli/
+	$(PYTHON) -m coverage run -m pytest test/banot/ test/strategy_unit/
 
 run_coverage: test
 	$(PYTHON) -m coverage report
@@ -30,15 +19,8 @@ report_coverage:
 	$(PYTHON) -m coverage report
 	$(PYTHON) -m coverage html
 
-development-diff-cover:
-	$(PYTHON) -m coverage xml
-	diff-cover --compare-branch=origin/development coverage.xml
-
 uninstall:
 	rm -rf $(VENV_DIR) build
-
-build-ext:
-	$(PYTHON) setup.py build_ext --inplace
 
 install:
 	@mkdir -p logs
@@ -50,8 +32,7 @@ install:
 		$(VENV_PY) -m pip install --upgrade pip; \
 		$(VENV_PY) -m pip install -r setup/requirements.txt; \
 	fi
-	@$(VENV_PY) setup.py build_ext --inplace
-	@echo "Done. Run: $(VENV_PY) -m hummingbot.cli.main --help  (or make link-cli && banot --help)"
+	@echo "Done (pure Python, 0 Cython). Run: $(VENV_PY) -m banot.cli.main --help  (or make link-cli && banot --help)"
 
 link-cli:
 	@src="$(CURDIR)/bin/hbot-host"; dir="$${HBOT_BIN:-}"; \
@@ -69,8 +50,11 @@ link-cli:
 	echo "Linked $$dir/banot and $$dir/hbot -> bin/hbot-host"; \
 	case ":$$PATH:" in *":$$dir:"*) ;; *) echo "NOTE: add $$dir to your PATH to run 'banot'." ;; esac
 
-run:
-	$(PYTHON) ./bin/hummingbot_quickstart.py $(ARGS)
+validate:
+	$(PYTHON) -m scripts.validate_mean_reversion --config "$(CONFIG)"
+
+doctor:
+	$(PYTHON) -m banot.cli.main doctor --config "$(CONFIG)"
 
 start:
 	@set -eu; \
@@ -79,7 +63,7 @@ start:
 		eval "$$($(PYTHON) scripts/ensure_setup.py --shell-exports)"; \
 	fi; \
 	$(PYTHON) -m scripts.validate_mean_reversion --config "$(CONFIG)"; \
-	$(PYTHON) -m hummingbot.cli.main start "$(CONFIG)" --v2-script --replace; \
+	$(PYTHON) -m banot.cli.main start "$(CONFIG)" --replace; \
 	$(MAKE) wait-ready CONFIG="$(CONFIG)" READY_TIMEOUT="$(READY_TIMEOUT)"
 
 wait-ready:
@@ -92,4 +76,4 @@ status:
 	@sh scripts/hbot_control.sh status
 
 logs:
-	$(PYTHON) -m hummingbot.cli.main logs -f
+	$(PYTHON) -m banot.cli.main logs -f

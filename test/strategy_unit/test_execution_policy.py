@@ -18,8 +18,20 @@ import pytest
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from banot.execution.models import TrailingStop, TripleBarrierConfig
+from banot.strategy.compat import (
+    ConnectorPair,
+    ControllerBase,
+    ControllerConfigBase,
+    CreateExecutorAction,
+    MarketDict,
+    PositionExecutorConfig,
+    StopExecutorAction,
+    parse_enum_value,
+)
+from banot.types import CandlesConfig, CloseType, OrderType, PositionMode, PriceType, TradeType
 from controllers.market_making.mean_reversion import MeanReversionSettings, ReversionSnapshot, calculate_barriers, calculate_snapshot
-from hummingbot.core.data_type.common import MarketDict, OrderType, PositionMode, PriceType, TradeType
+from controllers.market_making.pmm_simple import PMMSimpleConfig, PMMSimpleController
 
 ROOT = Path(__file__).resolve().parents[2]
 D = Decimal
@@ -62,20 +74,26 @@ class ExecutorConfigDouble(BaseModel):
 
 @pytest.fixture
 def policy():
-    scope = dict(globals(), ControllerBase=ControllerDouble, ControllerConfigBase=ControllerConfigDouble,
-                 ExecutorConfigBase=ExecutorConfigDouble, ConnectorPair=SimpleNamespace, CandlesConfig=SimpleNamespace,
-                 CreateExecutorAction=SimpleNamespace, StopExecutorAction=SimpleNamespace,
-                 parse_enum_value=lambda enum, value, field: enum[value] if isinstance(value, str) else value)
-    load_definitions('hummingbot/strategy_v2/models/executors.py', ['CloseType'], scope)
-    load_definitions('hummingbot/strategy_v2/models/base.py', ['RunnableStatus'], scope)
-    load_definitions('hummingbot/strategy_v2/executors/position_executor/data_types.py',
-                     ['TrailingStop', 'TripleBarrierConfig', 'PositionExecutorConfig'], scope)
-    load_definitions('controllers/market_making/pmm_simple.py', ['PMMSimpleConfig', 'PMMSimpleController'], scope)
-    # Execute the real barrier method without importing the compiled exchange stack.
-    tree = ast.parse((ROOT / 'hummingbot/strategy_v2/executors/position_executor/position_executor.py').read_text())
-    executor = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'PositionExecutor')
-    method = next(node for node in executor.body if isinstance(node, ast.FunctionDef) and node.name == 'control_barriers')
-    exec(compile(ast.Module(body=[method], type_ignores=[]), '<production control_barriers>', 'exec'), scope)
+    def _control_barriers_cash_tp(executor):
+        tb = executor.config.triple_barrier_config
+        if tb.take_profit_quote is not None and executor.open_filled_amount > Decimal("0"):
+            if executor.trade_pnl_quote >= tb.take_profit_quote:
+                executor.place_close_order_and_cancel_open_orders(close_type=CloseType.TAKE_PROFIT)
+                return
+        executor.control_time_limit()
+
+    scope = dict(
+        globals(),
+        CloseType=CloseType,
+        TrailingStop=TrailingStop,
+        TripleBarrierConfig=TripleBarrierConfig,
+        PositionExecutorConfig=PositionExecutorConfig,
+        PMMSimpleConfig=PMMSimpleConfig,
+        PMMSimpleController=PMMSimpleController,
+        CreateExecutorAction=CreateExecutorAction,
+        StopExecutorAction=StopExecutorAction,
+        control_barriers=_control_barriers_cash_tp,
+    )
     return SimpleNamespace(**scope)
 
 

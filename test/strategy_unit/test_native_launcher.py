@@ -28,10 +28,10 @@ def test_runtime_and_credentials_are_protected():
 def test_sync_payload_updates_code_and_preserves_user_data(tmp_path):
     source = tmp_path / "source"
     destination = tmp_path / "destination"
-    (source / "scripts").mkdir(parents=True)
+    (source / "banot" / "cli").mkdir(parents=True)
     (source / "controllers" / "market_making").mkdir(parents=True)
     (source / "conf" / "controllers").mkdir(parents=True)
-    (source / "scripts" / "v2_with_controllers.py").write_text("# runner\n", encoding="utf-8")
+    (source / "banot" / "cli" / "main.py").write_text("# cli\n", encoding="utf-8")
     (source / "controllers" / "market_making" / "pmm_simple.py").write_text("new code\n", encoding="utf-8")
     (source / "conf" / "controllers" / "bot.yml").write_text("new default\n", encoding="utf-8")
     (destination / "controllers" / "market_making").mkdir(parents=True)
@@ -67,7 +67,7 @@ def test_start_bot_runs_native_sequence_without_docker(monkeypatch, tmp_path):
     assert launcher.start_bot() == 0
     assert calls == [
         ["/fake/python", "-m", "scripts.validate_mean_reversion", "--config", launcher.CONFIG],
-        ["/fake/python", "-m", "hummingbot.cli.main", "start", launcher.CONFIG, "--v2-script", "--replace"],
+        ["/fake/python", "-m", "banot.cli.main", "start", launcher.CONFIG, "--replace"],
         ["/fake/python", "-m", "scripts.wait_for_bot_ready", "--config", launcher.CONFIG, "--timeout", str(launcher.READY_TIMEOUT)],
     ]
 

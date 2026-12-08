@@ -1,1 +1,0 @@
-"""hbot subcommands."""

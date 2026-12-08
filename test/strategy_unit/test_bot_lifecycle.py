@@ -23,7 +23,7 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["PY_CALLS"], "a") as log:
     log.write(json.dumps(args) + "\\n")
-if args[:2] == ["-m", "hummingbot.cli.main"] and len(args) >= 3:
+if args[:2] == ["-m", "banot.cli.main"] and len(args) >= 3:
     cmd = args[2]
     if cmd == "stop":
         print("stop result")
@@ -63,7 +63,7 @@ def test_stop_is_idempotent_on_not_running_codes(monkeypatch, tmp_path, code):
     fake_py = tmp_path / "fake_python"
     fake_py.write_text(f'''#!/usr/bin/env python3
 import sys
-if sys.argv[1:4] == ["-m", "hummingbot.cli.main", "stop"]:
+if sys.argv[1:4] == ["-m", "banot.cli.main", "stop"]:
     sys.exit({code})
 ''')
     fake_py.chmod(0o755)
@@ -101,7 +101,7 @@ def test_start_waits_for_readiness_and_propagates_timeout(fake_python):
     result, calls = fake_python("start", WAIT_EXIT="5", SKIP_SETUP="1", HBOT_PASSWORD="test")
     assert result.returncode != 0
     assert calls[0] == ["-m", "scripts.validate_mean_reversion", "--config", CONFIG]
-    assert calls[1] == ["-m", "hummingbot.cli.main", "start", CONFIG, "--v2-script", "--replace"]
+    assert calls[1] == ["-m", "banot.cli.main", "start", CONFIG, "--replace"]
     assert calls[2] == ["-m", "scripts.wait_for_bot_ready", "--config", CONFIG, "--timeout", "120"]
 
 

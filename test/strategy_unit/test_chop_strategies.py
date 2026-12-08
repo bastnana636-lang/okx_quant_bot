@@ -16,7 +16,7 @@ from chop_strategies import (
 )
 from controllers.market_making.human_swing import ChopFundingSnapshot, chop_funding_snapshot
 from controllers.market_making.mean_reversion import MeanReversionSettings
-from hummingbot.core.data_type.common import PriceType, TradeType
+from banot.types import PriceType, TradeType
 from okx_human_trader import SYMBOLS, run_human_trading_simulation
 from regime_engine import precompute_regime_features
 from test.strategy_unit.test_execution_policy import policy  # noqa: F401

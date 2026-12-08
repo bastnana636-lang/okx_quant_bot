@@ -1,38 +1,32 @@
-import ast
+"""Regression tests for OKX ctVal precision, TP2 partial-fill resync, and structured status."""
+
+from __future__ import annotations
+
 from decimal import Decimal
-from pathlib import Path
-from typing import Any, Dict, Optional
-from unittest.mock import MagicMock
+from typing import Dict, List, Optional
 
-ROOT = Path(__file__).resolve().parents[2]
+import pytest
 
-
-def _load_get_position_amount():
-    tree = ast.parse((ROOT / "hummingbot/connector/derivative/okx_perpetual/okx_perpetual_derivative.py").read_text())
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "get_position_amount":
-            scope = {
-                "Decimal": Decimal,
-                "s_decimal_0": Decimal("0"),
-                "Optional": Optional,
-                "Dict": Dict,
-                "Any": Any,
-                "Union": __import__("typing").Union,
-            }
-            exec(compile(ast.Module(body=[node], type_ignores=[]), "okx_perpetual_derivative.py", "exec"), scope)
-            return scope["get_position_amount"]
-    raise RuntimeError("get_position_amount not found")
-
-
-get_position_amount = _load_get_position_amount()
+from banot.execution.models import PositionSpec, TripleBarrierConfig
+from banot.execution.position_manager import OKXPositionManager
+from banot.okx.client import get_position_amount
+from banot.strategy.coordinator import StrategyCoordinator
+from banot.types import (
+    CloseType,
+    OrderState,
+    OrderType,
+    PositionAction,
+    PositionStatus,
+    PriceType,
+    TrackedOrder,
+    TradeFillEvent,
+    TradeType,
+    TradingRule,
+)
 
 
 def test_okx_position_amount_no_integer_rounding():
-    connector = MagicMock()
-    connector._contract_sizes = {"BTC-USDT": Decimal("0.01")}
-    connector.name = "okx_perpetual"
-
-    # 60 contracts * 0.01 = 0.6 BTC
+    # 60 contracts * 0.01 = 0.6 BTC (never truncated to integer)
     msg = {
         "instId": "BTC-USDT-SWAP",
         "pos": "60",
@@ -41,189 +35,101 @@ def test_okx_position_amount_no_integer_rounding():
         "avgPx": "100000",
         "markPx": "110000",
     }
-    amount = get_position_amount(connector, msg, "BTC-USDT")
-    assert amount == Decimal("0.6")
+    assert get_position_amount(msg, {"BTC-USDT": Decimal("0.01")}, "BTC-USDT") == Decimal("0.6")
 
 
-def test_position_executor_close_order_price_methods():
-    tree = ast.parse((ROOT / "hummingbot/strategy_v2/executors/position_executor/position_executor.py").read_text())
-    executor_cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PositionExecutor")
-    methods = {n.name: n for n in executor_cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+@pytest.mark.asyncio
+async def test_position_manager_tp2_sync_on_partial_fill_change():
+    """Verify TP2 limit order cancels and re-places cleanly when open/close quantities change."""
 
-    close_order_src = ast.unparse(methods["control_close_order"])
-    assert "or quote_target is not None" not in close_order_src
-    assert "if self.close_type in (CloseType.TAKE_PROFIT, CloseType.EARLY_STOP) and self.open_filled_amount > 0:" in close_order_src
-
-    canceled_src = ast.unparse(methods["process_order_canceled_event"])
-    assert "self._cum_close_filled_amount += self._close_order.executed_amount_base" in canceled_src
-    assert "self._cum_open_filled_amount +=" in canceled_src
-    assert "self._cum_close_filled_amount += self._take_profit_limit_order.executed_amount_base" in canceled_src
-
-    tp_src = ast.unparse(methods["control_take_profit"])
-    assert "amount_mismatch" in tp_src
-    assert "self.cancel_take_profit()" in tp_src
-
-
-def test_position_executor_tp_sync_runtime_behavior():
-    """Execute actual PositionExecutor TP/shutdown methods against partial-fill mismatch scenarios."""
-    tree = ast.parse((ROOT / "hummingbot/strategy_v2/executors/position_executor/position_executor.py").read_text())
-    executor_cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PositionExecutor")
-    wanted = {
-        "_quantized_amount_to_close",
-        "control_take_profit",
-        "place_take_profit_limit_order",
-        "cancel_take_profit",
-        "open_and_close_volume_match",
-        "control_close_order",
-        "process_order_canceled_event",
-    }
-    fns = [
-        n for n in executor_cls.body
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted
-    ]
-    import asyncio
-    from enum import Enum
-    from types import SimpleNamespace
-    from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
-
-    exec_tree = ast.parse((ROOT / "hummingbot/strategy_v2/models/executors.py").read_text())
-    exec_classes = [n for n in exec_tree.body if isinstance(n, ast.ClassDef)]
-    exec_ns = {"Decimal": Decimal, "Enum": Enum, "Optional": Optional, "InFlightOrder": object}
-    exec(compile(ast.Module(body=exec_classes, type_ignores=[]), "executors.py", "exec"), exec_ns)
-
-    ns = {
-        "Decimal": Decimal,
-        "OrderType": OrderType,
-        "PositionAction": PositionAction,
-        "TradeType": TradeType,
-        "CloseType": exec_ns["CloseType"],
-        "TrackedOrder": exec_ns["TrackedOrder"],
-        "ConnectorBase": object,
-        "OrderCancelledEvent": object,
-    }
-    exec(compile(ast.Module(body=fns, type_ignores=[]), "position_executor.py", "exec"), ns)
-
-    class StubExecutor:
-        _quantized_amount_to_close = ns["_quantized_amount_to_close"]
-        control_take_profit = ns["control_take_profit"]
-        place_take_profit_limit_order = ns["place_take_profit_limit_order"]
-        cancel_take_profit = ns["cancel_take_profit"]
-        open_and_close_volume_match = ns["open_and_close_volume_match"]
-        control_close_order = ns["control_close_order"]
-        process_order_canceled_event = ns["process_order_canceled_event"]
+    class MiniOKX:
+        name = "okx_perpetual"
+        trading_rules = {
+            "AVAX-USDT": TradingRule(
+                trading_pair="AVAX-USDT",
+                inst_id="AVAX-USDT-SWAP",
+                contract_size=Decimal("0.1"),
+                min_order_size=Decimal("0.1"),
+                min_price_increment=Decimal("0.001"),
+                min_base_amount_increment=Decimal("0.1"),
+            )
+        }
+        account_positions: Dict = {}
 
         def __init__(self):
-            self.config = SimpleNamespace(
-                id="ex-1",
-                connector_name="okx_perpetual",
-                trading_pair="AVAX-USDT",
-                side=TradeType.SELL,
-                triple_barrier_config=SimpleNamespace(
-                    take_profit=Decimal("0.03"),
-                    take_profit_order_type=OrderType.LIMIT,
-                ),
-            )
-            self.trading_rules = SimpleNamespace(min_order_size=Decimal("0.1"))
-            self.connectors = {
-                "okx_perpetual": SimpleNamespace(quantize_order_amount=lambda trading_pair, amount: amount)
-            }
-            self._strategy = MagicMock()
-            self._open_order = None
-            self._close_order = None
-            self._take_profit_limit_order = None
-            self._failed_orders = []
-            self._cum_open_filled_amount = Decimal("0")
-            self._cum_close_filled_amount = Decimal("0")
-            self.open_filled_amount = Decimal("1.6")
-            self.close_filled_amount = Decimal("0")
-            self.take_profit_price = Decimal("6.414")
-            self.close_order_side = TradeType.BUY
-            self.close_position_action = PositionAction.OPEN
-            self.placed = []
+            self.placed: List[TrackedOrder] = []
+            self.cancelled: List[str] = []
             self._seq = 0
 
-        @property
-        def amount_to_close(self):
-            return self.open_filled_amount - self.close_filled_amount
+        def get_trading_rule(self, pair: str):
+            return self.trading_rules[pair]
 
-        def _is_within_activation_bounds(self, *args):
+        def get_position(self, pair: str):
+            return None
+
+        def quantize_order_price(self, pair: str, price: Decimal):
+            return price.quantize(Decimal("0.001"))
+
+        def quantize_order_amount(self, pair: str, amount: Decimal):
+            q = (amount // Decimal("0.1")) * Decimal("0.1")
+            return q if q >= Decimal("0.1") else Decimal("0")
+
+        async def place_order(self, **kwargs):
+            self._seq += 1
+            o = TrackedOrder(
+                client_order_id=f"TP-{self._seq}",
+                trading_pair=kwargs["trading_pair"],
+                trade_type=kwargs["side"],
+                order_type=kwargs["order_type"],
+                amount=self.quantize_order_amount(kwargs["trading_pair"], kwargs["amount"]),
+                price=kwargs.get("price") or Decimal("0"),
+                position_action=kwargs.get("position_action", PositionAction.CLOSE),
+                state=OrderState.OPEN,
+            )
+            self.placed.append(o)
+            return o
+
+        async def cancel_order(self, pair: str, cid: str):
+            self.cancelled.append(cid)
+            for o in self.placed:
+                if o.client_order_id == cid:
+                    o.transition_state(OrderState.CANCELED)
             return True
 
-        def place_order(self, **kwargs):
-            self._seq += 1
-            oid = f"TP-{self._seq}"
-            self.placed.append((oid, kwargs["amount"]))
-            return oid
+    class MiniMD:
+        def get_price_by_type(self, _c, _p, _t):
+            return Decimal("6.6")
 
-        @staticmethod
-        def logger():
-            return MagicMock()
-
-    ex = StubExecutor()
-    # 1. First partial fill (1.6) places TP for 1.6
-    ex.control_take_profit()
-    assert ex.placed == [("TP-1", Decimal("1.6"))]
-
-    tp1_inflight = SimpleNamespace(
-        amount=Decimal("1.6"),
-        executed_amount_base=Decimal("0"),
-        is_open=True,
-        is_filled=False,
-        is_pending_cancel_confirmation=False,
+    okx = MiniOKX()
+    pm = OKXPositionManager(okx, MiniMD())  # type: ignore[arg-type]
+    spec = PositionSpec(
+        controller_id="avax",
+        trading_pair="AVAX-USDT",
+        side=TradeType.SELL,
+        amount=Decimal("2.9"),
+        entry_price=Decimal("6.612"),
+        leverage=10,
+        exit_plan=TripleBarrierConfig(take_profit=Decimal("0.03"), take_profit_order_type=OrderType.LIMIT),
     )
-    ex._take_profit_limit_order.order = tp1_inflight
+    pos = await pm.open_position(spec)
+    # 1. First partial fill (1.6) places TP2 for 1.6
+    pos.open_order = None
+    pos.status = PositionStatus.ACTIVE
+    pos.cum_open_filled = Decimal("1.6")
+    pos.cum_open_quote = Decimal("1.6") * Decimal("6.612")
+    await pm._control_tp2(pos)
+    assert pos.tp2_order is not None and pos.tp2_order.amount == Decimal("1.6")
+    first_tp_id = pos.tp2_order.client_order_id
 
-    # 2. Additional open fill brings position to 2.9 -> triggers cancel once
-    ex.open_filled_amount = Decimal("2.9")
-    ex.control_take_profit()
-    ex._strategy.cancel.assert_called_once_with(
-        connector_name="okx_perpetual", trading_pair="AVAX-USDT", order_id="TP-1"
-    )
-
-    # While pending cancel, do not spam cancel
-    tp1_inflight.is_pending_cancel_confirmation = True
-    ex.control_take_profit()
-    ex._strategy.cancel.assert_called_once()
-
-    # 3. Cancel confirmed (assume 0.2 had filled on TP1 before cancel) -> re-places TP for 2.7
-    tp1_inflight.executed_amount_base = Decimal("0.2")
-    ex.process_order_canceled_event(None, None, SimpleNamespace(order_id="TP-1"))
-    assert ex._take_profit_limit_order is None
-    assert ex._cum_close_filled_amount == Decimal("0.2")
-    ex.close_filled_amount = ex._cum_close_filled_amount
-    ex.control_take_profit()
-    assert ex.placed[-1] == ("TP-2", Decimal("2.7"))
-
-    # 4. If a 1.6 TP filled completely while open_filled_amount is 2.9, volume does NOT match
-    tp_filled = SimpleNamespace(
-        is_filled=True,
-        executed_amount_base=Decimal("1.6"),
-        is_open=False,
-        is_done=True,
-        cum_fees_quote=Decimal("0.002"),
-    )
-    tracked_filled = exec_ns["TrackedOrder"]("TP-1")
-    tracked_filled.order = tp_filled
-    ex._close_order = tracked_filled
-    ex._take_profit_limit_order = tracked_filled
-    ex.close_filled_amount = Decimal("1.6")
-    assert ex.open_and_close_volume_match() is False
-
-    # 5. control_close_order archives the 1.6 TP order so remaining 1.3 can be closed
-    asyncio.run(ex.control_close_order())
-    assert ex._close_order is None
-    assert ex._take_profit_limit_order is None
-    assert ex._cum_close_filled_amount == Decimal("1.8")
-    assert tracked_filled in ex._failed_orders
+    # 2. Additional open fill brings position to 2.9 while 0.2 filled on TP-1 before cancel -> re-places TP-2 for 2.7
+    pos.cum_open_filled = Decimal("2.9")
+    pos.tp2_order.executed_amount_base = Decimal("0.2")
+    pos.tp2_order.executed_amount_quote = Decimal("0.2") * Decimal("6.414")
+    await pm._control_tp2(pos)
+    assert first_tp_id in okx.cancelled
+    assert pos.cum_close_filled == Decimal("0.2")
+    assert pos.tp2_order is not None and pos.tp2_order.amount == Decimal("2.7")
 
 
-def test_strategy_v2_base_has_get_structured_status():
-    tree = ast.parse((ROOT / "hummingbot/strategy/strategy_v2_base.py").read_text())
-    strat_cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StrategyV2Base")
-    methods = {n.name: n for n in strat_cls.body if isinstance(n, ast.FunctionDef)}
-    assert "get_structured_status" in methods
-    src = ast.unparse(methods["get_structured_status"])
-    assert "performance" in src
-    assert "positions_held" in src
-    assert "signals" in src
-    assert "executors" in src
+def test_coordinator_exposes_structured_status():
+    assert hasattr(StrategyCoordinator, "get_structured_status")

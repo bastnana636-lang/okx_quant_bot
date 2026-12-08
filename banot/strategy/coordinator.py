@@ -1,0 +1,985 @@
+"""StrategyCoordinator: plugs untouched human_swing / regime_engine / chop_strategies into OKXPositionManager.
+
+Replaces Hummingbot's StrategyV2Base + ControllerBase + pmm_simple.py glue without modifying
+any mathematical or causal signal logic.
+"""
+
+from __future__ import annotations
+
+import logging
+from decimal import Decimal, InvalidOperation
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from banot.config.settings import PairConfig
+from banot.execution.models import ManagedPosition, PositionSpec, TrailingStop, TripleBarrierConfig
+from banot.execution.position_manager import OKXPositionManager
+from banot.market.store import MarketDataStore
+from banot.okx.client import OKXPerpClient
+from banot.types import CandlesConfig, CloseType, OrderType, PriceType, TradeType
+from controllers.market_making.human_swing import (
+    cap_swing_risk_fraction,
+    chop_funding_snapshot,
+    chop_mr_notional,
+    chop_mr_snapshot,
+    compute_btc_4h_state,
+    compute_corr_btc_7d,
+    compute_live_dd_risk_mult,
+    compute_market_breadth,
+    human_swing_notional,
+    human_swing_snapshot,
+)
+from controllers.market_making.mean_reversion import calculate_barriers, calculate_snapshot
+from controllers.market_making.momentum import momentum_notional, momentum_snapshot
+
+logger = logging.getLogger(__name__)
+
+s_decimal_0 = Decimal("0")
+
+
+def required_candles_configs(pairs: Sequence[PairConfig]) -> List[CandlesConfig]:
+    """Build the deduplicated list of (pair, interval, max_records) needed across all configured pairs."""
+    by_key: Dict[Tuple[str, str], CandlesConfig] = {}
+
+    def _add(connector: str, pair: str, interval: str, max_records: int) -> None:
+        key = (pair, interval)
+        prev = by_key.get(key)
+        if prev is None or max_records > prev.max_records:
+            by_key[key] = CandlesConfig(
+                connector=connector,
+                trading_pair=pair,
+                interval=interval,
+                max_records=max_records,
+            )
+
+    for cfg in pairs:
+        if cfg.signal_mode == "human_swing":
+            min_5m = max(310, int(cfg.chop_mr_window) + 2) if cfg.chop_mr_enabled else 310
+            _add(cfg.connector_name, cfg.trading_pair, "5m", min_5m)
+            _add(cfg.connector_name, cfg.trading_pair, "15m", max(cfg.atr_length + 10, 32))
+            _add(cfg.connector_name, cfg.trading_pair, "1h", 180)
+            _add(cfg.connector_name, cfg.trading_pair, "4h", 72)
+            if (cfg.require_btc_4h or cfg.chop_mr_enabled or cfg.chop_funding_enabled) and cfg.trading_pair != "BTC-USDT":
+                _add(cfg.connector_name, "BTC-USDT", "1h", 180)
+                _add(cfg.connector_name, "BTC-USDT", "4h", 72)
+        else:
+            _add(cfg.connector_name, cfg.trading_pair, cfg.candles_interval, cfg.candle_records)
+
+    return list(by_key.values())
+
+
+class PairController:
+    """Lightweight per-pair state container driving signal evaluation & entry/stop decisions."""
+
+    def __init__(self, config: PairConfig):
+        self.config = config
+        self.snapshot: Any = None
+        self.chop_snapshot: Any = None
+        self.chop_funding_snapshot: Any = None
+        self.last_entry_candle: Optional[float] = None
+        self.cooldown_until: float = 0.0
+        self.halted: bool = False
+        self.max_pnl_quote: Decimal = s_decimal_0
+        self.processed_data: Dict[str, Any] = {
+            "strategy": config.signal_mode,
+            "signal": 0,
+            "chop_mr_signal": 0,
+            "chop_funding_signal": 0,
+            "reason": "waiting_for_data",
+        }
+
+    def on_position_closed(self, pos: ManagedPosition) -> None:
+        if pos.closed_at is None:
+            return
+        is_filled_or_pos = (
+            pos.open_filled_amount > s_decimal_0
+            or pos.close_type in (CloseType.STOP_LOSS, CloseType.TAKE_PROFIT, CloseType.TIME_LIMIT, CloseType.TRAILING_STOP)
+        )
+        if is_filled_or_pos:
+            cd = self.config.stop_loss_cooldown_time if pos.close_type == CloseType.STOP_LOSS else self.config.cooldown_time
+            self.cooldown_until = max(self.cooldown_until, pos.closed_at + float(cd))
+
+    def format_status_line(self) -> str:
+        pd = self.processed_data
+        if self.config.signal_mode == "human_swing":
+            if self.config.chop_mr_enabled:
+                return (
+                    f"Human swing+ChopMR | rsi9={pd.get('rsi9', 'n/a')} | "
+                    f"er4h={pd.get('er4h', 'n/a')} | z={pd.get('chop_mr_z', 'n/a')} | "
+                    f"{pd.get('chop_mr_reason', pd.get('reason', 'waiting_for_data'))}"
+                )
+            return (
+                f"Human swing | rsi9={pd.get('rsi9', 'n/a')} | "
+                f"er4h={pd.get('er4h', 'n/a')} | {pd.get('reason', 'waiting_for_data')}"
+            )
+        if self.config.signal_mode == "momentum":
+            return f"Momentum | move={pd.get('momentum', 'n/a')} | {pd.get('reason', 'waiting_for_data')}"
+        return f"Mean reversion | z={pd.get('z_score', 'n/a')} | {pd.get('reason', 'waiting_for_data')}"
+
+
+class StrategyCoordinator:
+    """Evaluates all configured pairs on each tick and drives OKXPositionManager."""
+
+    def __init__(
+        self,
+        pair_configs: Sequence[PairConfig],
+        okx_client: OKXPerpClient,
+        market_data: MarketDataStore,
+        position_manager: OKXPositionManager,
+    ):
+        self.okx = okx_client
+        self.market_data = market_data
+        self.pm = position_manager
+        self.controllers: Dict[str, PairController] = {cfg.trading_pair: PairController(cfg) for cfg in pair_configs}
+        self._by_id: Dict[str, PairController] = {cfg.id: self.controllers[cfg.trading_pair] for cfg in pair_configs}
+
+    def notify_position_closed(self, pos: ManagedPosition) -> None:
+        ctrl = self.controllers.get(pos.trading_pair)
+        if ctrl is not None:
+            ctrl.on_position_closed(pos)
+
+    # --- Shared Cross-Pair Regime & Risk Calculations ---
+
+    def _compute_shared_regime(self, now: float, require_btc_4h: bool) -> Tuple[Optional[Tuple[int, float]], Optional[dict]]:
+        by_pair: Dict[str, Dict[str, np.ndarray]] = {}
+        sig_parts = []
+        for (pair, interval), ser in sorted(self.market_data.candles.series.items()):
+            if interval not in ("1h", "4h"):
+                continue
+            arr = ser.as_array(cols=5)
+            last_ts = float(arr[-1, 0]) if len(arr) > 0 else 0.0
+            sig_parts.append((pair, interval, len(arr), last_ts))
+            if len(arr) > 0:
+                by_pair.setdefault(pair, {})[interval] = arr
+
+        cache_key = (int(now // 60), bool(require_btc_4h), tuple(sig_parts))
+        cache = self.market_data.regime_cache
+        if isinstance(cache, dict) and cache.get("key") == cache_key:
+            return cache["btc_4h"], cache["breadth"]
+
+        peer_arrays = {
+            p: (m["1h"], m["4h"]) for p, m in by_pair.items() if "1h" in m and "4h" in m
+        }
+        btc_state = None
+        if "BTC-USDT" in by_pair and "4h" in by_pair["BTC-USDT"]:
+            try:
+                btc_state = compute_btc_4h_state(by_pair["BTC-USDT"]["4h"], now)
+            except ValueError:
+                btc_state = None
+        btc_4h = (btc_state[0], btc_state[1]) if (require_btc_4h and btc_state is not None) else None
+        breadth = compute_market_breadth(peer_arrays, now)
+
+        btc_1h = by_pair.get("BTC-USDT", {}).get("1h")
+        pair_corrs: Dict[str, float] = {}
+        for p, m in by_pair.items():
+            if p == "BTC-USDT":
+                pair_corrs[p] = 1.0
+            elif "1h" in m and btc_1h is not None:
+                pair_corrs[p] = compute_corr_btc_7d(m["1h"], btc_1h, now)
+
+        self.market_data.regime_cache = {
+            "key": cache_key,
+            "btc_4h": btc_4h,
+            "btc_state": btc_state,
+            "breadth": breadth,
+            "pair_corrs": pair_corrs,
+        }
+        return btc_4h, breadth
+
+    def _update_open_risk_meta(self, pair: str, mid: Decimal, pending_meta: Optional[dict] = None) -> None:
+        meta_map = self.market_data.open_risk_meta
+        if pending_meta is not None:
+            meta_map[pair] = pending_meta
+            return
+        pos = self.pm.get_active(pair)
+        if pos is None or pos.is_done:
+            meta_map.pop(pair, None)
+            return
+        entry_px = float(pos.entry_price)
+        tb = pos.spec.exit_plan
+        sl_pct = float(tb.stop_loss or 0)
+        side_int = 1 if pos.spec.side == TradeType.BUY else -1
+        sl_px = entry_px * (1.0 - sl_pct) if side_int > 0 else entry_px * (1.0 + sl_pct)
+        if pos.effective_sl_floor_pct is not None and entry_px > 0:
+            eff_floor = float(pos.effective_sl_floor_pct)
+            raised_px = entry_px * (1.0 + eff_floor) if side_int > 0 else entry_px * (1.0 - eff_floor)
+            sl_px = max(sl_px, raised_px) if side_int > 0 else min(sl_px, raised_px)
+        prev = meta_map.get(pair) or {}
+        mid_f = float(mid)
+        peak = max(entry_px, mid_f, float(prev.get("peak") or entry_px)) if entry_px > 0 else mid_f
+        trough = min(entry_px, mid_f, float(prev.get("trough") or entry_px)) if entry_px > 0 else mid_f
+        ts_cfg = tb.trailing_stop
+        meta_map[pair] = {
+            "mode": pos.spec.mode,
+            "side": side_int,
+            "entry_price": entry_px,
+            "stop_loss": sl_px,
+            "trail_trig": float(ts_cfg.activation_price) if ts_cfg else 0.016,
+            "trail_pb": float(ts_cfg.trailing_delta) if ts_cfg else 0.006,
+            "peak": peak,
+            "trough": trough,
+            "amount": float(pos.remaining_amount or pos.spec.amount),
+        }
+
+    def _total_account_equity(self) -> Optional[Decimal]:
+        total = self.okx.get_balance("USDT")
+        if total <= s_decimal_0:
+            return None
+        unreal = s_decimal_0
+        for pos in self.okx.account_positions.values():
+            if pos.unrealized_pnl.is_finite():
+                unreal += pos.unrealized_pnl
+        eq = total + unreal
+        return eq if eq > s_decimal_0 else total
+
+    def _resolve_equity_and_margin_cap(self, leverage: int) -> Tuple[Optional[Decimal], Optional[Decimal]]:
+        total = self.okx.get_balance("USDT")
+        avail = self.okx.get_available_balance("USDT")
+        if avail > s_decimal_0:
+            usable = min(total, avail) if total > s_decimal_0 else avail
+            max_avail_notional = avail * Decimal("0.90") * Decimal(leverage)
+            return usable, max_avail_notional
+        if total > s_decimal_0:
+            return total, None
+        raise ValueError("Insufficient available USDT margin")
+
+    def _dd_risk_mult(self, cfg: PairConfig, now: float) -> Decimal:
+        total_eq = self._total_account_equity()
+        if total_eq is None:
+            return Decimal("1")
+        new_state, mult = compute_live_dd_risk_mult(self.market_data.equity_state, now, float(total_eq), cfg)
+        self.market_data.equity_state = new_state
+        return Decimal(f"{mult:.4f}")
+
+    # --- Per-Tick Evaluation ---
+
+    async def on_tick(self, now: float) -> None:
+        # Phase A: update snapshots for all pairs first so xsec_scores & breadth are fresh for slot arbitration
+        for ctrl in self.controllers.values():
+            await self._update_pair_data(ctrl, now)
+
+        # Phase B: evaluate stops & entries (evaluate non-BTC pairs before BTC so alt leaders register xsec_scores)
+        ordered = sorted(self.controllers.values(), key=lambda c: (c.config.trading_pair == "BTC-USDT", c.config.trading_pair))
+        for ctrl in ordered:
+            if ctrl.halted or ctrl.config.manual_kill_switch:
+                active = self.pm.get_active(ctrl.config.trading_pair)
+                if active is not None and ctrl.config.manual_kill_switch:
+                    await self.pm.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
+                continue
+            stopped = await self._evaluate_stops(ctrl, now)
+            if not stopped:
+                await self._evaluate_entry(ctrl, now)
+
+    def _readiness_reason(self) -> str:
+        pending = []
+        if not self.okx.ready:
+            missing = ",".join(k for k, v in self.okx.status_dict.items() if not v)
+            pending.append(f"okx_perpetual[{missing or 'not_ready'}]")
+        for (pair, interval), ser in self.market_data.candles.series.items():
+            if not ser.ready:
+                pending.append(f"{pair}_{interval}[candles={len(ser)}/{ser.max_records}]")
+        return "waiting_for_data" + (": " + "; ".join(pending[:5]) if pending else "")
+
+    async def _update_pair_data(self, ctrl: PairController, now: float) -> None:
+        cfg = ctrl.config
+        ctrl.snapshot = None
+        ctrl.chop_snapshot = None
+        ctrl.chop_funding_snapshot = None
+        ctrl.processed_data = {
+            "strategy": cfg.signal_mode,
+            "signal": 0,
+            "chop_mr_signal": 0,
+            "chop_funding_signal": 0,
+            "reason": "waiting_for_data",
+        }
+        try:
+            if not self.market_data.ready:
+                ctrl.processed_data["reason"] = self._readiness_reason()
+                return
+            mid = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.MidPrice)
+            if not mid.is_finite() or mid <= s_decimal_0:
+                ctrl.processed_data["reason"] = "waiting_for_data: invalid_mid_price"
+                return
+
+            if cfg.signal_mode == "human_swing":
+                c5 = self.market_data.get_candles_array(cfg.trading_pair, "5m", cols=5)
+                c15 = self.market_data.get_candles_array(cfg.trading_pair, "15m", cols=5)
+                c1h = self.market_data.get_candles_array(cfg.trading_pair, "1h", cols=5)
+                c4h = self.market_data.get_candles_array(cfg.trading_pair, "4h", cols=5)
+                shared_btc_4h, shared_breadth = self._compute_shared_regime(now, cfg.require_btc_4h)
+                self._update_open_risk_meta(cfg.trading_pair, mid)
+
+                btc4h = None
+                if (shared_btc_4h is None and cfg.require_btc_4h) or cfg.chop_mr_enabled or cfg.chop_funding_enabled:
+                    btc4h = c4h if cfg.trading_pair == "BTC-USDT" else self.market_data.get_candles_array("BTC-USDT", "4h", cols=5)
+
+                rvol_1h = None
+                c5_vol = self.market_data.get_candles_array(cfg.trading_pair, "5m", cols=6)
+                if c5_vol is not None and c5_vol.ndim == 2 and c5_vol.shape[1] >= 6 and len(c5_vol) >= 48:
+                    vols = c5_vol[c5_vol[:, 0] + 300 <= now, 5]
+                    if len(vols) >= 48:
+                        v1 = float(np.mean(vols[-12:]))
+                        v24 = float(np.mean(vols[-288:]))
+                        if v24 > 0:
+                            rvol_1h = v1 / v24
+
+                snap = human_swing_snapshot(
+                    c5,
+                    c15,
+                    c1h,
+                    c4h,
+                    now,
+                    mid,
+                    cfg,
+                    btc_candles_4h=btc4h if (cfg.require_btc_4h or cfg.min_regime_age_hours > 0) else None,
+                    peer_feeds=None,
+                    precomputed_btc_4h=shared_btc_4h,
+                    precomputed_breadth=shared_breadth,
+                    is_btc=(cfg.trading_pair == "BTC-USDT"),
+                    rvol_1h=rvol_1h,
+                )
+                ctrl.snapshot = snap
+
+                # Cross-sectional score for BTC deprioritization
+                if snap.signal != 0 and snap.mode == "SWING":
+                    self.market_data.xsec_scores[cfg.trading_pair] = (float(snap.candle_timestamp), float(snap.er4h))
+                elif cfg.trading_pair in self.market_data.xsec_scores and self.market_data.xsec_scores[cfg.trading_pair][0] < float(snap.candle_timestamp):
+                    self.market_data.xsec_scores.pop(cfg.trading_pair, None)
+
+                # Feed live 1h ATR into OKXPositionManager for Chandelier trailing
+                if snap.atr1h > s_decimal_0:
+                    self.pm.live_atr1h[cfg.trading_pair] = snap.atr1h
+
+                ctrl.processed_data.update(
+                    {
+                        "signal": snap.signal,
+                        "reference_price": mid,
+                        "rsi9": snap.rsi9,
+                        "atr": snap.atr15,
+                        "atr1h": snap.atr1h,
+                        "stop_pct": snap.stop_pct,
+                        "er4h": snap.er4h,
+                        "regime_dir": snap.regime_dir,
+                        "candle_timestamp": snap.candle_timestamp,
+                        "reason": snap.reason,
+                    }
+                )
+
+                cache = self.market_data.regime_cache
+                shared_btc_state = cache.get("btc_state") if isinstance(cache, dict) else None
+                if cfg.chop_mr_enabled and snap.signal == 0 and snap.regime_dir == 0:
+                    try:
+                        mr_snap = chop_mr_snapshot(
+                            c5,
+                            c15,
+                            c4h,
+                            now,
+                            mid,
+                            cfg,
+                            regime_dir=snap.regime_dir,
+                            btc_candles_4h=btc4h,
+                            precomputed_btc_state=shared_btc_state,
+                        )
+                        ctrl.chop_snapshot = mr_snap
+                        ctrl.processed_data.update(
+                            {
+                                "chop_mr_signal": mr_snap.signal,
+                                "chop_mr_z": mr_snap.z_score,
+                                "chop_mr_reason": mr_snap.reason,
+                                "reason": mr_snap.reason if mr_snap.signal else snap.reason,
+                            }
+                        )
+                    except ValueError as mr_err:
+                        ctrl.processed_data["chop_mr_reason"] = str(mr_err)
+
+                if (
+                    cfg.chop_funding_enabled
+                    and snap.signal == 0
+                    and snap.regime_dir == 0
+                    and (ctrl.chop_snapshot is None or not ctrl.chop_snapshot.signal)
+                ):
+                    try:
+                        fr_val, fz_val = await self.market_data.get_funding_rate_and_z(cfg.trading_pair, now=now)
+                        b3_snap = chop_funding_snapshot(
+                            c5,
+                            c15,
+                            c4h,
+                            now,
+                            fr_val,
+                            fz_val,
+                            cfg,
+                            regime_dir=snap.regime_dir,
+                            btc_candles_4h=btc4h,
+                            precomputed_btc_state=shared_btc_state,
+                        )
+                        ctrl.chop_funding_snapshot = b3_snap
+                        ctrl.processed_data.update(
+                            {
+                                "chop_funding_signal": b3_snap.signal,
+                                "chop_funding_rate": b3_snap.funding_rate,
+                                "chop_funding_z": b3_snap.funding_z,
+                                "chop_funding_reason": b3_snap.reason,
+                                "reason": b3_snap.reason if b3_snap.signal else ctrl.processed_data["reason"],
+                            }
+                        )
+                    except ValueError as b3_err:
+                        ctrl.processed_data["chop_funding_reason"] = str(b3_err)
+                return
+
+            candles_df = self.market_data.get_candles_df(
+                cfg.connector_name, cfg.trading_pair, cfg.candles_interval, cfg.candle_records
+            )
+            if cfg.signal_mode == "momentum":
+                snap = momentum_snapshot(candles_df, now, mid, cfg)
+                ctrl.snapshot = snap
+                ctrl.processed_data.update(
+                    {
+                        "signal": snap.signal,
+                        "reference_price": mid,
+                        "momentum": snap.momentum,
+                        "atr": snap.atr,
+                        "stop_pct": snap.stop_pct,
+                        "candle_timestamp": snap.candle_timestamp,
+                        "reason": "entry_candidate" if snap.signal else "momentum_below_threshold",
+                    }
+                )
+                return
+
+            snap = calculate_snapshot(candles_df, now, mid, cfg)
+            ctrl.snapshot = snap
+            ctrl.processed_data.update(
+                {
+                    "signal": snap.signal,
+                    "reference_price": mid,
+                    "mean": snap.mean,
+                    "std": snap.std,
+                    "atr": snap.atr,
+                    "z_score": snap.z_score,
+                    "closed_z_score": snap.closed_z_score,
+                    "candle_timestamp": snap.candle_timestamp,
+                    "reason": "entry_candidate" if snap.signal else "outside_entry_band",
+                }
+            )
+        except (ValueError, KeyError, TypeError, ArithmeticError, InvalidOperation) as err:
+            ctrl.processed_data["reason"] = str(err)
+        except Exception:
+            ctrl.processed_data["reason"] = "market_data_error"
+            logger.warning("[%s] Data update error; new entries paused", cfg.trading_pair, exc_info=True)
+
+    async def _evaluate_stops(self, ctrl: PairController, now: float) -> bool:
+        cfg = ctrl.config
+        pos = self.pm.get_active(cfg.trading_pair)
+        if pos is None or not pos.is_active:
+            return False
+
+        # Reversion fixed unrealized quote TP
+        if cfg.signal_mode == "reversion" and cfg.fixed_unrealized_tp_quote is not None and pos.is_trading:
+            mid = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.MidPrice)
+            if mid.is_finite() and mid > s_decimal_0 and pos.net_pnl_quote(mid) > cfg.fixed_unrealized_tp_quote:
+                ctrl.processed_data["reason"] = f"fixed_unrealized_tp({pos.net_pnl_quote(mid):.2f})"
+                ctrl.cooldown_until = max(ctrl.cooldown_until, now + float(cfg.cooldown_time))
+                await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.TAKE_PROFIT)
+                return True
+
+        # CHOP_MR / CHOP_B3: immediately close when trend regime resumes (regime_dir != 0)
+        regime_dir = ctrl.processed_data.get("regime_dir", 0)
+        if pos.spec.mode in ("CHOP_MR", "CHOP_B3") and regime_dir != 0:
+            logger.info("[%s] Regime resumed (%s); closing %s position", cfg.trading_pair, regime_dir, pos.spec.mode)
+            await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.EARLY_STOP)
+            return True
+
+        # Unfilled entry order: cancel if signal flipped away
+        if not pos.is_trading and pos.open_filled_amount == s_decimal_0:
+            side_int = 1 if pos.spec.side == TradeType.BUY else -1
+            expected = (
+                ctrl.processed_data.get("chop_funding_signal", 0)
+                if pos.spec.mode == "CHOP_B3"
+                else (
+                    ctrl.processed_data.get("chop_mr_signal", 0)
+                    if pos.spec.mode == "CHOP_MR"
+                    else ctrl.processed_data.get("signal", 0)
+                )
+            )
+            if expected != side_int:
+                await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.EXPIRED)
+                return True
+        return False
+
+    def _active_candle_ts(self, ctrl: PairController) -> Optional[float]:
+        if ctrl.chop_snapshot is not None and ctrl.chop_snapshot.signal:
+            return ctrl.chop_snapshot.candle_timestamp
+        if ctrl.chop_funding_snapshot is not None and ctrl.chop_funding_snapshot.signal:
+            return ctrl.chop_funding_snapshot.candle_timestamp
+        if ctrl.snapshot is not None:
+            return ctrl.snapshot.candle_timestamp
+        return None
+
+    def _can_enter(self, ctrl: PairController, now: float) -> bool:
+        cfg = ctrl.config
+        if self.pm.get_active(cfg.trading_pair) is not None:
+            ctrl.processed_data["reason"] = "position_or_order_in_progress"
+            return False
+
+        active_candle_ts = self._active_candle_ts(ctrl)
+        # Allow re-attempt on same candle if previous attempt was unfilled & closed >= 5s ago
+        closed_list = self.pm.get_closed_for_pair(cfg.trading_pair)
+        if closed_list:
+            last_closed = closed_list[-1]
+            if (
+                last_closed.open_filled_amount == s_decimal_0
+                and last_closed.closed_at is not None
+                and active_candle_ts is not None
+                and active_candle_ts == ctrl.last_entry_candle
+                and now >= last_closed.closed_at + 5.0
+            ):
+                ctrl.last_entry_candle = None
+
+        if self.okx.get_leverage(cfg.trading_pair) != cfg.leverage:
+            ctrl.processed_data["reason"] = "leverage_not_ready"
+            return False
+        ex_pos = self.okx.get_position(cfg.trading_pair)
+        if ex_pos is not None and ex_pos.amount != s_decimal_0:
+            ctrl.processed_data["reason"] = "exchange_position_present"
+            return False
+        if now < ctrl.cooldown_until:
+            ctrl.processed_data["reason"] = "cooldown"
+            return False
+        if active_candle_ts is not None and active_candle_ts == ctrl.last_entry_candle:
+            ctrl.processed_data["reason"] = "already_attempted_this_candle"
+            return False
+        return True
+
+    async def _evaluate_entry(self, ctrl: PairController, now: float) -> None:
+        cfg = ctrl.config
+        if cfg.signal_mode == "human_swing":
+            await self._human_swing_entry(ctrl, now)
+        elif cfg.signal_mode == "momentum":
+            await self._momentum_entry(ctrl, now)
+        else:
+            await self._reversion_entry(ctrl, now)
+
+    async def _human_swing_entry(self, ctrl: PairController, now: float) -> None:
+        cfg = ctrl.config
+        swing_sig = ctrl.snapshot.signal if ctrl.snapshot is not None else 0
+        use_chop_mr = swing_sig == 0 and cfg.chop_mr_enabled and ctrl.chop_snapshot is not None and bool(ctrl.chop_snapshot.signal)
+        use_chop_b3 = (
+            swing_sig == 0
+            and not use_chop_mr
+            and cfg.chop_funding_enabled
+            and ctrl.chop_funding_snapshot is not None
+            and bool(ctrl.chop_funding_snapshot.signal)
+        )
+        if not swing_sig and not use_chop_mr and not use_chop_b3:
+            return
+        if not self._can_enter(ctrl, now):
+            return
+
+        is_buy = (
+            (swing_sig == 1)
+            if swing_sig
+            else ((ctrl.chop_snapshot.signal == 1) if use_chop_mr else (ctrl.chop_funding_snapshot.signal == 1))
+        )
+        if not is_buy and cfg.long_only:
+            return
+
+        # Global concurrent position limit + C6 TP1 slot recycling
+        open_pairs = {p.trading_pair for p in self.okx.account_positions.values() if p.amount != s_decimal_0}
+        open_pairs |= {o.trading_pair for o in self.okx.in_flight_orders.values() if not o.is_done}
+        open_pairs |= set(self.pm.active_positions.keys())
+        other_open = open_pairs - {cfg.trading_pair}
+
+        if cfg.recycle_tp1_slots:
+            if len(other_open) >= cfg.max_total_swing_positions:
+                ctrl.processed_data["reason"] = "max_total_swing_positions"
+                return
+            unprot_other = set()
+            for op_pair in other_open:
+                managed = self.pm.get_active(op_pair)
+                if managed is not None and managed.is_tp1_protected:
+                    continue
+                unprot_other.add(op_pair)
+            if len(unprot_other) >= cfg.max_positions:
+                ctrl.processed_data["reason"] = "max_concurrent_positions"
+                return
+        elif len(other_open) >= cfg.max_positions:
+            ctrl.processed_data["reason"] = "max_concurrent_positions"
+            return
+
+        # P1c: Deprioritize BTC in broad market resonance when altcoin candidates compete
+        if (
+            swing_sig
+            and cfg.deprioritize_btc_broad
+            and cfg.trading_pair == "BTC-USDT"
+            and not getattr(ctrl.snapshot, "is_solo", False)
+            and len(other_open) >= max(0, cfg.max_positions - 1)
+        ):
+            cur_ts = float(ctrl.snapshot.candle_timestamp)
+            has_alt = any(
+                p != "BTC-USDT" and p not in open_pairs and vals[0] == cur_ts
+                for p, vals in self.market_data.xsec_scores.items()
+            )
+            if has_alt:
+                ctrl.processed_data["reason"] = "btc_deprioritized_for_alt_leader"
+                return
+
+        try:
+            usable_equity, max_avail_notional = self._resolve_equity_and_margin_cap(cfg.leverage)
+            bid = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.BestBid)
+            ask = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.BestAsk)
+            if not bid.is_finite() or not ask.is_finite() or not (s_decimal_0 < bid < ask):
+                raise ValueError("Invalid order book")
+            mid = (bid + ask) / Decimal("2")
+            if (ask - bid) / mid > cfg.max_bid_ask_spread_pct:
+                raise ValueError("Bid/ask spread too wide")
+            raw_price = min(bid, mid * (Decimal("1") - cfg.quote_offset_pct)) if is_buy else max(ask, mid * (Decimal("1") + cfg.quote_offset_pct))
+            price = self.okx.quantize_order_price(cfg.trading_pair, raw_price)
+            if price <= s_decimal_0 or (is_buy and price >= ask) or (not is_buy and price <= bid):
+                raise ValueError("Quantized price would cross the book")
+
+            effective_equity = usable_equity if usable_equity is not None else cfg.total_amount_quote
+            if use_chop_mr:
+                stop_pct = ctrl.chop_snapshot.stop_pct
+                tp_pct = ctrl.chop_snapshot.take_profit_pct
+                notional = chop_mr_notional(
+                    cap=cfg.total_amount_quote,
+                    equity=effective_equity,
+                    chop_leverage=cfg.chop_mr_leverage,
+                    margin_ratio=cfg.chop_mr_margin_ratio,
+                    max_margin_cap=cfg.chop_mr_max_margin_cap,
+                )
+                mode = "CHOP_MR"
+                level_id = "chop_mr_buy" if is_buy else "chop_mr_sell"
+                candle_ts = ctrl.chop_snapshot.candle_timestamp
+                exit_plan = TripleBarrierConfig(
+                    take_profit=tp_pct,
+                    stop_loss=stop_pct,
+                    time_limit=cfg.chop_mr_time_limit,
+                    open_order_type=OrderType.LIMIT_MAKER,
+                    take_profit_order_type=OrderType.LIMIT,
+                    stop_loss_order_type=OrderType.MARKET,
+                    time_limit_order_type=OrderType.MARKET,
+                )
+                reason_tag = "chop_mr_entry_submitted"
+                extra = {"chop_mr_z": ctrl.chop_snapshot.z_score}
+            elif use_chop_b3:
+                stop_pct = ctrl.chop_funding_snapshot.stop_pct
+                tp_pct = ctrl.chop_funding_snapshot.take_profit_pct
+                notional = chop_mr_notional(
+                    cap=cfg.total_amount_quote,
+                    equity=effective_equity,
+                    chop_leverage=cfg.chop_mr_leverage,
+                    margin_ratio=cfg.chop_mr_margin_ratio,
+                    max_margin_cap=cfg.chop_mr_max_margin_cap,
+                )
+                mode = "CHOP_B3"
+                level_id = "chop_b3_sell"
+                candle_ts = ctrl.chop_funding_snapshot.candle_timestamp
+                exit_plan = TripleBarrierConfig(
+                    take_profit=tp_pct,
+                    stop_loss=stop_pct,
+                    time_limit=cfg.chop_funding_time_limit,
+                    open_order_type=OrderType.LIMIT_MAKER,
+                    take_profit_order_type=OrderType.LIMIT,
+                    stop_loss_order_type=OrderType.MARKET,
+                    time_limit_order_type=OrderType.MARKET,
+                )
+                reason_tag = "chop_funding_entry_submitted"
+                extra = {
+                    "chop_funding_rate": ctrl.chop_funding_snapshot.funding_rate,
+                    "chop_funding_z": ctrl.chop_funding_snapshot.funding_z,
+                }
+            else:
+                snap = ctrl.snapshot
+                stop_pct = snap.stop_pct
+                dd_mult = self._dd_risk_mult(cfg, now)
+                cache = self.market_data.regime_cache
+                pair_corrs = cache.get("pair_corrs", {}) if isinstance(cache, dict) else {}
+                total_eq_ref = self._total_account_equity() or effective_equity
+                capped_risk = cap_swing_risk_fraction(
+                    base_eff_risk=snap.eff_risk_frac * dd_mult,
+                    candidate_sign=1.0 if is_buy else -1.0,
+                    candidate_corr=float(pair_corrs.get(cfg.trading_pair, 1.0 if cfg.trading_pair == "BTC-USDT" else 0.75)),
+                    account_positions=self.okx.account_positions,
+                    in_flight_orders=self.okx.in_flight_orders,
+                    open_risk_meta=self.market_data.open_risk_meta,
+                    pair_corrs=pair_corrs,
+                    equity=float(total_eq_ref),
+                    settings=cfg,
+                    exclude_pair=cfg.trading_pair,
+                )
+                if capped_risk is None:
+                    ctrl.processed_data["reason"] = "corr_risk_budget_exhausted"
+                    return
+                notional = human_swing_notional(
+                    cap=cfg.total_amount_quote,
+                    equity=effective_equity,
+                    leverage=cfg.leverage,
+                    eff_risk_frac=capped_risk,
+                    stop_pct=stop_pct,
+                    margin_ratio=cfg.margin_ratio,
+                    max_margin_cap=cfg.max_margin_cap,
+                )
+                soft_be_trig = cfg.soft_be_trig_pct if cfg.soft_be_trig_pct > s_decimal_0 else None
+                soft_be_lock = None
+                if soft_be_trig is not None:
+                    if cfg.soft_be_lock_atr15_mult > Decimal("-90"):
+                        soft_be_lock = Decimal(f"{(cfg.soft_be_lock_atr15_mult * snap.atr15 / price):.6f}")
+                    else:
+                        soft_be_lock = cfg.soft_be_lock_pct
+                tp1_tp = cfg.tp1_pct if (cfg.tp1_frac > s_decimal_0 and cfg.tp1_pct > s_decimal_0) else None
+                tp1_close = cfg.tp1_frac if tp1_tp is not None else None
+                tp1_be_lock = cfg.tp1_be_lock_pct if tp1_tp is not None else None
+
+                if cfg.swing_trail_mode == "chand_1h_live":
+                    atr1h_entry = snap.atr1h if snap.atr1h > s_decimal_0 else (snap.atr15 * Decimal("2"))
+                    chand_delta = Decimal(f"{((cfg.trail_atr_pb_mult * atr1h_entry) / price):.6f}")
+                    act_px = cfg.tp1_pct if (cfg.trail_arm_mode == "tp1" and tp1_tp is not None) else s_decimal_0
+                    trailing = TrailingStop(activation_price=act_px, trailing_delta=chand_delta)
+                    chand_mult = cfg.trail_atr_pb_mult
+                    arm_on_tp1 = cfg.trail_arm_mode == "tp1" and tp1_tp is not None
+                    use_gross = True
+                else:
+                    trailing = TrailingStop(activation_price=snap.trail_trig, trailing_delta=snap.trail_pb)
+                    chand_mult = None
+                    arm_on_tp1 = False
+                    use_gross = bool(soft_be_trig is not None or tp1_tp is not None)
+
+                mode = snap.mode
+                level_id = "buy_0" if is_buy else "sell_0"
+                candle_ts = snap.candle_timestamp
+                exit_plan = TripleBarrierConfig(
+                    take_profit=cfg.swing_tp_pct,
+                    stop_loss=stop_pct,
+                    time_limit=cfg.time_limit,
+                    trailing_stop=trailing,
+                    open_order_type=OrderType.LIMIT_MAKER,
+                    take_profit_order_type=OrderType.LIMIT,
+                    stop_loss_order_type=OrderType.MARKET,
+                    time_limit_order_type=OrderType.MARKET,
+                    soft_be_trigger_pct=soft_be_trig,
+                    soft_be_stop_loss_pct=soft_be_lock,
+                    tp1_take_profit=tp1_tp,
+                    tp1_close_pct=tp1_close,
+                    tp1_order_type=OrderType.LIMIT,
+                    tp1_be_stop_loss_pct=tp1_be_lock,
+                    trailing_arm_on_tp1=arm_on_tp1,
+                    trailing_floor_pct=cfg.trail_floor_pct,
+                    chandelier_atr1h_mult=chand_mult,
+                    use_gross_pnl_triggers=use_gross,
+                )
+                reason_tag = "entry_submitted"
+                extra = {
+                    "tp1_pct": tp1_tp,
+                    "tp1_frac": tp1_close,
+                    "dd_risk_mult": dd_mult,
+                    "eff_risk_frac": capped_risk,
+                }
+
+            if max_avail_notional is not None:
+                notional = min(notional, max_avail_notional)
+            amount = self.okx.quantize_order_amount(cfg.trading_pair, notional / price)
+            rules = self.okx.get_trading_rule(cfg.trading_pair)
+            min_notional = max(rules.min_notional_size, rules.min_order_value)
+            if amount <= s_decimal_0 or amount < rules.min_order_size or amount * price < min_notional:
+                raise ValueError("Budget below exchange minimum order size")
+            if amount * price > notional:
+                raise ValueError("Quantized order exceeds notional budget")
+        except (ValueError, ArithmeticError, KeyError) as err:
+            ctrl.processed_data["reason"] = str(err)
+            return
+
+        spec = PositionSpec(
+            controller_id=cfg.id,
+            trading_pair=cfg.trading_pair,
+            side=TradeType.BUY if is_buy else TradeType.SELL,
+            amount=amount,
+            entry_price=price,
+            leverage=cfg.leverage,
+            exit_plan=exit_plan,
+            level_id=level_id,
+            mode=mode,
+            refresh_time_s=cfg.executor_refresh_time,
+            created_at=now,
+        )
+        await self.pm.open_position(spec)
+        if mode in ("SWING", "IDIO_SWING"):
+            sl_f = float(stop_pct)
+            px_f = float(price)
+            self._update_open_risk_meta(
+                cfg.trading_pair,
+                mid,
+                pending_meta={
+                    "mode": mode,
+                    "side": 1 if is_buy else -1,
+                    "entry_price": px_f,
+                    "stop_loss": px_f * (1.0 - sl_f) if is_buy else px_f * (1.0 + sl_f),
+                    "trail_trig": float(exit_plan.trailing_stop.activation_price) if exit_plan.trailing_stop else 0.016,
+                    "trail_pb": float(exit_plan.trailing_stop.trailing_delta) if exit_plan.trailing_stop else 0.006,
+                    "peak": px_f,
+                    "trough": px_f,
+                    "amount": float(amount),
+                },
+            )
+        ctrl.last_entry_candle = candle_ts
+        ctrl.processed_data.update({"reason": reason_tag, "stop_loss": stop_pct, "notional": notional, **extra})
+
+    async def _momentum_entry(self, ctrl: PairController, now: float) -> None:
+        cfg = ctrl.config
+        if ctrl.snapshot is None or ctrl.snapshot.signal != 1 or not self._can_enter(ctrl, now):
+            return
+        try:
+            _, max_avail_notional = self._resolve_equity_and_margin_cap(cfg.leverage)
+            bid = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.BestBid)
+            ask = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.BestAsk)
+            if not bid.is_finite() or not ask.is_finite() or not (s_decimal_0 < bid < ask):
+                raise ValueError("Invalid order book")
+            mid = (bid + ask) / Decimal("2")
+            if (ask - bid) / mid > cfg.max_bid_ask_spread_pct:
+                raise ValueError("Bid/ask spread too wide")
+            stop_pct = ctrl.snapshot.stop_pct
+            notional = momentum_notional(cfg.total_amount_quote, cfg.risk_frac, stop_pct)
+            if max_avail_notional is not None:
+                notional = min(notional, max_avail_notional)
+            amount = self.okx.quantize_order_amount(cfg.trading_pair, notional / ask)
+            rules = self.okx.get_trading_rule(cfg.trading_pair)
+            min_notional = max(rules.min_notional_size, rules.min_order_value)
+            if amount <= s_decimal_0 or amount < rules.min_order_size or amount * ask < min_notional:
+                raise ValueError("Budget below exchange minimum order size")
+        except (ValueError, ArithmeticError, KeyError) as err:
+            ctrl.processed_data["reason"] = str(err)
+            return
+
+        spec = PositionSpec(
+            controller_id=cfg.id,
+            trading_pair=cfg.trading_pair,
+            side=TradeType.BUY,
+            amount=amount,
+            entry_price=ask,
+            leverage=cfg.leverage,
+            mode="MOMENTUM",
+            level_id="buy_0",
+            refresh_time_s=cfg.executor_refresh_time,
+            created_at=now,
+            exit_plan=TripleBarrierConfig(
+                stop_loss=stop_pct,
+                time_limit=cfg.time_limit,
+                trailing_stop=TrailingStop(activation_price=Decimal("0.001"), trailing_delta=stop_pct),
+                open_order_type=OrderType.MARKET,
+                take_profit_order_type=OrderType.MARKET,
+                stop_loss_order_type=OrderType.MARKET,
+                time_limit_order_type=OrderType.MARKET,
+            ),
+        )
+        await self.pm.open_position(spec)
+        ctrl.last_entry_candle = ctrl.snapshot.candle_timestamp
+        ctrl.processed_data.update({"reason": "entry_submitted", "stop_loss": stop_pct, "notional": notional})
+
+    async def _reversion_entry(self, ctrl: PairController, now: float) -> None:
+        cfg = ctrl.config
+        if ctrl.snapshot is None or not ctrl.snapshot.signal or not self._can_enter(ctrl, now):
+            return
+        try:
+            _, max_avail_notional = self._resolve_equity_and_margin_cap(cfg.leverage)
+            bid = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.BestBid)
+            ask = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.BestAsk)
+            if not bid.is_finite() or not ask.is_finite() or not (s_decimal_0 < bid < ask):
+                raise ValueError("Invalid order book")
+            mid = (bid + ask) / Decimal("2")
+            if (ask - bid) / mid > cfg.max_bid_ask_spread_pct:
+                raise ValueError("Bid/ask spread too wide")
+            is_buy = ctrl.snapshot.signal == 1
+            raw_price = min(bid, mid * (Decimal("1") - cfg.quote_offset_pct)) if is_buy else max(ask, mid * (Decimal("1") + cfg.quote_offset_pct))
+            price = self.okx.quantize_order_price(cfg.trading_pair, raw_price)
+            if price <= s_decimal_0 or (is_buy and price >= ask) or (not is_buy and price <= bid):
+                raise ValueError("Quantized price would cross the book")
+            barriers = calculate_barriers(ctrl.snapshot, price, cfg)
+            risk_budget = cfg.take_profit_quote / (cfg.min_reward_risk * (barriers.stop_loss + cfg.round_trip_cost_pct))
+            notional = min(cfg.total_amount_quote, risk_budget)
+            if max_avail_notional is not None:
+                notional = min(notional, max_avail_notional)
+            amount = self.okx.quantize_order_amount(cfg.trading_pair, notional / price)
+            rules = self.okx.get_trading_rule(cfg.trading_pair)
+            min_notional = max(rules.min_notional_size, rules.min_order_value)
+            if amount <= s_decimal_0 or amount < rules.min_order_size or amount * price < min_notional:
+                raise ValueError("Budget below exchange minimum order size")
+            if amount * price > notional:
+                raise ValueError("Quantized order exceeds notional budget")
+        except (ValueError, ArithmeticError, KeyError) as err:
+            ctrl.processed_data["reason"] = str(err)
+            return
+
+        spec = PositionSpec(
+            controller_id=cfg.id,
+            trading_pair=cfg.trading_pair,
+            side=TradeType.BUY if is_buy else TradeType.SELL,
+            amount=amount,
+            entry_price=price,
+            leverage=cfg.leverage,
+            mode="REVERSION",
+            level_id="buy_0" if is_buy else "sell_0",
+            refresh_time_s=cfg.executor_refresh_time,
+            created_at=now,
+            exit_plan=TripleBarrierConfig(
+                take_profit=barriers.take_profit,
+                stop_loss=barriers.stop_loss,
+                take_profit_quote=cfg.take_profit_quote,
+                time_limit=cfg.time_limit,
+                open_order_type=OrderType.LIMIT_MAKER,
+                take_profit_order_type=OrderType.LIMIT,
+                stop_loss_order_type=OrderType.MARKET,
+                time_limit_order_type=OrderType.MARKET,
+            ),
+        )
+        await self.pm.open_position(spec)
+        ctrl.last_entry_candle = ctrl.snapshot.candle_timestamp
+        ctrl.processed_data.update({"reason": "entry_submitted", "target_price": barriers.target_price, "stop_loss": barriers.stop_loss})
+
+    # --- Reporting & Status ---
+
+    def format_status(self) -> str:
+        if not self.okx.ready:
+            return "Market connectors are not ready."
+        lines = []
+        for ctrl in self.controllers.values():
+            lines.append(f"Controller: {ctrl.config.id} ({ctrl.config.trading_pair})")
+            lines.append(f"  {ctrl.format_status_line()}")
+            active = self.pm.get_active(ctrl.config.trading_pair)
+            if active is not None:
+                mid = self.market_data.get_price_by_type(ctrl.config.connector_name, ctrl.config.trading_pair, PriceType.MidPrice)
+                upnl = active.unrealized_pnl_quote(mid) if mid.is_finite() and mid > s_decimal_0 else s_decimal_0
+                lines.append(
+                    f"  Position[{active.spec.mode}] {active.spec.side.name} {active.status.value} "
+                    f"qty={active.remaining_amount} entry={active.entry_price:.4f} "
+                    f"tp1={active.tp1_done} sl_floor={active.effective_sl_floor_pct} upnl={upnl:.2f} USDT"
+                )
+        return "\n".join(lines)
+
+    def get_structured_status(self) -> Dict[str, Any]:
+        controllers_out: Dict[str, Any] = {}
+        for ctrl in self.controllers.values():
+            pair = ctrl.config.trading_pair
+            active = self.pm.get_active(pair)
+            closed = self.pm.get_closed_for_pair(pair)
+            mid = self.market_data.get_price_by_type(ctrl.config.connector_name, pair, PriceType.MidPrice)
+            valid_mid = mid if (mid.is_finite() and mid > s_decimal_0) else s_decimal_0
+
+            realized = sum((p.realized_pnl_quote() - p.total_fees_quote for p in closed), s_decimal_0)
+            unrealized = active.unrealized_pnl_quote(valid_mid) if (active and valid_mid > s_decimal_0) else s_decimal_0
+            if active is not None:
+                realized += active.realized_pnl_quote() - active.total_fees_quote
+
+            controllers_out[ctrl.config.id] = {
+                "trading_pair": pair,
+                "signal_mode": ctrl.config.signal_mode,
+                "status": "HALTED" if ctrl.halted else "RUNNING",
+                "custom_info": {k: str(v) if isinstance(v, Decimal) else v for k, v in ctrl.processed_data.items()},
+                "performance": {
+                    "realized_pnl_quote": float(realized),
+                    "unrealized_pnl_quote": float(unrealized),
+                    "global_pnl_quote": float(realized + unrealized),
+                    "closed_trades": len(closed),
+                    "active": active.to_recovery_dict() if active else None,
+                },
+            }
+        return {"controllers": controllers_out}

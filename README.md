@@ -1,6 +1,6 @@
 # banot — OKX 多引擎永续合约量化交易系统
 
-基于裁剪版 **Hummingbot V2 控制器框架** 打造的本地轻量级 OKX 永续合约多币种量化交易系统（**无需 Docker Desktop**，直接运行于本机 Python `.venv` 与本地编译的 Cython 核心扩展）。采用严格零未来函数（Zero Lookahead）的因果时序设计，实盘默认以 **4H 多周期结构 + BTC 共振 + 11 币种全市场广度过滤** 的双向顺势波段引擎（`human_swing`）为核心，并在非单边震荡期正交叠加 **局部均值回归 (`CHOP_MR`)** 与 **资金费率极值逆向 Carry (`CHOP_B3`)** 引擎；配套全真历史回测模拟器、macOS/Windows 原生安装包与策略单元测试套件。
+基于纯 Python 自研轻量引擎 **Banot Native 2.0** 打造的本地 OKX 永续合约多币种量化交易系统（**零 Hummingbot 依赖、零 Cython / C++ 编译、无需 Docker Desktop**，直接运行于本机 Python `.venv`）。采用严格零未来函数（Zero Lookahead）的因果时序设计，实盘默认以 **4H 多周期结构 + BTC 共振 + 11 币种全市场广度过滤** 的双向顺势波段引擎（`human_swing`）为核心，并在非单边震荡期正交叠加 **局部均值回归 (`CHOP_MR`)** 与 **资金费率极值逆向 Carry (`CHOP_B3`)** 引擎；配套全真历史回测模拟器、macOS/Windows 原生安装包与完整单元测试套件。
 
 ---
 
@@ -46,7 +46,17 @@
 
 ```text
 quant_okx_trader/
-├── bin/                          # CLI 入口 (banot, hbot, hbot-host, hummingbot_quickstart.py 等)
+├── banot/                        # 纯 Python 轻量级核心交易引擎（0 Cython）
+│   ├── types.py                  # 核心枚举与不可变领域模型
+│   ├── config/                   # Pydantic v2 配置与本地加密密钥库（兼容既有 keystore）
+│   ├── okx/                      # OKX v5 永续合约 REST/WS 客户端、鉴权、限流与订单追踪
+│   ├── market/                   # 单路 Business WS 复用 44 条 K 线 + Public WS BBO/Mark/资金费率
+│   ├── execution/                # 策略原生 OKXPositionManager（C6 完整离场 + SQLite 重启恢复）
+│   ├── strategy/                 # StrategyCoordinator（原封不动接入 human_swing/regime/chop）
+│   ├── storage/                  # 精简 SQLAlchemy 账本（兼容既有 sqlite 历史库）
+│   ├── runtime/                  # 标准 asyncio 1s 守护引擎、status.json 快照与滚动日志
+│   └── cli/                      # 精简 Typer CLI（start/stop/status/logs/balance/history/validate/doctor/setup）
+├── bin/                          # CLI 入口 (banot, hbot, hbot-host)
 ├── certs/                        # 证书目录 (受 .gitignore 保护)
 ├── conf/                         # 策略与运行时配置
 │   ├── .gitignore                # 保护加密凭据与密码校验文件
@@ -63,7 +73,7 @@ quant_okx_trader/
 │       ├── mean_reversion.py     # MeanReversionSettings 参数校验与基础均值回归计算
 │       └── momentum.py           # 动量突破信号与定仓
 ├── data/                         # 运行时数据 (sqlite、bot 快照) 及本地历史 K 线缓存 (okx_candles/)
-├── hummingbot/                   # 裁剪后的核心引擎、CLI、Strategy V2 与 OKX 永续连接器
+├── docs/                         # 架构与重构计划文档 (DE_HUMMINGBOT_PLAN.md)
 ├── logs/                         # 策略运行日志
 ├── native/                       # 原生跨平台启动器与安装包脚本 (banot)
 │   ├── launcher.py               # macOS / Windows 统一本地启动入口 (无需 Docker)
@@ -72,12 +82,11 @@ quant_okx_trader/
 ├── scripts/                      # 运维与启动校验脚本
 │   ├── ensure_setup.py           # 首次运行交互写入本机密码、代理与加密 OKX API
 │   ├── write_okx_keys.py         # 在本地加密写入 OKX API 密钥
-│   ├── validate_mean_reversion.py # 只读校验控制器配置、参数边界与执行器 Schema
+│   ├── validate_mean_reversion.py # 只读校验控制器配置、参数边界与离场 Schema
 │   ├── wait_for_bot_ready.py     # 轮询连接器、K 线喂价与杠杆设置就绪状态
-│   ├── hbot_control.sh           # 幂等停止与状态检查脚本
-│   └── v2_with_controllers.py    # V2 多控制器调度脚本
-├── setup/                        # 精简依赖清单 (requirements.txt)
-├── test/                         # 单元测试套件 (test/strategy_unit/ 与 test/hummingbot/)
+│   └── hbot_control.sh           # 幂等停止与状态检查脚本
+├── setup/                        # 纯 Python 依赖清单 (requirements.txt)
+├── test/                         # 单元测试套件 (test/banot/ 与 test/strategy_unit/)
 ├── okx_human_trader.py           # 多引擎全真因果回测模拟器 (含手续费/滑点/资金费/强平建模)
 ├── regime_engine.py              # 无未来函数 4H 结构 + BTC 共振 + 多币种广度研判引擎
 ├── chop_strategies.py            # 因果 CHOP_B3 资金费率逆向 Carry 组合管理模块
@@ -134,13 +143,13 @@ quant_okx_trader/
 
 ### 方式二：从源码直接运行（推荐）
 
-#### 1. 安装精简环境与编译本地 Cython 扩展
-- 需要本机安装 Python 3.10+（推荐 Python 3.12）及 C++ 编译工具链（macOS 安装 Xcode Command Line Tools 即可；推荐安装 `uv` 加速环境创建）。
+#### 1. 安装纯 Python 环境（无需 C++ 编译工具链）
+- 仅需本机安装 Python 3.10+（推荐 Python 3.12；推荐安装 `uv` 加速环境创建），**无需 Xcode Command Line Tools / MSVC / Cython**。
 - 准备 OKX API Key、Secret Key 与 Passphrase（需开启合约读取与交易权限）。
 - 若需代理访问 OKX，请填写本机代理地址（例如 `http://127.0.0.1:7897`）；留空表示直连。
 
 ```bash
-# 创建 .venv、安装精简依赖并本地编译保留的核心 .pyx 扩展
+# 创建 .venv 并安装纯 Python 依赖
 make install
 
 # 可选：将 banot / hbot 命令链接到 PATH
@@ -180,7 +189,7 @@ make start
 配置完成后，启动器 / `make start` 会自动执行：
 1. 导出本机密码与代理环境变量；
 2. 运行 `python -m scripts.validate_mean_reversion --config conf_okx_multi.yml` 校验所有控制器配置与参数合法性；
-3. 执行 `python -m hummingbot.cli.main start conf_okx_multi.yml --v2-script --replace` 在本地后台拉起策略引擎；
+3. 执行 `python -m banot.cli.main start conf_okx_multi.yml --replace` 在本地后台拉起纯 Python `asyncio` 策略引擎（加 `--demo` 可切换至 OKX 模拟盘）；
 4. 运行 `python -m scripts.wait_for_bot_ready --config conf_okx_multi.yml` 轮询各品种 K 线、OKX 账户 WebSocket 与杠杆配置就绪状态。
 
 如需更换已保存的 OKX API 凭据：
