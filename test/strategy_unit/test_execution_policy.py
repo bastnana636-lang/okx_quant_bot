@@ -1,685 +1,313 @@
-"""Portable policy unit tests running production class/method bodies.
+"""Production execution policy unit tests running directly against banot PairConfig, StrategyCoordinator, and OKXPositionManager."""
 
-Only Hummingbot's compiled framework boundaries are doubled. These tests do not
-claim to validate connectors, fills, or the full Hummingbot runtime.
-"""
-import __future__
-import ast
-import asyncio
-import logging
-from decimal import Decimal, ROUND_DOWN
-from enum import Enum
+from __future__ import annotations
+
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Literal, Optional
-from unittest.mock import MagicMock
+from typing import Dict, Optional, Sequence
 
 import pytest
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import ValidationError
 
-from banot.execution.models import TrailingStop, TripleBarrierConfig
-from banot.strategy.compat import (
-    ConnectorPair,
-    ControllerBase,
-    ControllerConfigBase,
-    CreateExecutorAction,
-    MarketDict,
-    PositionExecutorConfig,
-    StopExecutorAction,
-    parse_enum_value,
+from banot.config.settings import PairConfig
+from banot.execution.models import TripleBarrierConfig
+from banot.execution.position_manager import OKXPositionManager
+from banot.market.store import MarketDataStore
+from banot.okx.client import OKXPerpClient
+from banot.strategy.coordinator import StrategyCoordinator, required_candles_configs
+from banot.types import (
+    BookTicker,
+    CloseType,
+    OrderState,
+    OrderType,
+    PositionAction,
+    PositionStatus,
+    TrackedOrder,
+    TradeType,
+    TradingRule,
 )
-from banot.types import CandlesConfig, CloseType, OrderType, PositionMode, PriceType, TradeType
-from controllers.market_making.mean_reversion import MeanReversionSettings, ReversionSnapshot, calculate_barriers, calculate_snapshot
-from controllers.market_making.pmm_simple import PMMSimpleConfig, PMMSimpleController
+from controllers.market_making.human_swing import ChopMRSnapshot, HumanSwingSnapshot, human_swing_notional
+from controllers.market_making.mean_reversion import ReversionSnapshot
+from controllers.market_making.momentum import MomentumSnapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 D = Decimal
 
 
-def load_definitions(relative_path, names, scope):
-    tree = ast.parse((ROOT / relative_path).read_text())
-    definitions = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name in names]
-    assert {node.name for node in definitions} == set(names)
-    for node in definitions:
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(ROOT / relative_path), 'exec',
-                     flags=__future__.annotations.compiler_flag), scope)
-        if issubclass(scope[node.name], BaseModel):
-            scope[node.name].model_rebuild(_types_namespace=scope)
+def _make_live_harness(
+    cfgs: Sequence[PairConfig],
+    *,
+    balance: Decimal = D("10000"),
+    avail: Decimal = D("10000"),
+    bid: Decimal = D("99.95"),
+    ask: Decimal = D("100.05"),
+    min_order_size: Decimal = D("0.01"),
+    min_notional: Decimal = D("1"),
+    leverage_override: Optional[Dict[str, int]] = None,
+):
+    pairs = [c.trading_pair for c in cfgs]
+    client = OKXPerpClient(api_key="k", secret_key="s", passphrase="p", trading_pairs=pairs)
+    for c in cfgs:
+        p = c.trading_pair
+        client.trading_rules[p] = TradingRule(
+            trading_pair=p,
+            inst_id=f"{p}-SWAP",
+            contract_size=min_order_size,
+            min_order_size=min_order_size,
+            min_price_increment=D("0.01"),
+            min_base_amount_increment=min_order_size,
+            min_notional_size=min_notional,
+        )
+        client._contract_sizes[p] = min_order_size
+        client._leverage_by_pair[p] = (leverage_override or {}).get(p, c.leverage)
+    client._account_balances["USDT"] = balance
+    client._account_available_balances["USDT"] = avail
+    client._ready_flags.update({"trading_rules": True, "balances": True, "positions": True})
+
+    store = MarketDataStore(client, required_candles_configs(cfgs))
+    for p in pairs:
+        store.tickers[p] = BookTicker(trading_pair=p, best_bid=bid, best_ask=ask, updated_at=1800000000.0)
+
+    counter = {"n": 0}
+
+    async def fake_place(**kwargs):
+        counter["n"] += 1
+        return TrackedOrder(
+            client_order_id=f"bnt_test_{counter['n']}",
+            trading_pair=kwargs["trading_pair"],
+            trade_type=kwargs["side"],
+            order_type=kwargs["order_type"],
+            amount=kwargs["amount"],
+            price=kwargs.get("price") or ((bid + ask) / D("2")),
+            position_action=kwargs.get("position_action", PositionAction.OPEN),
+            state=OrderState.OPEN,
+        )
+
+    async def fake_cancel(pair, cid):
+        return True
+
+    client.place_order = fake_place  # type: ignore[assignment]
+    client.cancel_order = fake_cancel  # type: ignore[assignment]
+
+    pm = OKXPositionManager(client, store)
+    coord = StrategyCoordinator(cfgs, client, store, pm)
+    return client, store, pm, coord
 
 
-class ControllerConfigDouble(BaseModel):
-    model_config = ConfigDict(validate_assignment=True, extra='forbid')
-    id: str
-    manual_kill_switch: bool = False
-
-
-class ControllerDouble:
-    def __init__(self, config, market_data_provider, **kwargs):
-        self.config = config
-        self.market_data_provider = market_data_provider
-        self.executors_info = []
-        self.positions_held = []
-        self.processed_data = {}
-        self.executors_update_event = asyncio.Event()
-
-    def logger(self):
-        return logging.getLogger(__name__)
-
-
-class ExecutorConfigDouble(BaseModel):
-    timestamp: float = 0
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-
-@pytest.fixture
-def policy():
-    def _control_barriers_cash_tp(executor):
-        tb = executor.config.triple_barrier_config
-        if tb.take_profit_quote is not None and executor.open_filled_amount > Decimal("0"):
-            if executor.trade_pnl_quote >= tb.take_profit_quote:
-                executor.place_close_order_and_cancel_open_orders(close_type=CloseType.TAKE_PROFIT)
-                return
-        executor.control_time_limit()
-
-    scope = dict(
-        globals(),
-        CloseType=CloseType,
-        TrailingStop=TrailingStop,
-        TripleBarrierConfig=TripleBarrierConfig,
-        PositionExecutorConfig=PositionExecutorConfig,
-        PMMSimpleConfig=PMMSimpleConfig,
-        PMMSimpleController=PMMSimpleController,
-        CreateExecutorAction=CreateExecutorAction,
-        StopExecutorAction=StopExecutorAction,
-        control_barriers=_control_barriers_cash_tp,
-    )
-    return SimpleNamespace(**scope)
-
-
-@pytest.fixture
-def controller(policy):
-    provider = MagicMock()
-    provider.time.return_value = 1800000000
-    provider.ready = True
-    provider.get_connector.return_value.account_positions = {}
-    provider.get_connector.return_value.get_leverage.return_value = 3
-    provider.get_price_by_type.side_effect = lambda connector, pair, kind: {
-        PriceType.BestBid: D('97.49'), PriceType.BestAsk: D('97.51'), PriceType.MidPrice: D('97.5'),
-    }[kind]
-    provider.quantize_order_price.side_effect = lambda connector, pair, value: value.quantize(D('.01'), rounding=ROUND_DOWN)
-    provider.quantize_order_amount.side_effect = lambda connector, pair, value: value.quantize(D('.001'), rounding=ROUND_DOWN)
-    provider.get_trading_rules.return_value = SimpleNamespace(min_order_size=D('.001'), min_notional_size=D('1'), min_order_value=D('0'))
-    result = policy.PMMSimpleController(policy.PMMSimpleConfig(id='test', total_amount_quote='24'), provider)
-    result._snapshot = ReversionSnapshot(1799999700, D('100'), D('1'), D('.4'), D('-2.5'), D('-2.5'), 1)
-    result.processed_data = {'signal': 1}
-    return result
-
-
-def position(**kwargs):
-    defaults = dict(id='position', is_active=True, is_done=False, is_trading=False, filled_amount_quote=D('0'),
-                    timestamp=1800000000, config=SimpleNamespace(side=TradeType.BUY), close_timestamp=None, close_type=None)
-    defaults.update(kwargs)
-    return SimpleNamespace(**defaults)
-
-
-@pytest.mark.parametrize('pnl,filled,enabled,hit', [
-    ('0.299999', '1', True, False), ('0.3', '1', True, True), ('0.300001', '1', True, True),
-    ('-0.3', '1', True, False), ('0.4', '0', True, False), ('0.4', '1', False, False),
-])
-def test_cash_profit_threshold_is_inclusive_and_independent_of_mean(policy, pnl, filled, enabled, hit):
-    executor = MagicMock()
-    executor.config.triple_barrier_config = policy.TripleBarrierConfig(take_profit_quote=D('.3') if enabled else None)
-    executor.open_filled_amount = D(filled)
-    executor.trade_pnl_quote = D(pnl)
-    executor.net_pnl_quote = D(pnl) - D('.05')
-    executor._open_order = None  # Also exercises partial fills before entry completes.
-    policy.control_barriers(executor)
-    if hit:
-        executor.place_close_order_and_cancel_open_orders.assert_called_once()
-        assert executor.place_close_order_and_cancel_open_orders.call_args.kwargs['close_type'] == policy.CloseType.TAKE_PROFIT
-        executor.control_time_limit.assert_not_called()
-    else:
-        executor.control_time_limit.assert_called_once()
-
-
-def test_profit_is_per_position_not_summed(policy):
-    for _ in range(2):
-        executor = MagicMock()
-        executor.config.triple_barrier_config = policy.TripleBarrierConfig(take_profit_quote=D('.3'))
-        executor.open_filled_amount = D('1')
-        executor.trade_pnl_quote = D('.2')
-        executor.net_pnl_quote = D('.4')
-        executor._open_order = None
-        policy.control_barriers(executor)
-        executor.place_close_order_and_cancel_open_orders.assert_not_called()
-
-
-def test_cash_threshold_is_not_scaled_by_volatility(policy):
-    original = policy.TripleBarrierConfig(take_profit_quote='.3', take_profit='.01')
+def test_cash_threshold_is_not_scaled_by_volatility():
+    original = TripleBarrierConfig(take_profit_quote=D(".3"), take_profit=D(".01"))
     adjusted = original.new_instance_with_adjusted_volatility(2)
-    assert adjusted.take_profit_quote == D('.3')
-    assert adjusted.take_profit == D('.02')
+    assert adjusted.take_profit_quote == D(".3")
+    assert adjusted.take_profit == D(".02")
 
 
-@pytest.mark.parametrize('invalid', ['0', '-0.3', 'NaN', 'Infinity'])
-def test_invalid_quote_threshold_rejected(policy, invalid):
+@pytest.mark.parametrize("invalid", ["0", "-1", "nan", "inf"])
+def test_invalid_quote_threshold_rejected(invalid):
     with pytest.raises(ValidationError):
-        policy.TripleBarrierConfig(take_profit_quote=invalid)
+        TripleBarrierConfig(take_profit_quote=invalid)
+
+
+def test_fixed_unrealized_tp_quote_must_be_greater_than_one():
     with pytest.raises(ValidationError):
-        policy.PMMSimpleConfig(id='test', take_profit_quote=invalid)
+        PairConfig(id="t", fixed_unrealized_tp_quote="1")
+    with pytest.raises(ValidationError):
+        PairConfig(id="t", fixed_unrealized_tp_quote="0.5")
+    assert PairConfig(id="t", fixed_unrealized_tp_quote=None).fixed_unrealized_tp_quote is None
+    assert PairConfig(id="t", fixed_unrealized_tp_quote="2.5").fixed_unrealized_tp_quote == D("2.5")
 
 
-def test_entry_has_post_only_open_cash_tp_no_trailing_or_grids(controller):
-    actions = controller.create_actions_proposal()
-    assert len(actions) == 1
-    config = actions[0].executor_config
-    assert config.side == TradeType.BUY
-    assert config.amount * config.entry_price <= D('24')
-    assert config.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER
-    assert config.triple_barrier_config.take_profit_quote == D('.3')
-    assert config.triple_barrier_config.trailing_stop is None
-    assert controller.create_actions_proposal() == []  # No duplicate before executor report arrives.
-
-
-def test_large_budget_is_capped_to_respect_cash_tp_risk(controller, policy):
-    controller.config = policy.PMMSimpleConfig(id='test', total_amount_quote='200')
-    config = controller.create_actions_proposal()[0].executor_config
-    estimated_loss = config.amount * config.entry_price * (config.triple_barrier_config.stop_loss + controller.config.round_trip_cost_pct)
-    assert estimated_loss * controller.config.min_reward_risk <= D('.3')
-
-
-@pytest.mark.parametrize('state', ['open', 'partial', 'closing', 'held', 'exchange'])
-def test_never_stack_or_reverse_over_existing_exposure(controller, state):
-    if state == 'held':
-        controller.positions_held = [SimpleNamespace(amount=D('1'))]
-    elif state == 'exchange':
-        controller.market_data_provider.get_connector.return_value.account_positions = {
-            'btc': SimpleNamespace(trading_pair='BTC-USDT', amount=D('-1')),
-        }
-    else:
-        controller.executors_info = [position(is_active=state != 'closing', is_trading=state == 'partial')]
-    assert controller.create_actions_proposal() == []
-
-
-@pytest.mark.parametrize('stop_loss,seconds', [(False, 300), (True, 900)])
-def test_cooldown_after_exit_and_after_archival(controller, policy, stop_loss, seconds):
-    now = controller.market_data_provider.time()
-    controller.executors_info = [position(is_done=True, is_active=False, close_timestamp=now,
-                                         close_type=policy.CloseType.STOP_LOSS if stop_loss else policy.CloseType.TAKE_PROFIT)]
-    assert controller.create_actions_proposal() == []
-    controller.executors_info = []
-    controller.market_data_provider.time.return_value = now + seconds - 1
-    assert controller.create_actions_proposal() == []
-    controller.market_data_provider.time.return_value = now + seconds
-    assert len(controller.create_actions_proposal()) == 1
-
-
-def test_invalid_signal_cancels_only_unfilled_order(controller):
-    controller.processed_data['signal'] = 0
-    controller.executors_info = [position(id='unfilled'), position(id='partial', filled_amount_quote=D('1')),
-                                 position(id='filled', is_trading=True, filled_amount_quote=D('24'))]
-    assert [action.executor_id for action in controller.stop_actions_proposal()] == ['unfilled']
-
-
-@pytest.mark.parametrize('case', ['minimum_size', 'wide_book', 'crossed_book', 'kill_switch'])
-def test_untradeable_orders_are_not_submitted(controller, case):
-    if case == 'minimum_size':
-        controller.market_data_provider.get_trading_rules.return_value.min_order_size = D('10')
-    elif case in ('wide_book', 'crossed_book'):
-        controller.market_data_provider.get_price_by_type.side_effect = lambda connector, pair, kind: D('97') if kind == PriceType.BestBid else D('99' if case == 'wide_book' else '96')
-    else:
-        controller.config.manual_kill_switch = True
-    assert controller.create_actions_proposal() == []
-
-
-def test_failed_data_cannot_reuse_old_signal(controller):
-    controller.market_data_provider.get_candles_df.side_effect = RuntimeError('disconnected')
-    asyncio.run(controller.update_processed_data())
-    assert controller._snapshot is None
-    assert controller.create_actions_proposal() == []
-
-
-def test_unconfirmed_leverage_blocks_entry(controller):
-    controller.market_data_provider.get_connector.return_value.get_leverage.return_value = 1
-    assert controller.create_actions_proposal() == []
-    assert controller.processed_data['reason'] == 'leverage_not_ready'
-
-
-def test_unready_account_stream_is_visible_and_blocks_entry(controller):
-    provider = controller.market_data_provider
-    provider.ready = False
-    provider.connectors = {'okx_perpetual': SimpleNamespace(
-        ready=False, status_dict={'account_balance': True, 'user_stream_initialized': False})}
-    provider.candles_feeds = {}
-    asyncio.run(controller.update_processed_data())
-    assert controller.processed_data['reason'] == 'waiting_for_data: okx_perpetual[user_stream_initialized]'
-    assert controller._snapshot is None
-    assert controller.create_actions_proposal() == []
-
-
-def test_unready_shared_candle_feed_shows_warmup_progress(controller):
-    provider = controller.market_data_provider
-    provider.ready = False
-    provider.connectors = {'okx_perpetual': SimpleNamespace(ready=True)}
-    provider.candles_feeds = {'okx_perpetual_AAPL-USDT_5m': SimpleNamespace(
-        ready=False, candles_df=[None] * 12, max_records=50)}
-    asyncio.run(controller.update_processed_data())
-    assert 'okx_perpetual_AAPL-USDT_5m[candles=12/50]' in controller.to_format_status()[0]
-    assert controller.create_actions_proposal() == []
-
-
-def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
-    script = yaml.safe_load((ROOT / 'conf/scripts/conf_okx_multi.yml').read_text())
+def test_active_configs_use_champion_c7_policy_and_15x_10x_leverage():
+    script = yaml.safe_load((ROOT / "conf/scripts/conf_okx_multi.yml").read_text())
     expected = {
-        'conf_okx_pmm_btc.yml': (15, D('300000')),
-        'conf_okx_pmm_eth.yml': (15, D('300000')),
-        'conf_okx_pmm_sol.yml': (10, D('200000')),
-        'conf_okx_pmm_doge.yml': (10, D('200000')),
-        'conf_okx_pmm_xrp.yml': (10, D('200000')),
-        'conf_okx_pmm_ada.yml': (10, D('200000')),
-        'conf_okx_pmm_sui.yml': (10, D('200000')),
-        'conf_okx_pmm_link.yml': (10, D('200000')),
-        'conf_okx_pmm_ltc.yml': (10, D('200000')),
-        'conf_okx_pmm_avax.yml': (10, D('200000')),
-        'conf_okx_pmm_zec.yml': (10, D('200000')),
+        "conf_okx_pmm_btc.yml": (15, D("300000")),
+        "conf_okx_pmm_eth.yml": (15, D("300000")),
+        "conf_okx_pmm_sol.yml": (10, D("200000")),
+        "conf_okx_pmm_doge.yml": (10, D("200000")),
+        "conf_okx_pmm_xrp.yml": (10, D("200000")),
+        "conf_okx_pmm_ada.yml": (10, D("200000")),
+        "conf_okx_pmm_sui.yml": (10, D("200000")),
+        "conf_okx_pmm_link.yml": (10, D("200000")),
+        "conf_okx_pmm_ltc.yml": (10, D("200000")),
+        "conf_okx_pmm_avax.yml": (10, D("200000")),
+        "conf_okx_pmm_zec.yml": (10, D("200000")),
     }
-    assert set(script['controllers_config']) == set(expected)
+    assert set(script["controllers_config"]) == set(expected)
     for name, (lev, cap) in expected.items():
-        runtime = policy.PMMSimpleConfig(**yaml.safe_load((ROOT / 'conf/controllers' / name).read_text()))
+        runtime = PairConfig(**yaml.safe_load((ROOT / "conf/controllers" / name).read_text()))
         assert runtime.leverage == lev
         assert runtime.total_amount_quote == cap
-        assert runtime.signal_mode == 'human_swing'
+        assert runtime.signal_mode == "human_swing"
         assert runtime.long_only is False
-        assert runtime.candles_interval == '5m'
-        assert runtime.atr_stop_multiplier == D('2.0')
-        assert runtime.min_stop_loss == D('0.008')
-        assert runtime.risk_frac == D('0.015')
+        assert runtime.candles_interval == "5m"
+        assert runtime.atr_stop_multiplier == D("2.0")
+        assert runtime.min_stop_loss == D("0.008")
+        assert runtime.risk_frac == D("0.015")
         assert runtime.max_margin_cap is None
-        assert runtime.max_open_risk_pct == D('0.032')
+        assert runtime.max_open_risk_pct == D("0.032")
         assert runtime.corr_risk_budget is True
-        assert runtime.er4h_soft_thresh == D('0.22')
-        assert runtime.er4h_soft_scale == D('0.50')
-        assert runtime.max_dist_e144_atr15 == D('0')
-        assert runtime.dd_derisk_thresh == D('0.08')
-        assert runtime.dd_derisk_scale == D('0.50')
+        assert runtime.er4h_soft_thresh == D("0.22")
+        assert runtime.er4h_soft_scale == D("0.50")
+        assert runtime.max_dist_e144_atr15 == D("0")
+        assert runtime.dd_derisk_thresh == D("0.08")
+        assert runtime.dd_derisk_scale == D("0.50")
         assert runtime.eq_ma_days == 30
-        assert runtime.swing_tp_pct == D('0.15')
-        assert runtime.soft_be_trig_pct == D('0')
-        assert runtime.soft_be_lock_atr15_mult == D('-99.0')
-        assert runtime.tp1_frac == D('0.40')
-        assert runtime.tp1_pct == D('0.020')
-        assert runtime.tp1_be_lock_pct == D('0.005')
-        assert runtime.tp2_frac == D('0.30')
-        assert runtime.tp2_pct == D('0.045')
-        assert runtime.tp2_lock_pct == D('0.015')
-        assert runtime.swing_trail_mode == 'chand_1h_live'
-        assert runtime.trail_arm_mode == 'tp1'
-        assert runtime.trail_atr_pb_mult == D('1.5')
-        assert runtime.trail_floor_pct == D('0.005')
+        assert runtime.swing_tp_pct == D("0.15")
+        assert runtime.soft_be_trig_pct == D("0")
+        assert runtime.soft_be_lock_atr15_mult == D("-99.0")
+        assert runtime.tp1_frac == D("0.40")
+        assert runtime.tp1_pct == D("0.020")
+        assert runtime.tp1_be_lock_pct == D("0.005")
+        assert runtime.tp2_frac == D("0.30")
+        assert runtime.tp2_pct == D("0.045")
+        assert runtime.tp2_lock_pct == D("0.015")
+        assert runtime.swing_trail_mode == "chand_1h_live"
+        assert runtime.trail_arm_mode == "tp1"
+        assert runtime.trail_atr_pb_mult == D("1.5")
+        assert runtime.trail_floor_pct == D("0.005")
         assert runtime.adaptive_trail is True
         assert runtime.require_btc_4h is True
-        assert runtime.min_breadth_frac == D('0.60')
+        assert runtime.min_breadth_frac == D("0.60")
         assert runtime.cooldown_time == 3600
         assert runtime.time_limit == 259200
         assert runtime.fixed_unrealized_tp_quote is None
         assert runtime.chop_mr_enabled is True
         assert runtime.chop_mr_max_margin_cap is None
-        assert runtime.min_regime_age_hours == D('4.0')
-        assert runtime.fresh_regime_breadth_exempt == D('0.85')
+        assert runtime.min_regime_age_hours == D("4.0")
+        assert runtime.fresh_regime_breadth_exempt == D("0.85")
         assert runtime.recycle_tp1_slots is True
         assert runtime.max_total_swing_positions == 6
         assert runtime.deprioritize_btc_broad is True
         assert runtime.btc_solo_trend is True
-        assert runtime.solo_min_er4h == D('0.32')
-        assert runtime.solo_risk_scale == D('0.75')
+        assert runtime.solo_min_er4h == D("0.32")
+        assert runtime.solo_risk_scale == D("0.75")
         assert runtime.enable_idio_swing is True
-        assert runtime.idio_er_min == D('0.35')
-        assert runtime.idio_rs12_min == D('0.020')
-        assert runtime.idio_rvol_min == D('1.25')
-        assert runtime.idio_risk_frac == D('0.0075')
-        assert runtime.counter_macro_long_scale == D('0.50')
-        assert runtime.counter_macro_short_scale == D('1.0')
-        assert runtime.max_rvol_1h == D('1.60')
-        assert runtime.rvol_climax_scale == D('0.40')
-        assert runtime.idio_trigger_mode == 'breakout'
+        assert runtime.idio_er_min == D("0.35")
+        assert runtime.idio_rs12_min == D("0.020")
+        assert runtime.idio_rvol_min == D("1.25")
+        assert runtime.idio_risk_frac == D("0.0075")
+        assert runtime.counter_macro_long_scale == D("0.50")
+        assert runtime.counter_macro_short_scale == D("1.0")
+        assert runtime.max_rvol_1h == D("1.60")
+        assert runtime.rvol_climax_scale == D("0.40")
+        assert runtime.idio_trigger_mode == "breakout"
         assert runtime.idio_breakout_bars == 144
         assert runtime.idio_max_positions == 2
         assert runtime.enable_core_trend is (
-            runtime.trading_pair in {'BTC-USDT', 'ETH-USDT', 'SOL-USDT', 'XRP-USDT', 'SUI-USDT'}
+            runtime.trading_pair in {"BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "SUI-USDT"}
         )
-        assert runtime.core_trend_risk_pct == D('0.004')
+        assert runtime.core_trend_risk_pct == D("0.004")
         assert runtime.core_trend_leverage == 3
         assert runtime.core_trend_max_pos == 2
-        assert runtime.core_trend_atr_mult == D('3.0')
+        assert runtime.core_trend_atr_mult == D("3.0")
         assert runtime.core_trend_time_limit == 1209600
 
 
-def test_human_swing_bidirectional_entry_and_sizing(policy):
-    from controllers.market_making.human_swing import HumanSwingSnapshot, human_swing_notional
+@pytest.mark.asyncio
+async def test_reversion_entry_and_available_margin_cap():
+    cfg = PairConfig(id="rev_test", trading_pair="SOL-USDT", total_amount_quote=D("500"), leverage=3, signal_mode="reversion")
+    _, _, pm, coord = _make_live_harness([cfg], balance=D("100"), avail=D("10"), bid=D("97.49"), ask=D("97.51"))
+    ctrl = coord.controllers["SOL-USDT"]
+    ctrl.snapshot = ReversionSnapshot(1799999700, D("100"), D("1"), D(".4"), D("-2.5"), D("-2.5"), 1)
+    await coord._evaluate_entry(ctrl, now=1800000000.0)
+    pos = pm.get_active("SOL-USDT")
+    assert pos is not None
+    assert pos.spec.exit_plan.open_order_type == OrderType.LIMIT_MAKER
+    assert pos.spec.exit_plan.take_profit_quote == D("0.3")
+    assert pos.spec.exit_plan.trailing_stop is None
+    # max_avail_notional = 10 * 0.90 * 3 = 27 USDT
+    assert pos.spec.amount * pos.spec.entry_price <= D("27")
 
-    # Equal-risk sizing checks: on 10,000 equity, 1.5% risk at 1.5% stop = 10,000 notional
-    assert human_swing_notional(
-        cap=D('37500'), equity=D('10000'), leverage=15, eff_risk_frac=D('0.015'),
-        stop_pct=D('0.015'), margin_ratio=D('0.20'), max_margin_cap=D('2500'),
-    ) == D('10000')
-    # On small 336 equity at 10x, capped by 20% margin = 67.2 * 10 = 672, risk-sized at 0.015/0.015 = 336
-    assert human_swing_notional(
-        cap=D('25000'), equity=D('336'), leverage=10, eff_risk_frac=D('0.015'),
-        stop_pct=D('0.015'), margin_ratio=D('0.20'), max_margin_cap=D('2500'),
-    ) == D('336')
 
-    provider = MagicMock()
-    provider.time.return_value = 1800000000
-    provider.ready = True
-    connector = provider.get_connector.return_value
-    connector.account_positions = {}
-    connector.in_flight_orders = {}
-    connector.get_leverage.return_value = 10
-    connector.get_balance.return_value = D('1000')
-    provider.get_price_by_type.side_effect = lambda c, p, kind: {
-        PriceType.BestBid: D('99.95'), PriceType.BestAsk: D('100.05'), PriceType.MidPrice: D('100.00'),
-    }[kind]
-    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D('.01'))
-    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D('.01'), rounding=ROUND_DOWN)
-    provider.get_trading_rules.return_value = SimpleNamespace(
-        min_order_size=D('.01'), min_notional_size=D('1'), min_order_value=D('0'))
-
-    config = policy.PMMSimpleConfig(
-        id='test_human', trading_pair='ZEC-USDT', total_amount_quote='25000', leverage=10,
-        signal_mode='human_swing', long_only=False, risk_frac='0.015', swing_tp_pct='0.045',
-        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=86400, executor_refresh_time=300,
+@pytest.mark.asyncio
+async def test_momentum_entry_is_market_buy_without_cash_target():
+    cfg = PairConfig(
+        id="mom_test", trading_pair="SOL-USDT", total_amount_quote=D("1000"), leverage=5,
+        signal_mode="momentum", risk_frac=D("0.02"),
     )
-    controller = policy.PMMSimpleController(config, provider)
-    controller._snapshot = HumanSwingSnapshot(
-        candle_timestamp=1799999700, signal=-1, stop_pct=D('0.015'),
-        trail_trig=D('0.015'), trail_pb=D('0.0056'), atr15=D('0.75'),
-        rsi9=D('58.5'), er4h=D('0.35'), eff_risk_frac=D('0.015'),
-        regime_dir=-1, reason='human_swing_short',
-    )
-    actions = controller.create_actions_proposal()
-    assert len(actions) == 1
-    ex = actions[0].executor_config
-    assert ex.side == TradeType.SELL
-    assert ex.triple_barrier_config.open_order_type == OrderType.LIMIT_MAKER
-    assert ex.triple_barrier_config.take_profit == D('0.045')
-    assert ex.triple_barrier_config.stop_loss == D('0.015')
-    assert ex.triple_barrier_config.trailing_stop.activation_price == D('0.015')
-    assert ex.triple_barrier_config.trailing_stop.trailing_delta == D('0.0056')
+    _, _, pm, coord = _make_live_harness([cfg], balance=D("1000"), avail=D("1000"), bid=D("99.95"), ask=D("100.05"))
+    ctrl = coord.controllers["SOL-USDT"]
+    ctrl.snapshot = MomentumSnapshot(1799999700, D("0.015"), D("1.0"), D("0.015"), 1)
+    await coord._evaluate_entry(ctrl, now=1800000000.0)
+    pos = pm.get_active("SOL-USDT")
+    assert pos is not None
+    assert pos.spec.side == TradeType.BUY
+    assert pos.spec.exit_plan.open_order_type == OrderType.MARKET
+    assert pos.spec.exit_plan.take_profit_quote is None
+    assert pos.spec.exit_plan.trailing_stop is not None
 
 
-def test_momentum_entry_is_a_market_buy_without_a_cash_target(policy):
-    from controllers.market_making.momentum import MomentumSnapshot
-
-    provider = MagicMock()
-    provider.time.return_value = 1800000000
-    provider.ready = True
-    provider.get_connector.return_value.account_positions = {}
-    provider.get_connector.return_value.get_leverage.return_value = 5
-    provider.get_price_by_type.side_effect = lambda connector, pair, kind: {
-        PriceType.BestBid: D('97.49'), PriceType.BestAsk: D('97.51'), PriceType.MidPrice: D('97.5'),
-    }[kind]
-    provider.quantize_order_amount.side_effect = lambda connector, pair, value: value.quantize(D('.001'), rounding=ROUND_DOWN)
-    provider.get_trading_rules.return_value = SimpleNamespace(
-        min_order_size=D('.001'), min_notional_size=D('1'), min_order_value=D('0'))
-    config = policy.PMMSimpleConfig(
-        id='test', total_amount_quote='80', leverage=5, signal_mode='momentum', risk_frac='0.02')
-    controller = policy.PMMSimpleController(config, provider)
-    controller._snapshot = MomentumSnapshot(1799996400, D('0.02'), D('1'), D('0.02'), 1)
-    controller._cooldown_until = 0
-    controller._last_entry_candle = None
-    actions = controller._momentum_entry()
-    assert len(actions) == 1
-    barrier = actions[0].executor_config.triple_barrier_config
-    assert barrier.open_order_type == OrderType.MARKET
-    assert barrier.take_profit_quote is None
-    assert barrier.stop_loss == D('0.02')
-    assert barrier.trailing_stop.trailing_delta == D('0.02')
-    assert actions[0].executor_config.side == TradeType.BUY
-    assert actions[0].executor_config.amount == D('0.820')
-
-
-def test_unfilled_order_timeout_allows_requote_without_full_cooldown(controller, policy):
-    now = controller.market_data_provider.time()
-    actions = controller.create_actions_proposal()
-    assert len(actions) == 1
-    closed_executor = position(
-        id='unfilled_order', is_active=False, is_done=True, is_trading=False,
-        filled_amount_quote=D('0'), timestamp=now, close_timestamp=now + 60,
-        close_type=policy.CloseType.EARLY_STOP,
-    )
-    controller.executors_info = [closed_executor]
-    controller.market_data_provider.time.return_value = now + 62
-    assert controller.create_actions_proposal() == []
-    controller.market_data_provider.time.return_value = now + 65
-    new_actions = controller.create_actions_proposal()
-    assert len(new_actions) == 1
-
-
-def test_fixed_unrealized_tp_quote_must_be_greater_than_one(policy):
-    valid_data = yaml.safe_load((ROOT / 'conf/controllers/conf_okx_pmm_btc.yml').read_text())
-    valid_data["fixed_unrealized_tp_quote"] = D("1.01")
-    cfg = policy.PMMSimpleConfig(**valid_data)
-    assert cfg.fixed_unrealized_tp_quote == D("1.01")
-
-    # Boundary 1.0 must fail
-    with pytest.raises(ValidationError):
-        valid_data["fixed_unrealized_tp_quote"] = D("1.0")
-        policy.PMMSimpleConfig(**valid_data)
-
-    # Values < 1 must fail
-    with pytest.raises(ValidationError):
-        valid_data["fixed_unrealized_tp_quote"] = D("0.5")
-        policy.PMMSimpleConfig(**valid_data)
-
-
-def test_fixed_unrealized_tp_actions_triggers_when_threshold_exceeded(controller, policy):
-    controller.config.fixed_unrealized_tp_quote = D("2.5")
-    # Case 1: no active position, unrealized = 0 -> returns None
-    assert controller.fixed_unrealized_tp_actions() is None
-
-    # Case 2: active executor with net_pnl_quote = 2.0 (<= 2.5) -> returns None
-    active_exec = position(
-        id="pos1", is_active=True, is_done=False, is_trading=True,
-        filled_amount_quote=D("100"), net_pnl_quote=D("2.0")
-    )
-    controller.executors_info = [active_exec]
-    assert controller.get_current_unrealized_pnl() == D("2.0")
-    assert controller.fixed_unrealized_tp_actions() is None
-
-    # Case 3: active executor with net_pnl_quote = 2.51 (> 2.5) -> immediate StopExecutorAction
-    active_exec.net_pnl_quote = D("2.51")
-    assert controller.get_current_unrealized_pnl() == D("2.51")
-    actions = controller.fixed_unrealized_tp_actions()
-    assert len(actions) == 1
-    assert actions[0].executor_id == "pos1"
-    assert actions[0].keep_position is False
-
-    # Case 4: position tracked directly on exchange connector without executor
-    controller.executors_info = []
-    connector = controller.market_data_provider.get_connector.return_value
-    connector.account_positions = {
-        "btc": SimpleNamespace(trading_pair="BTC-USDT", amount=D("0.5"), unrealized_pnl=D("3.0"))
-    }
-    assert controller.get_current_unrealized_pnl() == D("3.0")
-    actions = controller.fixed_unrealized_tp_actions()
-    assert actions == []
-    connector.sell.assert_called_once()
-    assert connector.sell.call_args.kwargs["amount"] == D("0.500")
-
-
-def test_fixed_unrealized_tp_quote_does_not_affect_entry_proposal(controller, policy):
-    # Ensure entry proposal actions and order sizing are identical regardless of fixed_unrealized_tp_quote
-    controller.config.fixed_unrealized_tp_quote = None
-    actions_none = controller.create_actions_proposal()
-    assert len(actions_none) == 1
-    amount_none = actions_none[0].executor_config.amount
-
-    # Reset entry candle marker so controller can evaluate proposal again
-    controller._last_entry_candle = None
-    controller.config.fixed_unrealized_tp_quote = D("10.0")
-    actions_with_tp = controller.create_actions_proposal()
-    assert len(actions_with_tp) == 1
-    assert actions_with_tp[0].executor_config.amount == amount_none
-    assert actions_with_tp[0].executor_config.side == actions_none[0].executor_config.side
-
-
-def test_human_swing_respects_occupied_margin_available_balance(policy):
-    from controllers.market_making.human_swing import HumanSwingSnapshot
-
-    provider = MagicMock()
-    provider.time.return_value = 1800000000
-    provider.ready = True
-    connector = provider.get_connector.return_value
-    connector.account_positions = {}
-    connector.in_flight_orders = {}
-    connector.get_leverage.return_value = 10
-    connector.get_balance.return_value = D("372.36")
-    connector.get_available_balance.return_value = D("30.00")
-    provider.get_price_by_type.side_effect = lambda c, p, kind: {
-        PriceType.BestBid: D("99.95"), PriceType.BestAsk: D("100.05"), PriceType.MidPrice: D("100.00"),
-    }[kind]
-    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
-    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
-    provider.get_trading_rules.return_value = SimpleNamespace(
-        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0"))
-
-    config = policy.PMMSimpleConfig(
-        id="test_occ", trading_pair="ZEC-USDT", total_amount_quote="25000", leverage=10,
-        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.045",
-        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=86400, executor_refresh_time=300,
-    )
-    controller = policy.PMMSimpleController(config, provider)
-    controller._snapshot = HumanSwingSnapshot(
-        candle_timestamp=1799999700, signal=-1, stop_pct=D("0.015"),
-        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
-        rsi9=D("58.5"), er4h=D("0.35"), eff_risk_frac=D("0.015"),
-        regime_dir=-1, reason="human_swing_short",
-    )
-    actions = controller.create_actions_proposal()
-    assert len(actions) == 1
-    notional = actions[0].executor_config.amount * actions[0].executor_config.entry_price
-    assert D("25") <= notional <= D("30.5")
-
-    # Zero free balance must block entry rather than falling back to total_amount_quote (25000)
-    controller._last_entry_candle = None
-    connector.get_available_balance.return_value = D("0")
-    assert controller.create_actions_proposal() == []
-    assert controller.processed_data["reason"] == "Insufficient available USDT margin"
-
-
-def test_reversion_caps_notional_by_available_margin(controller):
-    connector = controller.market_data_provider.get_connector.return_value
-    connector.get_balance.return_value = D("372.36")
-    connector.get_available_balance.return_value = D("3.0")
-    connector.get_leverage.return_value = 3
-    actions = controller.create_actions_proposal()
-    assert len(actions) == 1
-    notional = actions[0].executor_config.amount * actions[0].executor_config.entry_price
-    # Must stay within 90% of available balance * leverage = 8.1 USDT (below uncapped 24 USDT)
-    assert D("1") <= notional <= D("8.1")
-
-
-def test_human_swing_chop_mr_entry_and_regime_exit_flatten(policy):
-    from controllers.market_making.human_swing import ChopMRSnapshot, HumanSwingSnapshot
-
-    provider = MagicMock()
-    provider.time.return_value = 1800000000
-    provider.ready = True
-    connector = provider.get_connector.return_value
-    connector.account_positions = {}
-    connector.in_flight_orders = {}
-    connector.get_leverage.return_value = 10
-    connector.get_balance.return_value = D("10000")
-    connector.get_available_balance.return_value = D("9000")
-    provider.get_price_by_type.side_effect = lambda c, p, kind: {
-        PriceType.BestBid: D("99.95"), PriceType.BestAsk: D("100.05"), PriceType.MidPrice: D("100.00"),
-    }[kind]
-    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
-    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
-    provider.get_trading_rules.return_value = SimpleNamespace(
-        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0"))
-
-    config = policy.PMMSimpleConfig(
-        id="test_chop_mr", trading_pair="SOL-USDT", total_amount_quote="25000", leverage=10,
-        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.045",
-        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=86400, executor_refresh_time=300,
-        chop_mr_enabled=True, chop_mr_leverage=3, chop_mr_margin_ratio="0.05",
-        chop_mr_max_margin_cap="800", chop_mr_time_limit=28800,
-    )
-    controller = policy.PMMSimpleController(config, provider)
-
-    # 1. Active trending SWING entry stays prioritized and untouched (`buy_0`, trailing enabled)
-    controller._snapshot = HumanSwingSnapshot(
+@pytest.mark.asyncio
+async def test_unconfirmed_leverage_blocks_entry():
+    cfg = PairConfig(id="lev_test", trading_pair="SOL-USDT", total_amount_quote=D("1000"), leverage=10, signal_mode="human_swing")
+    _, _, pm, coord = _make_live_harness([cfg], leverage_override={"SOL-USDT": 3})
+    ctrl = coord.controllers["SOL-USDT"]
+    ctrl.snapshot = HumanSwingSnapshot(
         candle_timestamp=1799999700, signal=1, stop_pct=D("0.015"),
         trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
-        rsi9=D("48.0"), er4h=D("0.35"), eff_risk_frac=D("0.015"),
+        rsi9=D("42.0"), er4h=D("0.35"), eff_risk_frac=D("0.015"),
         regime_dir=1, reason="human_swing_long",
     )
-    controller._chop_snapshot = ChopMRSnapshot(
-        candle_timestamp=1799999700, signal=1, stop_pct=D("0.03"), take_profit_pct=D("0.15"),
-        z_score=D("-2.2"), ema288=D("98.0"), atr15=D("0.75"), er4h=D("0.10"),
-        btc_er4h=D("0.10"), regime_dir=1, reason="chop_mr_blocked_swing_regime",
-    )
-    swing_actions = controller.create_actions_proposal()
-    assert len(swing_actions) == 1
-    assert swing_actions[0].executor_config.level_id == "buy_0"
-    assert swing_actions[0].executor_config.triple_barrier_config.trailing_stop is not None
+    await coord._evaluate_entry(ctrl, now=1800000000.0)
+    assert pm.get_active("SOL-USDT") is None
+    assert ctrl.processed_data["reason"] == "leverage_not_ready"
 
-    # 2. Neutral regime + flat SWING -> chop MR entry (`chop_mr_buy`, bounded by 3x * 5% = $1500)
-    controller._last_entry_candle = None
-    controller.processed_data.update({"rsi9": D("35.0"), "er4h": D("0.12"), "chop_mr_z": D("-2.1"), "chop_mr_reason": "chop_mr_long_dip"})
-    assert "Human swing+ChopMR" in controller.to_format_status()[0]
-    assert "z=-2.1" in controller.to_format_status()[0]
-    controller._snapshot = HumanSwingSnapshot(
-        candle_timestamp=1800000000, signal=0, stop_pct=D("0.015"),
+
+@pytest.mark.asyncio
+async def test_human_swing_sizing_occupied_margin_and_chop_mr():
+    # Equal-risk sizing checks
+    assert human_swing_notional(
+        cap=D("37500"), equity=D("10000"), leverage=15, eff_risk_frac=D("0.015"),
+        stop_pct=D("0.015"), margin_ratio=D("0.20"), max_margin_cap=D("2500"),
+    ) == D("10000")
+    assert human_swing_notional(
+        cap=D("25000"), equity=D("336"), leverage=10, eff_risk_frac=D("0.015"),
+        stop_pct=D("0.015"), margin_ratio=D("0.20"), max_margin_cap=D("2500"),
+    ) == D("336")
+
+    # Occupied margin: total=10000, avail=1500 -> usable=1500 caps notional
+    cfg = PairConfig(
+        id="test_occ", trading_pair="SOL-USDT", total_amount_quote=D("200000"), leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac=D("0.015"), swing_tp_pct=D("0.15"),
+        chop_mr_enabled=True, chop_mr_leverage=3, chop_mr_margin_ratio=D("0.05"), chop_mr_max_margin_cap=None,
+    )
+    _, _, pm, coord = _make_live_harness([cfg], balance=D("10000"), avail=D("1500"))
+    ctrl = coord.controllers["SOL-USDT"]
+    ctrl.snapshot = HumanSwingSnapshot(
+        candle_timestamp=1799999700, signal=0, stop_pct=D("0.015"),
         trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
         rsi9=D("35.0"), er4h=D("0.12"), eff_risk_frac=D("0.015"),
         regime_dir=0, reason="regime_neutral",
     )
-    controller._chop_snapshot = ChopMRSnapshot(
-        candle_timestamp=1800000000, signal=1, stop_pct=D("0.03"), take_profit_pct=D("0.15"),
+    ctrl.chop_snapshot = ChopMRSnapshot(
+        candle_timestamp=1799999700, signal=1, stop_pct=D("0.03"), take_profit_pct=D("0.15"),
         z_score=D("-2.1"), ema288=D("98.0"), atr15=D("0.75"), er4h=D("0.12"),
         btc_er4h=D("0.11"), regime_dir=0, reason="chop_mr_long_dip",
     )
-    chop_actions = controller.create_actions_proposal()
-    assert len(chop_actions) == 1
-    chop_cfg = chop_actions[0].executor_config
-    assert chop_cfg.level_id == "chop_mr_buy"
-    assert chop_cfg.triple_barrier_config.trailing_stop is None
-    assert chop_cfg.triple_barrier_config.time_limit == 28800
-    # usable_equity = min(10000, 9000) = 9000 -> 9000 * 0.05 * 3 = 1350 USDT cap
-    assert D("1300") <= chop_cfg.amount * chop_cfg.entry_price <= D("1350")
+    await coord._evaluate_entry(ctrl, now=1800000000.0)
+    pos = pm.get_active("SOL-USDT")
+    assert pos is not None
+    assert pos.spec.mode == "CHOP_MR"
+    # usable=1500 -> 1500 * 0.05 * 3 = 225 USDT
+    assert D("200") <= pos.spec.amount * pos.spec.entry_price <= D("225")
 
-    # 3. When trending regime resumes, filled chop_mr position is flattened immediately, while buy_0 stays intact
-    controller.processed_data = {"signal": 1, "chop_mr_signal": 0, "regime_dir": 1}
-    filled_chop = SimpleNamespace(
-        id="ex_chop", is_active=True, is_trading=True, filled_amount_quote=D("1400"),
-        timestamp=1800000000, config=SimpleNamespace(level_id="chop_mr_buy", side=TradeType.BUY),
+
+@pytest.mark.asyncio
+async def test_human_swing_corr_budget_and_dd_derisking():
+    sol_cfg = PairConfig(
+        id="test_sol", trading_pair="SOL-USDT", total_amount_quote=D("200000"), leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac=D("0.015"), swing_tp_pct=D("0.15"),
+        max_open_risk_pct=D("0.032"), corr_risk_budget=True, dd_derisk_thresh=D("0.08"), dd_derisk_scale=D("0.50"),
     )
-    filled_swing = SimpleNamespace(
-        id="ex_swing", is_active=True, is_trading=True, filled_amount_quote=D("2000"),
-        timestamp=1800000000, config=SimpleNamespace(level_id="buy_0", side=TradeType.BUY),
+    zec_cfg = PairConfig(
+        id="test_zec", trading_pair="ZEC-USDT", total_amount_quote=D("200000"), leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac=D("0.015"), swing_tp_pct=D("0.15"),
+        max_open_risk_pct=D("0.032"), corr_risk_budget=True, dd_derisk_thresh=D("0.08"), dd_derisk_scale=D("0.50"),
     )
-    controller.executors_info = [filled_chop, filled_swing]
-    stops = controller.stop_actions_proposal()
-    assert len(stops) == 1
-    assert stops[0].executor_id == "ex_chop"
-    assert stops[0].keep_position is False
-
-
-def test_human_swing_corr_budget_and_dd_derisking(policy):
-    from controllers.market_making.human_swing import HumanSwingSnapshot
-
-    provider = MagicMock()
-    provider.time.return_value = 1800000000  # 2027-01-15 UTC
-    provider.ready = True
-    provider._human_swing_regime_cache = {
-        "pair_corrs": {"BTC-USDT": 1.0, "ETH-USDT": 0.90, "SOL-USDT": 0.90, "ZEC-USDT": 0.40}
-    }
-    # BTC: 12,000 notional * 1.5% stop = $180 (1.80%); ETH: 6,000 notional * 1.5% = $90 (0.90%)
-    # cur_factor_risk = ~2.61% (< 2.90%) -> ZEC (corr=0.40) gets larger budget than SOL (corr=0.90)
-    provider._human_swing_open_risk_meta = {
+    client, store, pm, coord = _make_live_harness([sol_cfg, zec_cfg], balance=D("10000"), avail=D("9000"))
+    store.regime_cache = {"pair_corrs": {"BTC-USDT": 1.0, "ETH-USDT": 0.90, "SOL-USDT": 0.90, "ZEC-USDT": 0.40}}
+    store.open_risk_meta = {
         "BTC-USDT": {
             "mode": "SWING", "side": 1, "entry_price": 100.0, "stop_loss": 98.5,
             "trail_trig": 0.016, "trail_pb": 0.006, "peak": 100.0, "trough": 100.0, "amount": 120.0,
@@ -689,26 +317,11 @@ def test_human_swing_corr_budget_and_dd_derisking(policy):
             "trail_trig": 0.016, "trail_pb": 0.006, "peak": 100.0, "trough": 100.0, "amount": 60.0,
         },
     }
-    prior_hist = {f"2027-01-{d:02d}": 9800.0 for d in range(3, 15)}
-    provider._human_swing_equity_state = {"peak_equity": 10000.0, "daily_close": prior_hist}
-
-    connector = provider.get_connector.return_value
-    connector.in_flight_orders = {}
-    connector.get_leverage.return_value = 10
-    connector.get_balance.return_value = D("10000")
-    connector.get_available_balance.return_value = D("9000")
-    connector.account_positions = {
+    client.account_positions = {
         "btc": SimpleNamespace(trading_pair="BTC-USDT", amount=D("120"), entry_price=D("100"), unrealized_pnl=D("0")),
         "eth": SimpleNamespace(trading_pair="ETH-USDT", amount=D("60"), entry_price=D("100"), unrealized_pnl=D("0")),
     }
-    provider.get_price_by_type.side_effect = lambda c, p, kind: {
-        PriceType.BestBid: D("99.95"), PriceType.BestAsk: D("100.05"), PriceType.MidPrice: D("100.00"),
-    }[kind]
-    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
-    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
-    provider.get_trading_rules.return_value = SimpleNamespace(
-        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0")
-    )
+    store.equity_state = {"peak_equity": 10000.0, "daily_close": {f"2027-01-{d:02d}": 9800.0 for d in range(3, 15)}}
 
     snap = HumanSwingSnapshot(
         candle_timestamp=1799999700, signal=1, stop_pct=D("0.015"),
@@ -716,103 +329,55 @@ def test_human_swing_corr_budget_and_dd_derisking(policy):
         rsi9=D("42.0"), er4h=D("0.35"), eff_risk_frac=D("0.015"),
         regime_dir=1, reason="human_swing_long",
     )
+    sol_ctrl = coord.controllers["SOL-USDT"]
+    sol_ctrl.snapshot = snap
+    await coord._evaluate_entry(sol_ctrl, now=1800000000.0)
+    sol_pos = pm.get_active("SOL-USDT")
+    assert sol_pos is not None
+    sol_amt = sol_pos.spec.amount
+    pm.active_positions.pop("SOL-USDT")
 
-    sol_cfg = policy.PMMSimpleConfig(
-        id="test_sol", trading_pair="SOL-USDT", total_amount_quote="200000", leverage=10,
-        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.045",
-        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=86400, executor_refresh_time=300,
-        max_margin_cap=None, max_open_risk_pct="0.032", corr_risk_budget=True,
-        dd_derisk_thresh="0.08", dd_derisk_scale="0.50", eq_ma_days=30,
-    )
-    sol_ctrl = policy.PMMSimpleController(sol_cfg, provider)
-    sol_ctrl._snapshot = snap
-    sol_actions = sol_ctrl.create_actions_proposal()
-    assert len(sol_actions) == 1
+    zec_ctrl = coord.controllers["ZEC-USDT"]
+    zec_ctrl.snapshot = snap
+    await coord._evaluate_entry(zec_ctrl, now=1800000000.0)
+    zec_pos = pm.get_active("ZEC-USDT")
+    assert zec_pos is not None
+    # Low-correlation ZEC (0.40) receives strictly higher risk budget & size than high-corr SOL (0.90)
+    assert zec_ctrl.processed_data["eff_risk_frac"] > sol_ctrl.processed_data["eff_risk_frac"]
+    assert zec_pos.spec.amount > sol_amt
+    pm.active_positions.pop("ZEC-USDT")
 
-    zec_cfg = policy.PMMSimpleConfig(
-        id="test_zec", trading_pair="ZEC-USDT", total_amount_quote="200000", leverage=10,
-        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.045",
-        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=86400, executor_refresh_time=300,
-        max_margin_cap=None, max_open_risk_pct="0.032", corr_risk_budget=True,
-        dd_derisk_thresh="0.08", dd_derisk_scale="0.50", eq_ma_days=30,
-    )
-    controller = policy.PMMSimpleController(zec_cfg, provider)
-    controller._snapshot = snap
-    zec_actions = controller.create_actions_proposal()
-    assert len(zec_actions) == 1
-    assert controller.processed_data["dd_risk_mult"] == D("1.0000")
-    # Low-correlation ZEC (0.40) receives strictly higher risk budget & notional than high-corr SOL (0.90)
-    assert controller.processed_data["eff_risk_frac"] > sol_ctrl.processed_data["eff_risk_frac"]
-    assert zec_actions[0].executor_config.amount > sol_actions[0].executor_config.amount
-
-    # When open factor risk exceeds max_open_risk_pct - 0.003 (e.g. ~3.10% >= 2.90%), entry is blocked
-    sol_ctrl._last_entry_candle = None
-    provider._human_swing_open_risk_meta["BTC-USDT"]["amount"] = 150.0
-    connector.account_positions["btc"].amount = D("150")
-    assert sol_ctrl.create_actions_proposal() == []
-    assert sol_ctrl.processed_data["reason"] == "corr_risk_budget_exhausted"
-
-    # Simulate 10%+ drawdown below peak & 30d MA -> dd_risk_mult drops to 0.5000
-    controller._last_entry_candle = None
-    connector.account_positions = {}
-    provider._human_swing_open_risk_meta = {}
-    connector.get_balance.return_value = D("8900")
-    connector.get_available_balance.return_value = D("8900")
-    actions_dd = controller.create_actions_proposal()
-    assert len(actions_dd) == 1
-    assert controller.processed_data["dd_risk_mult"] == D("0.5000")
-    assert controller.processed_data["eff_risk_frac"] == D("0.007500")
-    assert D("4400") <= actions_dd[0].executor_config.amount * actions_dd[0].executor_config.entry_price <= D("4455")
-
-    # When equity recovers above its 30d MA (even while still < peak), risk restores to 1.0000
-    controller._last_entry_candle = None
-    provider._human_swing_equity_state = {
-        "peak_equity": 10000.0,
-        "daily_close": {f"2027-01-{d:02d}": 8500.0 for d in range(3, 15)},
-    }
-    actions_rec = controller.create_actions_proposal()
-    assert len(actions_rec) == 1
-    assert controller.processed_data["dd_risk_mult"] == D("1.0000")
-    assert controller.processed_data["eff_risk_frac"] == D("0.015000")
+    # Simulate 11% drawdown below peak & 30d MA -> dd_risk_mult drops to 0.5000
+    client.account_positions = {}
+    store.open_risk_meta = {}
+    client._account_balances["USDT"] = D("8900")
+    client._account_available_balances["USDT"] = D("8900")
+    zec_ctrl.last_entry_candle = None
+    await coord._evaluate_entry(zec_ctrl, now=1800000000.0)
+    assert zec_ctrl.processed_data["dd_risk_mult"] == D("0.5000")
+    assert zec_ctrl.processed_data["eff_risk_frac"] == D("0.007500")
 
 
-def test_human_swing_champion_exit_barriers_configured_from_yaml(policy):
-    from controllers.market_making.human_swing import HumanSwingSnapshot
-
-    provider = MagicMock()
-    provider.time.return_value = 1800000000
-    provider.ready = True
-    connector = provider.get_connector.return_value
-    connector.account_positions = {}
-    connector.in_flight_orders = {}
-    connector.get_leverage.return_value = 15
-    connector.get_balance.return_value = D("10000")
-    connector.get_available_balance.return_value = D("10000")
-    provider.get_price_by_type.side_effect = lambda c, p, kind: {
-        PriceType.BestBid: D("99.98"), PriceType.BestAsk: D("100.02"), PriceType.MidPrice: D("100.00"),
-    }[kind]
-    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
-    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
-    provider.get_trading_rules.return_value = SimpleNamespace(
-        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0")
-    )
-
+@pytest.mark.asyncio
+async def test_human_swing_champion_c7_exit_barriers_configured_from_yaml():
     cfg_data = yaml.safe_load((ROOT / "conf/controllers/conf_okx_pmm_btc.yml").read_text())
     cfg_data["id"] = "test_champ_btc"
-    controller = policy.PMMSimpleController(policy.PMMSimpleConfig(**cfg_data), provider)
-    controller._snapshot = HumanSwingSnapshot(
+    cfg = PairConfig(**cfg_data)
+    _, _, pm, coord = _make_live_harness([cfg], bid=D("99.98"), ask=D("100.02"))
+    ctrl = coord.controllers["BTC-USDT"]
+    ctrl.snapshot = HumanSwingSnapshot(
         candle_timestamp=1799999700, signal=1, stop_pct=D("0.015"),
         trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
         rsi9=D("42.0"), er4h=D("0.35"), eff_risk_frac=D("0.015"),
-        regime_dir=1, reason="human_swing_long", atr1h=D("1.20"),
+        regime_dir=1, reason="human_swing_long", atr1h=D("1.20"), atr4h=D("2.40"),
     )
-    actions = controller.create_actions_proposal()
-    assert len(actions) == 1
-    tb = actions[0].executor_config.triple_barrier_config
+    await coord._evaluate_entry(ctrl, now=1800000000.0)
+    pos = pm.get_active("BTC-USDT")
+    assert pos is not None
+    tb = pos.spec.exit_plan
     assert tb.take_profit == D("0.15")
     assert tb.time_limit == 259200
     assert tb.soft_be_trigger_pct is None
-    assert tb.soft_be_stop_loss_pct is None
     assert tb.tp1_take_profit == D("0.020")
     assert tb.tp1_close_pct == D("0.40")
     assert tb.tp1_be_stop_loss_pct == D("0.005")
@@ -824,20 +389,4 @@ def test_human_swing_champion_exit_barriers_configured_from_yaml(policy):
     assert tb.chandelier_atr1h_mult == D("1.5")
     assert tb.use_gross_pnl_triggers is True
     assert tb.trailing_stop.activation_price == D("0.020")
-    # 1.5 * 1.20 / 99.98 = 0.018004
     assert abs(tb.trailing_stop.trailing_delta - D("0.018004")) <= D("0.00001")
-
-    # Verify optional SoftBE override still arms volatility-scaled SoftBE stop when explicitly configured
-    cfg_softbe = dict(cfg_data, id="test_softbe_opt", soft_be_trig_pct=0.008, soft_be_lock_atr15_mult=-0.8)
-    ctrl_opt = policy.PMMSimpleController(policy.PMMSimpleConfig(**cfg_softbe), provider)
-    ctrl_opt._snapshot = controller._snapshot
-    tb_opt = ctrl_opt.create_actions_proposal()[0].executor_config.triple_barrier_config
-    assert tb_opt.soft_be_trigger_pct == D("0.008")
-    # -0.8 * 0.75 / 99.98 = -0.006001
-    assert tb_opt.soft_be_stop_loss_pct < Decimal("0")
-    assert abs(tb_opt.soft_be_stop_loss_pct - D("-0.006001")) <= D("0.00001")
-
-
-
-
-

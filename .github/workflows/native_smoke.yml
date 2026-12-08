@@ -6,7 +6,6 @@ on:
     paths:
       - "native/**"
       - "scripts/ensure_setup.py"
-      - "docker-compose.yml"
       - "start.cmd"
       - "test/strategy_unit/test_native_launcher.py"
       - ".github/workflows/native_smoke.yml"
@@ -15,7 +14,6 @@ on:
     paths:
       - "native/**"
       - "scripts/ensure_setup.py"
-      - "docker-compose.yml"
       - "start.cmd"
       - "test/strategy_unit/test_native_launcher.py"
       - ".github/workflows/native_smoke.yml"

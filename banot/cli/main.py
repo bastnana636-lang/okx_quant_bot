@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 import typer
 from tabulate import tabulate
 
-from banot import __version__, conf_path, root_path
+from banot import __version__, root_path
 from banot.config.secrets import (
     ETHKeyFileSecretManger,
     load_okx_credentials,

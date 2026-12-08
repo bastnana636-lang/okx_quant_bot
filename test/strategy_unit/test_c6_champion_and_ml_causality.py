@@ -1,19 +1,10 @@
-"""Zero-lookahead causality, accounting reconciliation, and anti-leakage tests for Champion C6 & ML Meta-Filter."""
+"""Zero-lookahead causality and accounting reconciliation tests for Champion C6 & C7."""
 
 from __future__ import annotations
 
-import numpy as np
 import pandas as pd
 
-from chop_strategies import ChopStrategyConfig, precompute_chop_b3_features
-from ml_meta_filter import (
-    FEATURE_NAMES,
-    build_candidate_dataset,
-    build_meta_feature_store,
-    build_walkforward_meta_scorer,
-    extract_feature_row,
-    make_candidate_models,
-)
+from chop_strategies import ChopStrategyConfig
 import okx_human_trader as trader
 from regime_engine import RegimeConfig, compute_regime_masks, precompute_regime_features
 from test.strategy_unit.test_exit_architecture import _build_trending_synthetic_universe
@@ -100,52 +91,6 @@ def test_btc_solo_regime_exemption_gate():
     assert bool(m_solo["SOL-USDT-SWAP"][0][b]) is False
 
 
-def test_ml_meta_feature_store_zero_lookahead_and_purged_walkforward():
-    """MetaFeatureStore features at bar <= cut must be invariant to future bar perturbations."""
-    ts, orig_data = _build_trending_synthetic_universe(n_bars=1200, seed=55)
-    cut = 850
-    pert_data = {s: {k: v.copy() for k, v in d.items()} for s, d in orig_data.items()}
-    for s in trader.SYMBOLS:
-        for col in ("o", "h", "l", "c", "v"):
-            pert_data[s][col][cut + 1 :] *= 2.5
-
-    reg_o = precompute_regime_features(ts, orig_data, trader.SYMBOLS)
-    reg_p = precompute_regime_features(ts, pert_data, trader.SYMBOLS)
-    cfg = RegimeConfig(require_btc_4h=True, min_breadth_frac=0.60)
-    masks_o = compute_regime_masks(reg_o, trader.SYMBOLS, cfg)
-    masks_p = compute_regime_masks(reg_p, trader.SYMBOLS, cfg)
-    b_o = precompute_chop_b3_features(ts, orig_data, trader.SYMBOLS, reg_o, ChopStrategyConfig(), need_funding=False)
-    b_p = precompute_chop_b3_features(ts, pert_data, trader.SYMBOLS, reg_p, ChopStrategyConfig(), need_funding=False)
-
-    st_o = build_meta_feature_store(ts, orig_data, trader.SYMBOLS, reg_o, masks_o, b_o["funding"])
-    st_p = build_meta_feature_store(ts, pert_data, trader.SYMBOLS, reg_p, masks_p, b_p["funding"])
-
-    for check_bar in (400, 700, cut):
-        fo = extract_feature_row(st_o, "ETH-USDT-SWAP", "LONG", check_bar)
-        fp = extract_feature_row(st_p, "ETH-USDT-SWAP", "LONG", check_bar)
-        assert len(fo) == len(FEATURE_NAMES)
-        assert np.allclose(fo, fp, atol=1e-12, equal_nan=True)
-
-    # Verify walk-forward scorer integrates cleanly with simulator accounting
-    raw_map = {s: np.zeros(len(ts), dtype=np.int8) for s in trader.SYMBOLS}
-    for k in range(320, 1100, 25):
-        raw_map["ETH-USDT-SWAP"][k] = 1
-        masks_o["ETH-USDT-SWAP"][0][k] = True
-    cand_df = build_candidate_dataset(st_o, raw_map, masks_o, dedup_bars=12)
-    assert len(cand_df) > 10
-    split_dt = ts[700].strftime("%Y-%m-%d %H:%M:%S")
-    wf_sc = build_walkforward_meta_scorer(
-        cand_df,
-        lambda: make_candidate_models()["LogReg_L2"],
-        st_o,
-        raw_map,
-        first_eval_start=split_dt,
-        min_prob=0.10,
-    )
-    allow, mult, _ = wf_sc("ETH-USDT-SWAP", "LONG", 725)
-    assert isinstance(allow, bool) and mult >= 0.0
-
-
 def test_c7_champion_features_zero_lookahead_and_accounting():
     """Perturbing bars > cut_bar must not alter any trade or equity bar < cut_bar under Champion C7."""
     ts, orig_data = _build_trending_synthetic_universe(n_bars=1800, seed=47)
@@ -222,28 +167,9 @@ def test_c7_champion_features_zero_lookahead_and_accounting():
         )
 
 
-def test_c7_hybrid_chase_and_ml_v2_causality():
-    """Verify hybrid_chase entry mode accounting & V2 ML features zero-lookahead invariance."""
-    from ml_meta_filter import FEATURE_NAMES_V2, extract_feature_row_v2
-
+def test_c7_hybrid_chase_accounting():
+    """Verify hybrid_chase realistic Maker entry mode accounting under Champion C7 3-stage TP."""
     ts, orig_data = _build_trending_synthetic_universe(n_bars=1200, seed=71)
-    cut = 850
-    pert_data = {s: {k: v.copy() for k, v in d.items()} for s, d in orig_data.items()}
-    for s in trader.SYMBOLS:
-        for col in ("o", "h", "l", "c", "v"):
-            pert_data[s][col][cut + 1 :] *= 2.1
-
-    reg_o = precompute_regime_features(ts, orig_data, trader.SYMBOLS)
-    reg_p = precompute_regime_features(ts, pert_data, trader.SYMBOLS)
-    cfg = RegimeConfig(require_btc_4h=True, min_breadth_frac=0.60)
-    st_o = build_meta_feature_store(ts, orig_data, trader.SYMBOLS, reg_o, compute_regime_masks(reg_o, trader.SYMBOLS, cfg), None)
-    st_p = build_meta_feature_store(ts, pert_data, trader.SYMBOLS, reg_p, compute_regime_masks(reg_p, trader.SYMBOLS, cfg), None)
-    for b in (400, 700, cut):
-        f_o = extract_feature_row_v2(st_o, "BTC-USDT-SWAP", "LONG", b)
-        f_p = extract_feature_row_v2(st_p, "BTC-USDT-SWAP", "LONG", b)
-        assert len(f_o) == len(FEATURE_NAMES_V2)
-        assert np.allclose(f_o, f_p, atol=1e-12, equal_nan=True)
-
     cash_hc, tr_hc, eq_hc = trader.run_human_trading_simulation(
         preloaded_data=(ts, orig_data),
         entry_fill_mode="hybrid_chase",

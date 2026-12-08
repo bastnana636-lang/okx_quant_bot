@@ -15,7 +15,7 @@ import logging
 import time
 from collections import deque
 from decimal import Decimal
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from banot.execution.models import ManagedPosition, PositionSpec, s_decimal_0
 from banot.market.store import MarketDataStore

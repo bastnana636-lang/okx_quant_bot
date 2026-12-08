@@ -22,7 +22,7 @@ def test_runtime_and_credentials_are_protected():
     assert _is_protected(Path("conf/controllers/conf_okx_pmm_btc.yml"))
     assert _is_protected(Path("conf/.password_verification"))
     assert _is_protected(Path("logs/bot.log"))
-    assert not _is_protected(Path("controllers/market_making/pmm_simple.py"))
+    assert not _is_protected(Path("controllers/market_making/human_swing.py"))
 
 
 def test_sync_payload_updates_code_and_preserves_user_data(tmp_path):
@@ -32,16 +32,16 @@ def test_sync_payload_updates_code_and_preserves_user_data(tmp_path):
     (source / "controllers" / "market_making").mkdir(parents=True)
     (source / "conf" / "controllers").mkdir(parents=True)
     (source / "banot" / "cli" / "main.py").write_text("# cli\n", encoding="utf-8")
-    (source / "controllers" / "market_making" / "pmm_simple.py").write_text("new code\n", encoding="utf-8")
+    (source / "controllers" / "market_making" / "human_swing.py").write_text("new code\n", encoding="utf-8")
     (source / "conf" / "controllers" / "bot.yml").write_text("new default\n", encoding="utf-8")
     (destination / "controllers" / "market_making").mkdir(parents=True)
     (destination / "conf" / "controllers").mkdir(parents=True)
-    (destination / "controllers" / "market_making" / "pmm_simple.py").write_text("old code\n", encoding="utf-8")
+    (destination / "controllers" / "market_making" / "human_swing.py").write_text("old code\n", encoding="utf-8")
     (destination / "conf" / "controllers" / "bot.yml").write_text("user config\n", encoding="utf-8")
 
     sync_payload(source, destination, "2.0.0")
 
-    assert (destination / "controllers" / "market_making" / "pmm_simple.py").read_text() == "new code\n"
+    assert (destination / "controllers" / "market_making" / "human_swing.py").read_text() == "new code\n"
     assert (destination / "conf" / "controllers" / "bot.yml").read_text() == "user config\n"
     assert (destination / ".native-version").read_text() == "2.0.0\n"
 

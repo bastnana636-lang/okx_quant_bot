@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
+import pytest
 
+from banot.config.settings import PairConfig
+from banot.execution.position_manager import OKXPositionManager
+from banot.market.store import MarketDataStore
+from banot.okx.client import OKXPerpClient
+from banot.strategy.coordinator import StrategyCoordinator, required_candles_configs
+from banot.types import BookTicker, CloseType, OrderState, PositionAction, PositionStatus, TrackedOrder, TradeType, TradingRule
 from chop_strategies import (
     ChopStrategyConfig,
     load_causal_funding_arrays,
@@ -16,10 +22,8 @@ from chop_strategies import (
 )
 from controllers.market_making.human_swing import ChopFundingSnapshot, chop_funding_snapshot
 from controllers.market_making.mean_reversion import MeanReversionSettings
-from banot.types import PriceType, TradeType
 from okx_human_trader import SYMBOLS, run_human_trading_simulation
 from regime_engine import precompute_regime_features
-from test.strategy_unit.test_execution_policy import policy  # noqa: F401
 from test.strategy_unit.test_regime_engine import _make_synthetic_market
 
 
@@ -163,65 +167,78 @@ def test_chop_funding_snapshot_causality_and_isolation():
     ).signal == 0
 
 
-def test_pmm_simple_chop_b3_entry_and_regime_flatten(policy):  # noqa: F811
-    provider = MagicMock()
-    provider.time.return_value = 1800000000
-    provider.ready = True
-    connector = provider.get_connector.return_value
-    connector.account_positions = {}
-    connector.in_flight_orders = {}
-    connector.get_leverage.return_value = 10
-    connector.get_balance.return_value = Decimal("10000")
-    connector.get_available_balance.return_value = Decimal("9000")
-    provider.get_price_by_type.side_effect = lambda c, p, kind: {
-        PriceType.BestBid: Decimal("99.95"),
-        PriceType.BestAsk: Decimal("100.05"),
-        PriceType.MidPrice: Decimal("100.00"),
-    }[kind]
-    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(Decimal(".01"))
-    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(Decimal(".01"), rounding=ROUND_DOWN)
-    provider.get_trading_rules.return_value = SimpleNamespace(
-        min_order_size=Decimal(".01"), min_notional_size=Decimal("1"), min_order_value=Decimal("0")
-    )
-
-    config = policy.PMMSimpleConfig(
-        id="test_b3", trading_pair="SOL-USDT", total_amount_quote="25000", leverage=10,
-        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.045",
+@pytest.mark.asyncio
+async def test_coordinator_chop_b3_entry_and_regime_flatten():
+    cfg = PairConfig(
+        id="test_b3", trading_pair="SOL-USDT", total_amount_quote=Decimal("25000"), leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac=Decimal("0.015"), swing_tp_pct=Decimal("0.15"),
         cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=86400, executor_refresh_time=300,
         chop_mr_enabled=True, chop_funding_enabled=True,
     )
-    controller = policy.PMMSimpleController(config, provider)
-    controller._snapshot = SimpleNamespace(
-        candle_timestamp=1800000000, signal=0, stop_pct=Decimal("0.015"),
+    client = OKXPerpClient(api_key="k", secret_key="s", passphrase="p", trading_pairs=["SOL-USDT"])
+    client.trading_rules["SOL-USDT"] = TradingRule(
+        trading_pair="SOL-USDT", inst_id="SOL-USDT-SWAP", contract_size=Decimal("0.01"),
+        min_order_size=Decimal("0.01"), min_price_increment=Decimal("0.01"), min_base_amount_increment=Decimal("0.01"),
+    )
+    client._contract_sizes["SOL-USDT"] = Decimal("0.01")
+    client._leverage_by_pair["SOL-USDT"] = 10
+    client._account_balances["USDT"] = Decimal("10000")
+    client._account_available_balances["USDT"] = Decimal("9000")
+    client._ready_flags.update({"trading_rules": True, "balances": True, "positions": True})
+
+    store = MarketDataStore(client, required_candles_configs([cfg]))
+    store.tickers["SOL-USDT"] = BookTicker(
+        trading_pair="SOL-USDT", best_bid=Decimal("99.95"), best_ask=Decimal("100.05"), updated_at=1800000000.0,
+    )
+
+    async def fake_place(**kwargs):
+        return TrackedOrder(
+            client_order_id="bnt_b3_1", trading_pair=kwargs["trading_pair"], trade_type=kwargs["side"],
+            order_type=kwargs["order_type"], amount=kwargs["amount"], price=kwargs.get("price") or Decimal("100.05"),
+            position_action=kwargs.get("position_action", PositionAction.OPEN), state=OrderState.FILLED,
+            executed_amount_base=kwargs["amount"], executed_amount_quote=kwargs["amount"] * Decimal("100.05"),
+        )
+
+    async def fake_cancel(pair, cid):
+        return True
+
+    client.place_order = fake_place  # type: ignore[assignment]
+    client.cancel_order = fake_cancel  # type: ignore[assignment]
+
+    pm = OKXPositionManager(client, store)
+    coord = StrategyCoordinator([cfg], client, store, pm)
+    ctrl = coord.controllers["SOL-USDT"]
+    ctrl.snapshot = SimpleNamespace(
+        candle_timestamp=1800000000.0, signal=0, stop_pct=Decimal("0.015"),
         trail_trig=Decimal("0.015"), trail_pb=Decimal("0.0056"), atr15=Decimal("0.75"),
         rsi9=Decimal("64.0"), er4h=Decimal("0.20"), eff_risk_frac=Decimal("0.015"),
         regime_dir=0, reason="regime_neutral",
     )
-    controller._chop_snapshot = None
-    controller._chop_funding_snapshot = ChopFundingSnapshot(
-        candle_timestamp=1800000000, signal=-1, stop_pct=Decimal("0.03"),
+    ctrl.chop_snapshot = None
+    ctrl.chop_funding_snapshot = ChopFundingSnapshot(
+        candle_timestamp=1800000000.0, signal=-1, stop_pct=Decimal("0.03"),
         take_profit_pct=Decimal("0.030"), funding_rate=Decimal("0.0002"),
         funding_z=Decimal("1.8"), ema144=Decimal("98.0"), rsi9=Decimal("64.0"),
         atr15=Decimal("0.75"), er4h=Decimal("0.20"), regime_dir=0,
         reason="chop_funding_short_exhaustion",
     )
 
-    actions = controller.create_actions_proposal()
-    assert len(actions) == 1
-    cfg = actions[0].executor_config
-    assert cfg.level_id == "chop_b3_sell"
-    assert cfg.side == TradeType.SELL
-    assert cfg.triple_barrier_config.take_profit == Decimal("0.030")
-    assert cfg.triple_barrier_config.trailing_stop is None
-    assert Decimal("1300") <= cfg.amount * cfg.entry_price <= Decimal("1350")
+    await coord._human_swing_entry(ctrl, now=1800000000.0)
+    pos = pm.get_active("SOL-USDT")
+    assert pos is not None
+    assert pos.spec.mode == "CHOP_B3"
+    assert pos.spec.level_id == "chop_b3_sell"
+    assert pos.spec.side == TradeType.SELL
+    assert pos.spec.exit_plan.take_profit == Decimal("0.030")
+    assert pos.spec.exit_plan.trailing_stop is None
+    assert Decimal("1300") <= pos.spec.amount * pos.spec.entry_price <= Decimal("1350")
 
-    controller.processed_data = {"signal": 1, "chop_mr_signal": 0, "chop_funding_signal": 0, "regime_dir": 1}
-    filled_b3 = SimpleNamespace(
-        id="ex_b3", is_active=True, is_trading=True, filled_amount_quote=Decimal("1350"),
-        timestamp=1800000000, config=SimpleNamespace(level_id="chop_b3_sell", side=TradeType.SELL),
-    )
-    controller.executors_info = [filled_b3]
-    stops = controller.stop_actions_proposal()
-    assert len(stops) == 1
-    assert stops[0].executor_id == "ex_b3"
-    assert stops[0].keep_position is False
+    # Mark position active & filled -> trend regime resumes -> coordinator flattens immediately
+    pos.status = PositionStatus.ACTIVE
+    pos.open_order = None
+    pos.cum_open_filled = pos.spec.amount
+    pos.cum_open_quote = pos.spec.amount * pos.spec.entry_price
+    ctrl.processed_data = {"signal": 1, "chop_mr_signal": 0, "chop_funding_signal": 0, "regime_dir": 1}
+    stopped = await coord._evaluate_stops(ctrl, now=1800000010.0)
+    assert stopped is True
+    assert pos.close_type == CloseType.EARLY_STOP

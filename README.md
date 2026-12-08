@@ -50,8 +50,8 @@ quant_okx_trader/
 │   ├── types.py                  # 核心枚举与不可变领域模型
 │   ├── config/                   # Pydantic v2 配置与本地加密密钥库（兼容既有 keystore）
 │   ├── okx/                      # OKX v5 永续合约 REST/WS 客户端、鉴权、限流与订单追踪
-│   ├── market/                   # 单路 Business WS 复用 44 条 K 线 + Public WS BBO/Mark/资金费率
-│   ├── execution/                # 策略原生 OKXPositionManager（C6 完整离场 + SQLite 重启恢复）
+│   ├── market/                   # 单路 Business WS 复用 45 条 K 线（含 BTC 1D）+ Public WS BBO/Mark/资金费率
+│   ├── execution/                # 策略原生 OKXPositionManager（C7 三段止盈 + 4H 吊灯 + SQLite 重启恢复）
 │   ├── strategy/                 # StrategyCoordinator（原封不动接入 human_swing/regime/chop）
 │   ├── storage/                  # 精简 SQLAlchemy 账本（兼容既有 sqlite 历史库）
 │   ├── runtime/                  # 标准 asyncio 1s 守护引擎、status.json 快照与滚动日志
@@ -60,16 +60,12 @@ quant_okx_trader/
 ├── certs/                        # 证书目录 (受 .gitignore 保护)
 ├── conf/                         # 策略与运行时配置
 │   ├── .gitignore                # 保护加密凭据与密码校验文件
-│   ├── conf_client.yml           # banot 客户端基础配置
-│   ├── conf_fee_overrides.yml    # 交易所费率覆盖配置
-│   ├── hummingbot_logs.yml       # 日志级别与文件滚动配置
 │   ├── connectors/               # 交易所连接器凭据 (初始化后生成 okx_perpetual.yml)
 │   ├── controllers/              # 11 个 OKX 永续交易对控制器配置 (conf_okx_pmm_*.yml)
 │   └── scripts/                  # 多控制器编排入口 (conf_okx_multi.yml)
-├── controllers/                  # V2 策略控制器与无状态因果信号模块
+├── controllers/                  # 无状态因果信号与定仓模块
 │   └── market_making/
-│       ├── pmm_simple.py         # 主控制器 (协调 human_swing / CHOP_MR / CHOP_B3 / reversion / momentum)
-│       ├── human_swing.py        # human_swing、CHOP_MR、CHOP_B3 因果信号与等风险定仓
+│       ├── human_swing.py        # C7 5支柱 (SWING / IDIO 12h突破 / 4H CORE_TREND / CHOP_MR / CHOP_B3) 因果信号与定仓
 │       ├── mean_reversion.py     # MeanReversionSettings 参数校验与基础均值回归计算
 │       └── momentum.py           # 动量突破信号与定仓
 ├── data/                         # 运行时数据 (sqlite、bot 快照) 及本地历史 K 线缓存 (okx_candles/)

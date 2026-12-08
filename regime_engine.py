@@ -117,7 +117,6 @@ def precompute_regime_features(
         er4h_net = (df4h["c"] - df4h["c"].shift(18)).abs()
         er4h_path = df4h["c"].diff().abs().rolling(18, min_periods=18).sum().replace(0.0, np.nan)
         er4h_18 = er4h_net / er4h_path
-        er4h_30d_med = er4h_18.rolling(180, min_periods=30).median()
         hh4h_20 = df4h["h"].rolling(20, min_periods=20).max().shift(1)
         ll4h_20 = df4h["l"].rolling(20, min_periods=20).min().shift(1)
         brk_4h_long = df4h["c"] > hh4h_20
@@ -132,7 +131,6 @@ def precompute_regime_features(
             "bull_4h": _align(bull_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "bear_4h": _align(bear_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "er4h_18": _align(er4h_18, fill_val=0.0, dtype=np.float64),
-            "er4h_30d_med": _align(er4h_30d_med, fill_val=0.25, dtype=np.float64),
             "ret12h": _align(df1h["ret12"], fill_val=0.0, dtype=np.float64),
             "brk_4h_long": _align(brk_4h_long.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "brk_4h_short": _align(brk_4h_short.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
@@ -142,16 +140,13 @@ def precompute_regime_features(
     btc_sym = "BTC-USDT-SWAP" if "BTC-USDT-SWAP" in features else symbols[0]
     btc_sd = market_data[btc_sym]
     df_btc_1d = _resample_completed(btc_sd["o"], btc_sd["h"], btc_sd["l"], btc_sd["c"], btc_sd["v"], bar_start_idx, "24h")
-    ema20_1d = df_btc_1d["c"].ewm(span=20, adjust=False).mean()
     ema50_1d = df_btc_1d["c"].ewm(span=50, adjust=False).mean()
     btc_1d_bull = _align((df_btc_1d["c"] > ema50_1d).astype(float), fill_val=1.0, dtype=np.float64) > 0.5
-    btc_1d_ema_bull = _align((ema20_1d > ema50_1d).astype(float), fill_val=1.0, dtype=np.float64) > 0.5
 
     # Causal 7-day (168h) rolling return correlation with BTC on completed 1H bars
     btc_ret1h = sym_1h[btc_sym]["ret1h"]
     for s in symbols:
         features[s]["btc_1d_bull"] = btc_1d_bull
-        features[s]["btc_1d_ema_bull"] = btc_1d_ema_bull
         if s == btc_sym:
             features[s]["corr_btc_7d"] = np.ones(n_bars, dtype=np.float64)
         else:
@@ -361,19 +356,13 @@ def compute_dd_derisk_multiplier(
     dd_scale: float = 0.50,
     eq_ma_days: int = 30,
     eq_ma_min_days: int = 10,
-    smooth_ramp: bool = False,
-    dd_full_thresh: float = 0.16,
 ) -> float:
-    """Scale down risk when drawdown >= dd_thresh (step+MA or smooth linear ramp)."""
+    """Scale down risk when drawdown >= dd_thresh and equity is below its daily MA."""
     if peak_equity <= 0.0 or curr_equity <= 0.0 or dd_thresh <= 0.0 or dd_scale >= 1.0:
         return 1.0
     curr_dd = (peak_equity - curr_equity) / peak_equity
     if curr_dd < dd_thresh:
         return 1.0
-    if smooth_ramp:
-        span = max(dd_full_thresh - dd_thresh, 1e-6)
-        frac = min(1.0, (curr_dd - dd_thresh) / span)
-        return float(1.0 - frac * (1.0 - dd_scale))
     if eq_ma_days > 0 and len(daily_eq_history) >= eq_ma_min_days:
         eq_ma = float(np.mean(daily_eq_history[-eq_ma_days:]))
         if curr_equity >= eq_ma:
