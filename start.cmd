@@ -1,13 +1,17 @@
 @echo off
 chcp 65001 >nul
-title OKX Quant Trader
+title banot
 cd /d "%~dp0"
 
-where py >nul 2>&1
-if %errorlevel% equ 0 (
-  py -3 native\launcher.py start
+if exist ".venv\Scripts\python.exe" (
+  .venv\Scripts\python.exe native\launcher.py start
 ) else (
-  python native\launcher.py start
+  where py >nul 2>&1
+  if %errorlevel% equ 0 (
+    py -3 native\launcher.py start
+  ) else (
+    python native\launcher.py start
+  )
 )
 
 set "EXIT_CODE=%errorlevel%"

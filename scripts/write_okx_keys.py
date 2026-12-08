@@ -1,7 +1,8 @@
-"""Encrypt OKX API credentials inside the Hummingbot container.
+"""Encrypt OKX API credentials locally for banot.
 
-The host writes ``conf/.setup_keys.json`` and the keystore password via
-``HBOT_PASSWORD``. This process deletes the plaintext key file before exiting.
+Writes encrypted credentials via ``Security.update_secure_config`` using
+``conf/.setup_keys.json`` and ``HBOT_PASSWORD``. Always deletes the plaintext
+key file before exiting.
 """
 
 import json
@@ -9,7 +10,8 @@ import os
 import sys
 from pathlib import Path
 
-KEYS_PATH = Path("/home/hummingbot/conf/.setup_keys.json")
+ROOT = Path(os.environ.get("OKX_TRADER_ROOT", Path(__file__).resolve().parents[1])).resolve()
+KEYS_PATH = ROOT / "conf" / ".setup_keys.json"
 
 
 def main() -> None:

@@ -1,5 +1,5 @@
 @echo off
-title Stop OKX Quant Trader
-"%~dp0OKXQuantTrader.exe" stop
+title Stop banot
+"%~dp0banot.exe" stop
 echo.
 pause

@@ -286,7 +286,7 @@ class TestCandlesBase(IsolatedAsyncioWrapperTestCase, ABC):
             "Subscribed to public klines..."
         ))
 
-    @patch("hummingbot.data_feed.candles_feed.binance_perpetual_candles.BinancePerpetualCandles._sleep")
+    @patch("hummingbot.data_feed.candles_feed.candles_base.CandlesBase._sleep")
     @patch("aiohttp.ClientSession.ws_connect")
     async def test_listen_for_subscriptions_raises_cancel_exception(self, mock_ws, _: AsyncMock):
         mock_ws.side_effect = asyncio.CancelledError

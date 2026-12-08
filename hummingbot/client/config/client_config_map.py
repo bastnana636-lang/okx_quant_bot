@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Union
 from pydantic import ConfigDict, Field, SecretStr, field_validator, model_validator
 from tabulate import tabulate_formats
 
+from hummingbot import root_path
 import hummingbot.core.rate_oracle.utils as rate_oracle_utils
 from hummingbot.client.config.config_data_types import BaseClientModel, ClientConfigEnum
 from hummingbot.client.config.config_methods import using_exchange as using_exchange_pointer
@@ -20,11 +21,6 @@ from hummingbot.connector.connector_metrics_collector import (
     MetricsCollector,
     TradeVolumeMetricCollector,
 )
-from hummingbot.connector.derivative.architect_perpetual import architect_perpetual_constants
-from hummingbot.connector.exchange.binance.binance_utils import BinanceConfigMap
-from hummingbot.connector.exchange.gate_io.gate_io_utils import GateIOConfigMap
-from hummingbot.connector.exchange.kraken.kraken_utils import KrakenConfigMap
-from hummingbot.connector.exchange.kucoin.kucoin_utils import KuCoinConfigMap
 from hummingbot.core.rate_oracle.rate_oracle import RATE_ORACLE_SOURCES, RateOracle
 from hummingbot.core.rate_oracle.sources.rate_source_base import RateSourceBase
 from hummingbot.core.utils.kill_switch import ActiveKillSwitch, KillSwitch, PassThroughKillSwitch
@@ -197,12 +193,7 @@ class ColorConfigMap(BaseClientModel):
 
 class PaperTradeConfigMap(BaseClientModel):
     paper_trade_exchanges: List = Field(
-        default=[
-            BinanceConfigMap.model_config["title"],
-            KuCoinConfigMap.model_config["title"],
-            KrakenConfigMap.model_config["title"],
-            GateIOConfigMap.model_config["title"],
-        ],
+        default=[],
     )
     paper_trade_account_balance: Dict[str, float] = Field(
         default={
@@ -479,282 +470,13 @@ class ExchangeRateSourceModeBase(RateSourceModeBase):
         return RATE_ORACLE_SOURCES[self.model_config["title"]]()
 
 
-class BinanceRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="binance")
-    model_config = ConfigDict(title="binance")
-
-
-class MexcRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="mexc")
-    model_config = ConfigDict(title="mexc")
-
-
-class CoinGeckoRateSourceMode(RateSourceModeBase):
-    name: str = Field(default="coin_gecko")
-    extra_tokens: List[str] = Field(
-        default=[],
-        json_schema_extra={
-            "prompt": lambda cm: (
-                "List of comma-delimited CoinGecko token ids to always include"
-                " in CoinGecko rates query (e.g. frontier-token,pax-gold,rbtc — empty to skip)"
-            ),
-        }
-    )
-    api_key: str = Field(
-        default="",
-        description="API key to use to request information from CoinGecko (if empty public API will be used)",
-        json_schema_extra={
-            "prompt": lambda cm: "CoinGecko API key (optional, leave empty to use public API) NOTE: will be stored in plain text due to a bug in the way hummingbot loads the config file",
-            "prompt_on_new": True,
-            "is_connect_key": True,
-        },
-    )
-
-    api_tier: str = Field(
-        default="PUBLIC",
-        description="API tier for CoinGecko (PUBLIC, DEMO, or PRO)",
-        json_schema_extra={
-            "prompt": lambda cm: "Select CoinGecko API tier (PUBLIC/DEMO/PRO)",
-            "prompt_on_new": True,
-            "is_connect_key": True,
-        },
-    )
-    model_config = ConfigDict(title="coin_gecko")
-
-    def build_rate_source(self) -> RateSourceBase:
-        return self._build_rate_source_cls(
-            extra_tokens=self.extra_tokens,
-            api_key=self.api_key,
-            api_tier=self.api_tier
-        )
-
-    @field_validator("extra_tokens", mode="before")
-    def validate_extra_tokens(cls, value: Union[str, List[str]]):
-        extra_tokens = value.split(",") if isinstance(value, str) else value
-        return extra_tokens
-
-    @field_validator("api_tier", mode="before")
-    def validate_api_tier(cls, v: str):
-        from hummingbot.data_feed.coin_gecko_data_feed.coin_gecko_constants import CoinGeckoAPITier
-        valid_tiers = [tier.name for tier in CoinGeckoAPITier]
-        if v.upper() not in valid_tiers:
-            return CoinGeckoAPITier.PUBLIC.name
-        return v.upper()
-
-    @model_validator(mode="after")
-    def post_validations(self):
-        RateOracle.get_instance().source = self.build_rate_source()
-        return self
-
-    @classmethod
-    def _build_rate_source_cls(cls, extra_tokens: List[str], api_key: str, api_tier: str) -> RateSourceBase:
-        from hummingbot.data_feed.coin_gecko_data_feed.coin_gecko_constants import CoinGeckoAPITier
-        try:
-            api_tier_enum = CoinGeckoAPITier[api_tier.upper()]
-        except KeyError:
-            api_tier_enum = CoinGeckoAPITier.PUBLIC
-
-        rate_source = RATE_ORACLE_SOURCES[cls.model_config["title"]](
-            extra_token_ids=extra_tokens,
-            api_key=api_key,
-            api_tier=api_tier_enum,
-        )
-        rate_source.extra_token_ids = extra_tokens
-        return rate_source
-
-
-class CoinCapRateSourceMode(RateSourceModeBase):
-    name: str = Field(default="coin_cap")
-    assets_map: Dict[str, str] = Field(
-        default=",".join(
-            [
-                ":".join(pair) for pair in {
-                    "BTC": "bitcoin",
-                    "ETH": "ethereum",
-                    "USDT": "tether",
-                    "CONV": "convergence",
-                    "FIRO": "zcoin",
-                    "BUSD": "binance-usd",
-                    "ONE": "harmony",
-                }.items()
-            ]
-        ),
-        description=(
-            "The symbol-to-asset ID map for CoinCap. Assets IDs can be found by selecting a symbol"
-            " on https://coincap.io/ and extracting the last segment of the URL path."
-        ),
-        json_schema_extra={
-            "prompt": lambda cm: (
-                "CoinCap symbol-to-asset ID map (e.g. 'BTC:bitcoin,ETH:ethereum', find IDs on https://coincap.io/"
-                " by selecting a symbol and extracting the last segment of the URL path)"
-            ),
-            "is_connect_key": True,
-            "prompt_on_new": True,
-        }
-    )
-    api_key: SecretStr = Field(
-        default=SecretStr(""),
-        description="API key to use to request information from CoinCap (if empty public requests will be used)",
-        json_schema_extra={
-            "prompt": lambda cm: "CoinCap API key (optional, but improves rate limits)",
-            "is_secure": True,
-            "is_connect_key": True,
-            "prompt_on_new": True,
-        }
-    )
-    model_config = ConfigDict(title="coin_cap")
-
-    def build_rate_source(self) -> RateSourceBase:
-        rate_source = RATE_ORACLE_SOURCES["coin_cap"](
-            assets_map=self.assets_map, api_key=self.api_key.get_secret_value()
-        )
-        return rate_source
-
-    @field_validator("assets_map", mode="before")
-    @classmethod
-    def validate_extra_tokens(cls, value: Union[str, Dict[str, str]]):
-        if isinstance(value, str):
-            value = {key: val for key, val in [v.split(":") for v in value.split(",")]}
-        return value
-
-    # === post-validations ===
-
-    @model_validator(mode="after")
-    def post_validations(self):
-        RateOracle.get_instance().source = RATE_ORACLE_SOURCES["coin_cap"](
-            assets_map=self.assets_map, api_key=self.api_key.get_secret_value())
-        return self
-
-
-class KuCoinRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="kucoin")
-    model_config = ConfigDict(title="kucoin")
-
-
-class GateIoRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="gate_io")
-    model_config = ConfigDict(title="gate_io")
-
-
-class BackpackRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="backpack")
-    model_config = ConfigDict(title="backpack")
-
-
-class DexalotRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="dexalot")
-    model_config = ConfigDict(title="dexalot")
-
-
-class EvedexPerpetualRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="evedex_perpetual")
-    model_config = ConfigDict(title="evedex_perpetual")
-
-
-class DecibelPerpetualRateSourceMode(ExchangeRateSourceModeBase):
-    # Unlike most rate sources, Decibel requires an API key (from geomi.dev) on
-    # EVERY endpoint - including /api/v1/prices - so the rate source cannot work
-    # with the ``"dummy_api_key"`` fallback that DecibelPerpetualRateSource uses
-    # when constructed with no args.
-    name: str = Field(default="decibel_perpetual")
-    # NOTE: ``api_key`` is stored as a plain ``str`` (not ``SecretStr``) because
-    # ``validate_rate_oracle_source`` rebuilds this model with ``model_construct``,
-    # which bypasses pydantic validators. On reload from yaml, a SecretStr field
-    # would stay a raw ``str`` and later ``.get_secret_value()`` calls would crash.
-    # This mirrors the workaround used by ``CoinGeckoRateSourceMode.api_key``.
-    api_key: str = Field(
-        default="",
-        description=(
-            "Decibel API key from geomi.dev (required: every Decibel endpoint needs auth). "
-            "NOTE: will be stored in plain text due to a bug in the way hummingbot loads the config file."
-        ),
-        json_schema_extra={
-            "prompt": lambda cm: "Enter your Decibel Perpetual API key from geomi.dev (required)",
-            "is_connect_key": True,
-            "prompt_on_new": True,
-        },
-    )
-    model_config = ConfigDict(title="decibel_perpetual")
-
-    def build_rate_source(self) -> RateSourceBase:
-        return RATE_ORACLE_SOURCES[self.model_config["title"]](
-            api_key=self.api_key or None,
-        )
-
-
-class CoinbaseAdvancedTradeRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="coinbase_advanced_trade")
-    model_config = ConfigDict(title="coinbase_advanced_trade")
-    use_auth_for_public_endpoints: bool = Field(
-        default=False,
-        description="Use authentication for public endpoints",
-        json_schema_extra = {
-            "prompt": lambda cm: "Would you like to use authentication for public endpoints? (Yes/No) (only affects rate limiting)",
-            "prompt_on_new": True,
-            "is_connect_key": True,
-        },
-    )
-
-    def build_rate_source(self) -> RateSourceBase:
-        return RATE_ORACLE_SOURCES[self.model_config["title"]](use_auth_for_public_endpoints=self.use_auth_for_public_endpoints)
-
-
-class HyperliquidRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="hyperliquid")
-    model_config = ConfigDict(title="hyperliquid")
-
-
-class HyperliquidPerpetualRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="hyperliquid_perpetual")
-    model_config = ConfigDict(title="hyperliquid_perpetual")
-
-
-class ArchitectPerpetualRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="architect_perpetual")
-    model_config = ConfigDict(title="architect_perpetual", validate_assignment=True)
-    domain: Literal[architect_perpetual_constants.DEFAULT_DOMAIN, architect_perpetual_constants.SANDBOX_DOMAIN] = Field(
-        default=architect_perpetual_constants.DEFAULT_DOMAIN,
-        description="Which domain for the Architect Perpetual connector to use?",
-        json_schema_extra={
-            "prompt": lambda cm: (
-                f"Which domain for the Architect Perpetual connector to use? ("
-                f"{architect_perpetual_constants.DEFAULT_DOMAIN}/{architect_perpetual_constants.SANDBOX_DOMAIN})"
-            ),
-            "prompt_on_new": True,
-            "is_connect_key": False,
-        },
-    )
-
-    def build_rate_source(self) -> RateSourceBase:
-        return RATE_ORACLE_SOURCES[self.model_config["title"]](domain=self.domain)
-
-    @model_validator(mode="after")
-    def post_validations(self):
-        RateOracle.get_instance().source = self.build_rate_source()
-        return self
-
-
-class DeriveRateSourceMode(ExchangeRateSourceModeBase):
-    name: str = Field(default="derive")
-    model_config = ConfigDict(title="derive")
+class OKXPerpetualRateSourceMode(ExchangeRateSourceModeBase):
+    name: str = Field(default="okx_perpetual")
+    model_config = ConfigDict(title="okx_perpetual")
 
 
 RATE_SOURCE_MODES = {
-    BinanceRateSourceMode.model_config["title"]: BinanceRateSourceMode,
-    CoinGeckoRateSourceMode.model_config["title"]: CoinGeckoRateSourceMode,
-    CoinCapRateSourceMode.model_config["title"]: CoinCapRateSourceMode,
-    DexalotRateSourceMode.model_config["title"]: DexalotRateSourceMode,
-    EvedexPerpetualRateSourceMode.model_config["title"]: EvedexPerpetualRateSourceMode,
-    DecibelPerpetualRateSourceMode.model_config["title"]: DecibelPerpetualRateSourceMode,
-    KuCoinRateSourceMode.model_config["title"]: KuCoinRateSourceMode,
-    GateIoRateSourceMode.model_config["title"]: GateIoRateSourceMode,
-    BackpackRateSourceMode.model_config["title"]: BackpackRateSourceMode,
-    CoinbaseAdvancedTradeRateSourceMode.model_config["title"]: CoinbaseAdvancedTradeRateSourceMode,
-    HyperliquidRateSourceMode.model_config["title"]: HyperliquidRateSourceMode,
-    HyperliquidPerpetualRateSourceMode.model_config["title"]: HyperliquidPerpetualRateSourceMode,
-    ArchitectPerpetualRateSourceMode.model_config["title"]: ArchitectPerpetualRateSourceMode,
-    DeriveRateSourceMode.model_config["title"]: DeriveRateSourceMode,
-    MexcRateSourceMode.model_config["title"]: MexcRateSourceMode,
+    OKXPerpetualRateSourceMode.model_config["title"]: OKXPerpetualRateSourceMode,
 }
 
 
@@ -839,7 +561,7 @@ class ClientConfigMap(BaseClientModel):
         json_schema_extra={"prompt": lambda cm: f"Select the desired metrics mode ({'/'.join(list(METRICS_MODES.keys()))})"},
     )
     rate_oracle_source: Union[tuple(RATE_SOURCE_MODES.values())] = Field(
-        default=GateIoRateSourceMode(),
+        default=OKXPerpetualRateSourceMode(),
         description=f"A source for rate oracle, currently {', '.join(RATE_SOURCE_MODES.keys())}",
         json_schema_extra={"prompt": lambda cm: f"Select the desired rate oracle source ({'/'.join(RATE_SOURCE_MODES.keys())})"},
     )
@@ -885,6 +607,17 @@ class ClientConfigMap(BaseClientModel):
     )
     market_data_collection: MarketDataCollectionConfigMap = Field(default=MarketDataCollectionConfigMap())
     model_config = ConfigDict(title="client_config_map")
+
+    @field_validator("log_file_path", mode="before")
+    @classmethod
+    def validate_log_file_path(cls, v: Any) -> Path:
+        if isinstance(v, str):
+            if v.startswith("/home/hummingbot/"):
+                rel = v[len("/home/hummingbot/"):]
+                return root_path() / rel
+            p = Path(v)
+            return p if p.is_absolute() else (root_path() / p)
+        return v
 
     @field_validator("kill_switch_mode", mode="before")
     @classmethod
@@ -962,13 +695,18 @@ class ClientConfigMap(BaseClientModel):
         if isinstance(v, tuple(RATE_SOURCE_MODES.values())):
             sub_model = v
         elif isinstance(v, dict):
-            sub_model = RATE_SOURCE_MODES[v["name"]].model_construct(**v)
+            name = v.get("name")
+            if name in RATE_SOURCE_MODES:
+                sub_model = RATE_SOURCE_MODES[name].model_construct(**v)
+            else:
+                sub_model = OKXPerpetualRateSourceMode()
         elif isinstance(v, str):
-            sub_model = RATE_SOURCE_MODES[v].model_construct()
-        elif v not in RATE_SOURCE_MODES:
-            raise ValueError(
-                f"Invalid rate source, please choose a value from {list(RATE_SOURCE_MODES.keys())}."
-            )
+            if v in RATE_SOURCE_MODES:
+                sub_model = RATE_SOURCE_MODES[v].model_construct()
+            else:
+                raise ValueError(
+                    f"Invalid rate source, please choose a value from {list(RATE_SOURCE_MODES.keys())}."
+                )
         else:
             raise ValueError("Invalid rate source.")
         return sub_model

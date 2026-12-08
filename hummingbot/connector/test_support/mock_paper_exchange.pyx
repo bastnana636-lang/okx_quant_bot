@@ -6,9 +6,9 @@ import numpy as np
 from hummingbot.client.config.fee_overrides_config_map import fee_overrides_config_map, fee_overrides_dict
 from hummingbot.client.settings import AllConnectorSettings, ConnectorSetting, ConnectorType
 from hummingbot.connector.connector_base cimport ConnectorBase
-from hummingbot.connector.exchange.paper_trade.paper_trade_exchange cimport PaperTradeExchange, QuantizationParams
-from hummingbot.connector.exchange.paper_trade.paper_trade_exchange import QuantizationParams
-from hummingbot.connector.exchange.paper_trade.trading_pair import TradingPair
+from hummingbot.connector.test_support.paper_trade_exchange cimport PaperTradeExchange, QuantizationParams
+from hummingbot.connector.test_support.paper_trade_exchange import QuantizationParams
+from hummingbot.connector.test_support.paper_trade_trading_pair import TradingPair
 from hummingbot.connector.test_support.mock_order_tracker import MockOrderTracker
 from hummingbot.core.clock cimport Clock
 from hummingbot.core.data_type.common import OrderType

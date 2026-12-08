@@ -1,4 +1,4 @@
-from hummingbot.connector.exchange.paper_trade.paper_trade_exchange cimport PaperTradeExchange
+from hummingbot.connector.test_support.paper_trade_exchange cimport PaperTradeExchange
 
 cdef class MockPaperExchange(PaperTradeExchange):
     cdef c_set_balanced_order_book(self,

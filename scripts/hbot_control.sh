@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keep make stop idempotent without hiding Docker or graceful-shutdown failures.
+# Keep make stop / status idempotent in local banot execution.
 set -eu
 
 action=${1:?Expected stop or status}
@@ -8,28 +8,26 @@ case "$action" in
     *) echo "Expected stop or status" >&2; exit 1 ;;
 esac
 
-# Unlike a failed inspect, an empty successful listing means the container is absent.
-state=$(docker container ls -a --filter 'name=^/hummingbot$' --format '{{.State}}')
-case "$state" in
-    running) ;;
-    ''|created|exited|dead)
-        echo "Hummingbot is stopped (container: ${state:-not created})."
-        exit 0
-        ;;
-    *) echo "Hummingbot container is $state; check Docker before retrying." >&2; exit 1 ;;
-esac
-
-if [ "$action" = status ]; then
-    exec docker exec hummingbot hbot status
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ -x "$ROOT/.venv/bin/python" ]; then
+    PYTHON="$ROOT/.venv/bin/python"
+elif [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
+    PYTHON="$ROOT/.venv/Scripts/python.exe"
+else
+    PYTHON="${PYTHON:-python3}"
 fi
 
-if output=$(docker exec hummingbot hbot stop 2>&1); then
+if [ "$action" = status ]; then
+    exec "$PYTHON" -m hummingbot.cli.main status
+fi
+
+if output=$("$PYTHON" -m hummingbot.cli.main stop 2>&1); then
     printf '%s\n' "$output"
 else
     code=$?
     case "$code" in
-        # hbot's stable NOT_FOUND / NOT_RUNNING exit codes.
-        2|3) echo "Hummingbot is already stopped." ;;
+        # banot/hbot's stable NOT_FOUND / NOT_RUNNING exit codes.
+        2|3) echo "banot is already stopped." ;;
         *) printf '%s\n' "$output" >&2; exit "$code" ;;
     esac
 fi

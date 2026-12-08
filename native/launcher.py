@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform launcher used by the macOS and Windows installers."""
+"""Cross-platform native launcher for banot (Docker-free)."""
 
 from __future__ import annotations
 
@@ -8,14 +8,13 @@ import os
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
-APP_NAME = "OKX Quant Trader"
-RELEASE_VERSION = "1.1.1"
+APP_NAME = "banot"
+RELEASE_VERSION = "2.0.0"
 CONFIG = "conf_okx_multi.yml"
 READY_TIMEOUT = 120
-RUNTIME_DIRS = {"certs", "data", "gateway-files", "logs"}
+RUNTIME_DIRS = {"certs", "data", "logs"}
 
 
 class LauncherError(RuntimeError):
@@ -48,14 +47,14 @@ def workspace_root() -> Path:
         return Path.home() / "Library" / "Application Support" / APP_NAME
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
-    return Path.home() / ".local" / "share" / "okx-quant-trader"
+    return Path.home() / ".local" / "share" / APP_NAME
 
 
 def _is_protected(relative: Path) -> bool:
     parts = relative.parts
     if not parts:
         return False
-    if parts[0] in RUNTIME_DIRS or relative.as_posix() == ".compose.env":
+    if parts[0] in RUNTIME_DIRS or parts[0] == ".venv" or relative.as_posix() == ".compose.env":
         return True
     if parts[:2] in (("conf", "connectors"), ("conf", "controllers")):
         return True
@@ -68,15 +67,15 @@ def sync_payload(source: Path, destination: Path, version: str = RELEASE_VERSION
     destination = destination.resolve()
     if source == destination:
         return destination
-    if not (source / "docker-compose.yml").is_file():
-        raise LauncherError(f"安装包内容不完整：找不到 {source / 'docker-compose.yml'}")
+    if not (source / "scripts" / "v2_with_controllers.py").is_file():
+        raise LauncherError(f"安装包内容不完整：找不到 {source / 'scripts' / 'v2_with_controllers.py'}")
     marker = destination / ".native-version"
     if marker.is_file() and marker.read_text(encoding="utf-8").strip() == version:
         return destination
     destination.mkdir(parents=True, exist_ok=True)
     for item in source.rglob("*"):
         relative = item.relative_to(source)
-        if "__pycache__" in relative.parts:
+        if "__pycache__" in relative.parts or relative.parts[0] == ".venv":
             continue
         target = destination / relative
         if item.is_dir():
@@ -90,80 +89,40 @@ def sync_payload(source: Path, destination: Path, version: str = RELEASE_VERSION
     return destination
 
 
-def configure_path() -> None:
-    candidates: list[str] = []
-    if sys.platform == "darwin":
-        candidates.extend([
-            "/Applications/Docker.app/Contents/Resources/bin",
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-        ])
-    elif os.name == "nt":
-        program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-        candidates.append(str(Path(program_files) / "Docker" / "Docker" / "resources" / "bin"))
-    os.environ["PATH"] = os.pathsep.join(candidates + [os.environ.get("PATH", "")])
+def python_executable(root: Path) -> str:
+    candidates = (
+        root / ".venv" / "bin" / "python",
+        root / ".venv" / "Scripts" / "python.exe",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    if not is_frozen():
+        return sys.executable
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise LauncherError("未找到本地 Python 运行环境（.venv）。请先运行 make install 初始化环境。")
 
 
-def docker_executable() -> str:
-    configure_path()
-    executable = shutil.which("docker")
-    if not executable:
-        raise LauncherError("未找到 Docker Desktop。请先安装 Docker Desktop，然后重新启动本程序。")
-    return executable
+def _build_env(root: Path, env: dict[str, str] | None = None) -> dict[str, str]:
+    from scripts.ensure_setup import proxy_env_vars
+
+    proc_env = dict(os.environ)
+    proc_env["OKX_TRADER_ROOT"] = str(root)
+    existing_py_path = proc_env.get("PYTHONPATH", "")
+    proc_env["PYTHONPATH"] = f"{root}{os.pathsep}{existing_py_path}" if existing_py_path else str(root)
+    if env:
+        if env.get("HBOT_PASSWORD"):
+            proc_env["HBOT_PASSWORD"] = env["HBOT_PASSWORD"]
+        proc_env.update(proxy_env_vars(env.get("OKX_HTTP_PROXY", "")))
+    return proc_env
 
 
-def _docker_ready(docker: str) -> bool:
-    return subprocess.run(
-        [docker, "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-    ).returncode == 0
-
-
-def ensure_docker(timeout: int = 90) -> str:
-    docker = docker_executable()
-    if _docker_ready(docker):
-        return docker
-    print("Docker Desktop 尚未运行，正在启动…", flush=True)
-    desktop_process: subprocess.Popen | None = None
-    try:
-        if sys.platform == "darwin":
-            desktop_process = subprocess.Popen(
-                ["/usr/bin/open", "-a", "Docker"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        elif os.name == "nt":
-            desktop = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Docker" / "Docker" / "Docker Desktop.exe"
-            desktop_process = subprocess.Popen(
-                [str(desktop)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-    except OSError:
-        pass
-    started_at = time.monotonic()
-    deadline = time.monotonic() + timeout
-    next_progress = 10
-    while time.monotonic() < deadline:
-        if _docker_ready(docker):
-            print("Docker Desktop 已就绪。", flush=True)
-            return docker
-        elapsed = int(time.monotonic() - started_at)
-        if elapsed >= next_progress:
-            print(f"仍在等待 Docker Desktop… 已等待 {elapsed} 秒（最多 {timeout} 秒）", flush=True)
-            next_progress += 10
-        desktop_exit = desktop_process.poll() if desktop_process is not None else None
-        if desktop_exit not in (None, 0) and elapsed >= 5:
-            raise LauncherError(
-                "Docker Desktop 启动后立即退出。请先确认代理软件和 Docker Desktop 可正常运行。"
-            )
-        time.sleep(2)
-    raise LauncherError("Docker Desktop 启动超时。请确认 Docker 使用 Linux containers 后重试。")
-
-
-def run(command: list[str], root: Path, *, input_text: str | None = None,
+def run(command: list[str], root: Path, *, env: dict[str, str] | None = None,
         check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(command, cwd=root, input=input_text, text=input_text is not None,
-                          check=check)
+    return subprocess.run(command, cwd=root, env=env, check=check)
 
 
 def prepare() -> Path:
@@ -182,54 +141,47 @@ def load_environment(root: Path) -> dict[str, str]:
 
 def start_bot() -> int:
     root = prepare()
-    docker = ensure_docker()
+    py = python_executable(root)
     env = load_environment(root)
     password = env.get("HBOT_PASSWORD", "")
     if not password:
         raise LauncherError("本机配置缺少 HBOT_PASSWORD")
-    run([docker, "compose", "--env-file", ".compose.env", "up", "-d", "hummingbot"], root)
-    run([docker, "exec", "hummingbot", "python", "-m", "scripts.validate_mean_reversion",
-         "--config", CONFIG], root)
-    run([docker, "exec", "-e", f"HBOT_PASSWORD={password}", "hummingbot", "hbot", "start",
-         CONFIG, "--v2-script", "--replace"], root)
-    readiness = (root / "scripts" / "wait_for_bot_ready.py").read_text(encoding="utf-8")
-    run([docker, "exec", "-i", "hummingbot", "python", "-", "--config", CONFIG,
-         "--timeout", str(READY_TIMEOUT)], root, input_text=readiness)
-    print("OKX Quant Trader 已启动。", flush=True)
+    proc_env = _build_env(root, env)
+    run([py, "-m", "scripts.validate_mean_reversion", "--config", CONFIG], root, env=proc_env)
+    run([py, "-m", "hummingbot.cli.main", "start", CONFIG, "--v2-script", "--replace"], root, env=proc_env)
+    run([py, "-m", "scripts.wait_for_bot_ready", "--config", CONFIG, "--timeout", str(READY_TIMEOUT)],
+        root, env=proc_env)
+    print(f"{APP_NAME} 已启动。", flush=True)
     return 0
 
 
 def stop_bot() -> int:
     root = prepare()
-    docker = ensure_docker()
-    state = subprocess.run(
-        [docker, "container", "ls", "-a", "--filter", "name=^/hummingbot$", "--format", "{{.State}}"],
-        cwd=root, capture_output=True, text=True, check=False,
-    ).stdout.strip()
-    if state == "running":
-        stopped = run([docker, "exec", "hummingbot", "hbot", "stop"], root, check=False)
-        if stopped.returncode not in (0, 2, 3):
-            raise LauncherError("机器人停止失败，请检查 Docker Desktop。")
-    print("OKX Quant Trader 已停止。", flush=True)
+    py = python_executable(root)
+    proc_env = _build_env(root)
+    stopped = run([py, "-m", "hummingbot.cli.main", "stop"], root, env=proc_env, check=False)
+    if stopped.returncode not in (0, 2, 3):
+        raise LauncherError("机器人停止失败，请检查本地进程状态。")
+    print(f"{APP_NAME} 已停止。", flush=True)
     return 0
 
 
 def status_bot() -> int:
     root = prepare()
-    docker = ensure_docker()
-    return run([docker, "exec", "hummingbot", "hbot", "status"], root, check=False).returncode
+    py = python_executable(root)
+    proc_env = _build_env(root)
+    return run([py, "-m", "hummingbot.cli.main", "status"], root, env=proc_env, check=False).returncode
 
 
 def logs_bot() -> int:
     root = prepare()
-    docker = ensure_docker()
-    return run([docker, "exec", "-it", "hummingbot", "hbot", "logs", "-f"],
-               root, check=False).returncode
+    py = python_executable(root)
+    proc_env = _build_env(root)
+    return run([py, "-m", "hummingbot.cli.main", "logs", "-f"], root, env=proc_env, check=False).returncode
 
 
 def replace_keys() -> int:
-    root = prepare()
-    ensure_docker()
+    prepare()
     from scripts.ensure_setup import ensure
     ensure(replace_keys=True)
     print("OKX API 凭据已更新。", flush=True)
@@ -237,7 +189,7 @@ def replace_keys() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="okx-quant-trader")
+    parser = argparse.ArgumentParser(prog=APP_NAME)
     parser.add_argument("command", nargs="?", default="start",
                         choices=("start", "stop", "status", "logs", "replace-keys"))
     args = parser.parse_args(argv)

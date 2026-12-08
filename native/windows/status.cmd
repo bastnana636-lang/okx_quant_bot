@@ -1,5 +1,5 @@
 @echo off
-title OKX Quant Trader Status
-"%~dp0OKXQuantTrader.exe" status
+title banot Status
+"%~dp0banot.exe" status
 echo.
 pause

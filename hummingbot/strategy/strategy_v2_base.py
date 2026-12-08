@@ -26,7 +26,6 @@ from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.exceptions import InvalidController
 from hummingbot.logger import HummingbotLogger
-from hummingbot.remote_iface.mqtt import ETopicPublisher
 from hummingbot.strategy.market_trading_pair_tuple import MarketTradingPairTuple
 from hummingbot.strategy.strategy_py_base import StrategyPyBase
 from hummingbot.strategy_v2.controllers.controller_base import ControllerBase, ControllerConfigBase
@@ -273,7 +272,7 @@ class StrategyV2Base(StrategyPyBase):
         self.market_data_provider = MarketDataProvider(connectors)
         self._is_stop_triggered = False
         self.mqtt_enabled = False
-        self._pub: Optional[ETopicPublisher] = None
+        self._pub: Optional[Any] = None
 
         self.actions_queue = asyncio.Queue()
         self.listen_to_executor_actions_task: asyncio.Task = asyncio.create_task(self.listen_to_executor_actions())
@@ -779,11 +778,6 @@ class StrategyV2Base(StrategyPyBase):
         """
         self._last_timestamp = timestamp
         self.apply_initial_setting()
-        # Check if MQTT is enabled at runtime
-        from hummingbot.client.hummingbot_application import HummingbotApplication
-        if HummingbotApplication.main_application()._mqtt is not None:
-            self.mqtt_enabled = True
-            self._pub = ETopicPublisher("performance", use_bot_prefix=True)
 
         # Start controllers
         for controller in self.controllers.values():

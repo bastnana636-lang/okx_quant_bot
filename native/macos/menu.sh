@@ -4,8 +4,8 @@ set -u
 HELPER="${1:?launcher path is required}"
 while true; do
   clear
-  echo "OKX Quant Trader"
-  echo "================"
+  echo "banot (OKX Quant Trader)"
+  echo "========================"
   echo "1) 启动机器人"
   echo "2) 停止机器人"
   echo "3) 查看状态"

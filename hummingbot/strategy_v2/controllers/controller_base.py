@@ -3,20 +3,15 @@ import importlib
 import inspect
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from pydantic import ConfigDict, Field, field_validator
 
 from hummingbot.client.config.config_data_types import BaseClientModel
-from hummingbot.core.data_type.common import MarketDict, PositionAction, PriceType, TradeType
+from hummingbot.core.data_type.common import MarketDict, PriceType, TradeType
 from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
-from hummingbot.strategy_v2.executors.order_executor.data_types import (
-    ExecutionStrategy,
-    LimitChaserConfig,
-    OrderExecutorConfig,
-)
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TripleBarrierConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, ExecutorAction, StopExecutorAction
@@ -496,8 +491,8 @@ class ControllerBase(RunnableBase):
             trading_pair: str,
             amount: Decimal,
             price: Optional[Decimal] = None,
-            execution_strategy: ExecutionStrategy = ExecutionStrategy.MARKET,
-            chaser_config: Optional[LimitChaserConfig] = None,
+            execution_strategy: Any = None,
+            chaser_config: Optional[Any] = None,
             triple_barrier_config: Optional[TripleBarrierConfig] = None,
             leverage: int = 1,
             keep_position: bool = True) -> str:
@@ -533,8 +528,8 @@ class ControllerBase(RunnableBase):
              trading_pair: str,
              amount: Decimal,
              price: Optional[Decimal] = None,
-             execution_strategy: ExecutionStrategy = ExecutionStrategy.MARKET,
-             chaser_config: Optional[LimitChaserConfig] = None,
+             execution_strategy: Any = None,
+             chaser_config: Optional[Any] = None,
              triple_barrier_config: Optional[TripleBarrierConfig] = None,
              leverage: int = 1,
              keep_position: bool = True) -> str:
@@ -571,42 +566,29 @@ class ControllerBase(RunnableBase):
                       side: TradeType,
                       amount: Decimal,
                       price: Optional[Decimal] = None,
-                      execution_strategy: ExecutionStrategy = ExecutionStrategy.MARKET,
-                      chaser_config: Optional[LimitChaserConfig] = None,
+                      execution_strategy: Any = None,
+                      chaser_config: Optional[Any] = None,
                       triple_barrier_config: Optional[TripleBarrierConfig] = None,
                       leverage: int = 1,
                       keep_position: bool = True) -> str:
         """
-        Internal method to create orders with the unified PositionExecutor.
+        Internal method to create orders with PositionExecutor.
         """
         timestamp = self.market_data_provider.time()
 
-        if triple_barrier_config:
-            # Create position executor with barriers
-            config = PositionExecutorConfig(
-                timestamp=timestamp,
-                trading_pair=trading_pair,
-                connector_name=connector_name,
-                side=side,
-                amount=amount,
-                entry_price=price,
-                triple_barrier_config=triple_barrier_config,
-                leverage=leverage
-            )
-        else:
-            # Create simple order executor
-            config = OrderExecutorConfig(
-                timestamp=timestamp,
-                trading_pair=trading_pair,
-                connector_name=connector_name,
-                side=side,
-                amount=amount,
-                execution_strategy=execution_strategy,
-                position_action=PositionAction.OPEN,
-                price=price,
-                chaser_config=chaser_config,
-                leverage=leverage
-            )
+        if triple_barrier_config is None:
+            raise NotImplementedError("OrderExecutor is not included in slim build; pass triple_barrier_config.")
+
+        config = PositionExecutorConfig(
+            timestamp=timestamp,
+            trading_pair=trading_pair,
+            connector_name=connector_name,
+            side=side,
+            amount=amount,
+            entry_price=price,
+            triple_barrier_config=triple_barrier_config,
+            leverage=leverage
+        )
 
         # Create executor action
         action = CreateExecutorAction(

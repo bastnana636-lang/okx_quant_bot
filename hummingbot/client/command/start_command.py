@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Callable, Optional, Set
 
 import hummingbot.client.settings as settings
 from hummingbot import init_logging
-from hummingbot.client.command.gateway_api_manager import GatewayChainApiManager
 from hummingbot.client.config.config_validators import validate_bool
 from hummingbot.client.config.config_var import ConfigVar
 from hummingbot.core.utils.async_utils import safe_ensure_future
@@ -17,7 +16,7 @@ if TYPE_CHECKING:
 GATEWAY_READY_TIMEOUT = 300  # seconds
 
 
-class StartCommand(GatewayChainApiManager):
+class StartCommand:
     _in_start_check: bool = False
 
     async def _run_clock(self):
@@ -35,16 +34,7 @@ class StartCommand(GatewayChainApiManager):
 
     async def _strategy_uses_gateway_connector(self,  # type: HummingbotApplication
                                                required_exchanges: Set[str]) -> bool:
-        """Check if any required exchange is a gateway connector."""
-        # Ensure gateway connectors are registered before checking
-        # This handles the case where gateway is online but monitor loop hasn't run yet
-        await self.trading_core.gateway_monitor.ensure_gateway_connectors_registered()
-
-        for connector_name in required_exchanges:
-            conn_setting = settings.AllConnectorSettings.get_connector_settings().get(connector_name)
-            if conn_setting is not None and conn_setting.uses_gateway_generic_connector():
-                return True
-
+        """Gateway connectors are disabled in slim build."""
         return False
 
     def start(self,  # type: HummingbotApplication

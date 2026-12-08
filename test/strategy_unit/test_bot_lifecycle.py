@@ -1,4 +1,4 @@
-"""Exercise lifecycle commands with fake Docker; never start a trading process."""
+"""Exercise native lifecycle commands with a fake Python runner; never start a trading process."""
 import copy
 import json
 import os
@@ -16,75 +16,99 @@ CONFIG = "conf_okx_multi.yml"
 
 
 @pytest.fixture
-def fake_docker(tmp_path):
-    docker = tmp_path / "docker"
-    docker.write_text('''#!/usr/bin/env python3
+def fake_python(tmp_path):
+    py = tmp_path / "fake_python"
+    py.write_text('''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
-with open(os.environ["DOCKER_CALLS"], "a") as log:
-    safe_args = ["HBOT_PASSWORD=<redacted>" if arg.startswith("HBOT_PASSWORD=") else arg for arg in args]
-    log.write(json.dumps(safe_args) + "\\n")
-if args[:2] == ["container", "ls"]:
-    print(os.environ.get("CONTAINER_STATE", "running"))
-    sys.exit(int(os.environ.get("LIST_EXIT", "0")))
-if args[-2:] == ["hbot", "stop"]:
-    print("stop result")
-    sys.exit(int(os.environ.get("STOP_EXIT", "0")))
-if "scripts.validate_mean_reversion" in args:
+with open(os.environ["PY_CALLS"], "a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[:2] == ["-m", "hummingbot.cli.main"] and len(args) >= 3:
+    cmd = args[2]
+    if cmd == "stop":
+        print("stop result")
+        sys.exit(int(os.environ.get("STOP_EXIT", "0")))
+    if cmd == "status":
+        print("status result")
+        sys.exit(int(os.environ.get("STATUS_EXIT", "0")))
+    if cmd == "start":
+        sys.exit(int(os.environ.get("START_EXIT", "0")))
+if args[:2] == ["-m", "scripts.validate_mean_reversion"]:
     sys.exit(int(os.environ.get("VALIDATE_EXIT", "0")))
-if args[:2] == ["exec", "-i"]:
+if args[:2] == ["-m", "scripts.wait_for_bot_ready"]:
     sys.exit(int(os.environ.get("WAIT_EXIT", "0")))
 ''')
-    docker.chmod(0o755)
+    py.chmod(0o755)
     calls = tmp_path / "calls.jsonl"
-    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", DOCKER_CALLS=str(calls))
+    env = dict(os.environ, PY_CALLS=str(calls))
 
     def run(target, **updates):
-        # Include the outer Makefile when present, as in the reported command.
         cwd = ROOT.parent if (ROOT.parent / "Makefile").exists() else ROOT
-        result = subprocess.run(["make", target], cwd=cwd, env=dict(env, **updates),
-                                capture_output=True, text=True, timeout=10)
-        return result, [json.loads(line) for line in calls.read_text().splitlines()]
+        result = subprocess.run(
+            ["make", target, f"PYTHON={py}"],
+            cwd=cwd,
+            env=dict(env, **updates),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        logged = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+        return result, logged
 
     return run
 
 
-@pytest.mark.parametrize("state", ["", "created", "exited", "dead"])
-@pytest.mark.parametrize("target", ["stop", "status"])
-def test_stopped_container_is_success_without_exec(fake_docker, state, target):
-    result, calls = fake_docker(target, CONTAINER_STATE=state)
-    assert result.returncode == 0
-    assert "stopped" in result.stdout
-    assert len(calls) == 1
-
-
 @pytest.mark.parametrize("code", ["0", "2", "3"])
-def test_running_container_stop_is_idempotent(fake_docker, code):
-    result, calls = fake_docker("stop", STOP_EXIT=code)
+def test_stop_is_idempotent_on_not_running_codes(monkeypatch, tmp_path, code):
+    fake_py = tmp_path / "fake_python"
+    fake_py.write_text(f'''#!/usr/bin/env python3
+import sys
+if sys.argv[1:4] == ["-m", "hummingbot.cli.main", "stop"]:
+    sys.exit({code})
+''')
+    fake_py.chmod(0o755)
+    fake_venv = tmp_path / ".venv" / "bin"
+    fake_venv.mkdir(parents=True)
+    fake_venv_py = fake_venv / "python"
+    fake_venv_py.symlink_to(fake_py)
+    script = tmp_path / "scripts" / "hbot_control.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text((ROOT / "scripts" / "hbot_control.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    result = subprocess.run(["sh", str(script), "stop"], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0
-    assert calls[-1] == ["exec", "hummingbot", "hbot", "stop"]
 
 
-@pytest.mark.parametrize("options", [{"LIST_EXIT": "1"}, {"STOP_EXIT": "5"},
-                                    {"STOP_EXIT": "1"}, {"CONTAINER_STATE": "paused"}])
-def test_real_failures_are_not_suppressed(fake_docker, options):
-    result, _ = fake_docker("stop", **options)
+@pytest.mark.parametrize("code", ["1", "5"])
+def test_real_stop_failures_are_not_suppressed(tmp_path, code):
+    fake_py = tmp_path / "fake_python"
+    fake_py.write_text(f'''#!/usr/bin/env python3
+import sys
+sys.stderr.write("stop failed\\n")
+sys.exit({code})
+''')
+    fake_py.chmod(0o755)
+    fake_venv = tmp_path / ".venv" / "bin"
+    fake_venv.mkdir(parents=True)
+    (fake_venv / "python").symlink_to(fake_py)
+    script = tmp_path / "scripts" / "hbot_control.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text((ROOT / "scripts" / "hbot_control.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    result = subprocess.run(["sh", str(script), "stop"], capture_output=True, text=True, timeout=10)
     assert result.returncode != 0
 
 
-def test_start_waits_for_readiness_and_propagates_timeout(fake_docker):
-    result, calls = fake_docker("start", WAIT_EXIT="5", SKIP_SETUP="1", HBOT_PASSWORD="test")
+def test_start_waits_for_readiness_and_propagates_timeout(fake_python):
+    result, calls = fake_python("start", WAIT_EXIT="5", SKIP_SETUP="1", HBOT_PASSWORD="test")
     assert result.returncode != 0
-    assert calls[0] == ["compose", "--env-file", ".compose.env", "up", "-d", "hummingbot"]
-    assert "scripts.validate_mean_reversion" in calls[1]
-    assert calls[2][-5:] == ["hbot", "start", CONFIG, "--v2-script", "--replace"]
-    assert calls[3] == ["exec", "-i", "hummingbot", "python", "-", "--config", CONFIG, "--timeout", "120"]
+    assert calls[0] == ["-m", "scripts.validate_mean_reversion", "--config", CONFIG]
+    assert calls[1] == ["-m", "hummingbot.cli.main", "start", CONFIG, "--v2-script", "--replace"]
+    assert calls[2] == ["-m", "scripts.wait_for_bot_ready", "--config", CONFIG, "--timeout", "120"]
 
 
-def test_failed_validation_does_not_start_bot(fake_docker):
-    result, calls = fake_docker("start", VALIDATE_EXIT="1", SKIP_SETUP="1", HBOT_PASSWORD="test")
+def test_failed_validation_does_not_start_bot(fake_python):
+    result, calls = fake_python("start", VALIDATE_EXIT="1", SKIP_SETUP="1", HBOT_PASSWORD="test")
     assert result.returncode != 0
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
 def ready_snapshot():

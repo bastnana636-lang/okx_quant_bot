@@ -1262,7 +1262,7 @@ class OkxPerpetualDerivativeTests(
         response = self.position_event_for_full_fill_websocket_update(self.exchange.in_flight_orders["11"], 0.1)
         url = web_utils.get_rest_url_for_endpoint(CONSTANTS.REST_GET_POSITIONS[CONSTANTS.ENDPOINT])
         url = f"{url}?instId={self.exchange_trading_pair}"
-        regex_url = re.compile(f"^{url}")
+        regex_url = re.compile(f"^{re.escape(url)}")
         mock_api.get(regex_url, body=json.dumps(response))
         asyncio.get_event_loop().run_until_complete(self.exchange._update_positions())
         # Assert that self._trading_pairs is not empty

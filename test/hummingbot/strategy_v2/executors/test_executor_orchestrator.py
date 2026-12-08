@@ -10,18 +10,9 @@ from hummingbot.core.data_type.common import TradeType
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.model.position import Position
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
-from hummingbot.strategy_v2.executors.arbitrage_executor.arbitrage_executor import ArbitrageExecutor
-from hummingbot.strategy_v2.executors.arbitrage_executor.data_types import ArbitrageExecutorConfig
-from hummingbot.strategy_v2.executors.data_types import ConnectorPair
-from hummingbot.strategy_v2.executors.dca_executor.data_types import DCAExecutorConfig
-from hummingbot.strategy_v2.executors.dca_executor.dca_executor import DCAExecutor
 from hummingbot.strategy_v2.executors.executor_orchestrator import ExecutorOrchestrator, PositionHold
-from hummingbot.strategy_v2.executors.grid_executor.data_types import GridExecutorConfig
-from hummingbot.strategy_v2.executors.grid_executor.grid_executor import GridExecutor
-from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TripleBarrierConfig
+from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
-from hummingbot.strategy_v2.executors.twap_executor.data_types import TWAPExecutorConfig
-from hummingbot.strategy_v2.executors.twap_executor.twap_executor import TWAPExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction, StoreExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType
@@ -63,48 +54,19 @@ class TestExecutorOrchestrator(unittest.TestCase):
         return strategy
 
     @patch.object(PositionExecutor, "start")
-    @patch.object(DCAExecutor, "start")
-    @patch.object(ArbitrageExecutor, "start")
-    @patch.object(TWAPExecutor, "start")
-    @patch.object(GridExecutor, "start")
-    @patch.object(GridExecutor, "_generate_grid_levels")
     @patch.object(MarketsRecorder, "get_instance")
-    def test_execute_actions_create_executor(self, markets_recorder_mock, grid_start_mock: MagicMock,
-                                             generate_grid_levels_mock: MagicMock,
-                                             arbitrage_start_mock: MagicMock, dca_start_mock: MagicMock,
-                                             position_start_mock: MagicMock, twap_start_mock: MagicMock):
+    def test_execute_actions_create_executor(self, markets_recorder_mock, position_start_mock: MagicMock):
         markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
         markets_recorder_mock.store_or_update_executor = MagicMock(return_value=None)
         position_executor_config = PositionExecutorConfig(
             timestamp=1234, connector_name="binance",
             trading_pair="ETH-USDT", side=TradeType.BUY, entry_price=Decimal(100), amount=Decimal(10))
-        arbitrage_executor_config = ArbitrageExecutorConfig(
-            timestamp=1234, order_amount=Decimal(10), min_profitability=Decimal(0.01),
-            buying_market=ConnectorPair(connector_name="binance", trading_pair="ETH-USDT"),
-            selling_market=ConnectorPair(connector_name="coinbase", trading_pair="ETH-USDT"),
-        )
-        dca_executor_config = DCAExecutorConfig(
-            timestamp=1234, connector_name="binance", trading_pair="ETH-USDT",
-            side=TradeType.BUY, amounts_quote=[Decimal(10)], prices=[Decimal(100)],)
-        twap_executor_config = TWAPExecutorConfig(
-            timestamp=1234, connector_name="binance", trading_pair="ETH-USDT",
-            side=TradeType.BUY, total_amount_quote=Decimal(100), total_duration=10, order_interval=5,
-        )
-        grid_executor_config = GridExecutorConfig(
-            timestamp=1234, connector_name="binance", trading_pair="ETH-USDT",
-            side=TradeType.BUY, total_amount_quote=Decimal(100), start_price=Decimal(100),
-            end_price=Decimal(200), limit_price=Decimal(90),
-            triple_barrier_config=TripleBarrierConfig(take_profit=Decimal(0.01), stop_loss=Decimal(0.2))
-        )
         actions = [
             CreateExecutorAction(executor_config=position_executor_config, controller_id="test"),
-            CreateExecutorAction(executor_config=arbitrage_executor_config, controller_id="test"),
-            CreateExecutorAction(executor_config=dca_executor_config, controller_id="test"),
-            CreateExecutorAction(executor_config=twap_executor_config, controller_id="test"),
-            CreateExecutorAction(executor_config=grid_executor_config, controller_id="test"),
         ]
         self.orchestrator.execute_actions(actions)
-        self.assertEqual(len(self.orchestrator.active_executors["test"]), 5)
+        self.assertEqual(len(self.orchestrator.active_executors["test"]), 1)
+        position_start_mock.assert_called_once()
 
     def test_execute_actions_store_executor_active(self):
         position_executor = MagicMock(spec=PositionExecutor)
@@ -721,22 +683,23 @@ class TestExecutorOrchestrator(unittest.TestCase):
 
     def test_get_all_reports_with_perpetual_executors(self):
         """Test get_all_reports with perpetual market executors to exercise position side logic"""
-        # This tests lines 454-456,458-460,462-465,467 through high-level functionality
+        from types import SimpleNamespace
 
         from hummingbot.core.data_type.common import PositionAction, PositionMode
-        from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
 
-        # Create config with position_action for perpetual market using OrderExecutorConfig
-        config = OrderExecutorConfig(
-            timestamp=1234, trading_pair="ETH-USDT", connector_name="binance_perpetual",
-            side=TradeType.BUY, amount=Decimal(10), execution_strategy=ExecutionStrategy.MARKET,
-            position_action=PositionAction.CLOSE
+        config = SimpleNamespace(
+            id="perp_executor_id",
+            timestamp=1234,
+            trading_pair="ETH-USDT",
+            connector_name="okx_perpetual",
+            side=TradeType.BUY,
+            amount=Decimal(10),
+            position_action=PositionAction.CLOSE,
         )
-        config.id = "perp_executor_id"
 
         executor = MagicMock()
-        executor.executor_info = ExecutorInfo(
-            id="perp_executor_id", timestamp=1234, type="order_executor",
+        executor.executor_info = ExecutorInfo.model_construct(
+            id="perp_executor_id", timestamp=1234, type="position_executor",
             status=RunnableStatus.TERMINATED, config=config,
             filled_amount_quote=Decimal(1000), net_pnl_quote=Decimal(50), net_pnl_pct=Decimal(5),
             cum_fees_quote=Decimal(5), is_trading=False, is_active=False,
@@ -746,15 +709,13 @@ class TestExecutorOrchestrator(unittest.TestCase):
                  "cumulative_fee_paid_quote": Decimal("3")}
             ]},
             close_type=CloseType.POSITION_HOLD,
-            connector_name="binance_perpetual",
-            trading_pair="ETH-USDT"
         )
         # Since status=TERMINATED, is_done will be True
 
         # Set up perpetual market with HEDGE mode
         mock_market = MagicMock()
         mock_market.position_mode = PositionMode.HEDGE
-        self.mock_strategy.connectors = {"binance_perpetual": mock_market}
+        self.mock_strategy.connectors = {"okx_perpetual": mock_market}
 
         # Set up orchestrator
         self.orchestrator.active_executors = {"perp_controller": [executor]}
@@ -776,20 +737,21 @@ class TestExecutorOrchestrator(unittest.TestCase):
     def _build_position_hold_executor(self, executor_id, connector_name, trading_pair, side,
                                       trade_type, base, quote, position_action=None):
         """Helper to build a mock executor that ends as a POSITION_HOLD."""
-        from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
+        from types import SimpleNamespace
 
-        config_kwargs = dict(
-            timestamp=1234, trading_pair=trading_pair, connector_name=connector_name,
-            side=side, amount=base, execution_strategy=ExecutionStrategy.MARKET,
+        config = SimpleNamespace(
+            id=executor_id,
+            timestamp=1234,
+            trading_pair=trading_pair,
+            connector_name=connector_name,
+            side=side,
+            amount=base,
+            position_action=position_action,
         )
-        if position_action is not None:
-            config_kwargs["position_action"] = position_action
-        config = OrderExecutorConfig(**config_kwargs)
-        config.id = executor_id
 
         executor = MagicMock()
-        executor.executor_info = ExecutorInfo(
-            id=executor_id, timestamp=1234, type="order_executor",
+        executor.executor_info = ExecutorInfo.model_construct(
+            id=executor_id, timestamp=1234, type="position_executor",
             status=RunnableStatus.TERMINATED, config=config,
             filled_amount_quote=quote, net_pnl_quote=Decimal(0), net_pnl_pct=Decimal(0),
             cum_fees_quote=Decimal(0), is_trading=False, is_active=False,
@@ -799,8 +761,6 @@ class TestExecutorOrchestrator(unittest.TestCase):
                  "cumulative_fee_paid_quote": Decimal(0)}
             ]},
             close_type=CloseType.POSITION_HOLD,
-            connector_name=connector_name,
-            trading_pair=trading_pair,
         )
         return executor
 

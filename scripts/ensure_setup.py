@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Create the local keystore password and encrypted OKX API config once.
 
-``make start`` runs this before the bot. When ``conf/.password_verification``,
-``conf/connectors/okx_perpetual.yml`` and ``HBOT_PASSWORD`` in ``.compose.env``
-already exist, it does nothing. The password stays on this machine so later
-starts do not ask again.
+``make start`` and ``banot`` run this before starting the bot. When
+``conf/.password_verification``, ``conf/connectors/okx_perpetual.yml`` and
+``HBOT_PASSWORD`` in ``.compose.env`` already exist, it does nothing. The
+password stays on this machine so later starts do not ask again.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import getpass
 import json
 import os
 import re
-import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -25,8 +24,49 @@ PASSWORD_FILE = ROOT / "conf" / ".password_verification"
 CONNECTOR_FILE = ROOT / "conf" / "connectors" / "okx_perpetual.yml"
 KEYS_FILE = ROOT / "conf" / ".setup_keys.json"
 WRITE_SCRIPT = ROOT / "scripts" / "write_okx_keys.py"
-LEGACY_PROXY = "http://host.docker.internal:7897"
+LEGACY_DOCKER_PROXY = "http://host.docker.internal:7897"
+DEFAULT_LOCAL_PROXY = "http://127.0.0.1:7897"
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def normalize_proxy(proxy: str) -> str:
+    """Translate legacy Docker-only host.docker.internal proxy URLs for local execution."""
+    if not proxy:
+        return ""
+    return proxy.replace("://host.docker.internal", "://127.0.0.1")
+
+
+def proxy_env_vars(proxy: str) -> dict[str, str]:
+    """Expand OKX_HTTP_PROXY into the scheme proxy vars aiohttp/requests read."""
+    normalized = normalize_proxy(proxy)
+    if not normalized:
+        return {}
+    return {
+        "HTTP_PROXY": normalized,
+        "HTTPS_PROXY": normalized,
+        "WS_PROXY": normalized,
+        "WSS_PROXY": normalized,
+        "ALL_PROXY": normalized,
+        "NO_PROXY": "localhost,127.0.0.1",
+        "http_proxy": normalized,
+        "https_proxy": normalized,
+        "ws_proxy": normalized,
+        "wss_proxy": normalized,
+        "all_proxy": normalized,
+        "no_proxy": "localhost,127.0.0.1",
+    }
+
+
+def local_python(root: Path = ROOT) -> str:
+    """Resolve the local venv Python if present, otherwise the current interpreter."""
+    candidates = (
+        root / ".venv" / "bin" / "python",
+        root / ".venv" / "Scripts" / "python.exe",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return sys.executable
 
 
 def parse_env(text: str) -> dict[str, str]:
@@ -43,7 +83,7 @@ def parse_env(text: str) -> dict[str, str]:
 
 
 def render_env(env: dict[str, str]) -> str:
-    order = ["COMPOSE_PROFILES", "HBOT_PASSWORD", "OKX_HTTP_PROXY", "GATEWAY_PASSPHRASE"]
+    order = ["HBOT_PASSWORD", "OKX_HTTP_PROXY"]
     lines = []
     seen = set()
     for key in order + [key for key in env if key not in order]:
@@ -54,9 +94,11 @@ def render_env(env: dict[str, str]) -> str:
 
 
 def shell_exports(env: dict[str, str]) -> str:
+    merged = dict(env)
+    merged.update(proxy_env_vars(env.get("OKX_HTTP_PROXY", "")))
     lines = []
-    for key, value in env.items():
-        if not re.fullmatch(r"[A-Z0-9_]+", key):
+    for key, value in merged.items():
+        if not re.fullmatch(r"[A-Za-z0-9_]+", key):
             continue
         quoted = "'" + value.replace("'", "'\\''") + "'"
         lines.append(f"export {key}={quoted}")
@@ -103,8 +145,8 @@ def _prompt_password(confirm: bool) -> str:
 
 
 def _prompt_proxy() -> str:
-    print("容器访问 OKX 的 HTTP 代理，留空表示直连。")
-    print(f"中国大陆常用本地代理，例如 {LEGACY_PROXY}")
+    print("访问 OKX 的本地 HTTP 代理，留空表示直连。")
+    print(f"中国大陆常用本地代理，例如 {DEFAULT_LOCAL_PROXY}")
     return input("代理: ").strip()
 
 
@@ -121,7 +163,7 @@ def collect_missing(status: dict[str, bool], replace_keys: bool) -> dict[str, st
         collected["okx_perpetual_secret_key"] = _prompt_secret("OKX Secret Key")
         collected["okx_perpetual_passphrase"] = _prompt_secret("OKX Passphrase")
     if "OKX_HTTP_PROXY" not in load_compose_env() or replace_keys:
-        collected["proxy"] = _prompt_proxy()
+        collected["proxy"] = normalize_proxy(_prompt_proxy())
     return collected
 
 
@@ -133,29 +175,25 @@ def write_keys_file(payload: dict[str, str], path: Path = KEYS_FILE) -> None:
         json.dump(payload, handle)
 
 
-def _compose_up() -> None:
-    subprocess.run(
-        ["docker", "compose", "--env-file", str(COMPOSE_ENV), "up", "-d", "hummingbot"],
-        cwd=ROOT, check=True,
-    )
-
-
-def _docker_python(password: str, script: str) -> subprocess.CompletedProcess:
+def _local_python_exec(password: str, script: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, HBOT_PASSWORD=password, OKX_TRADER_ROOT=str(ROOT))
     return subprocess.run(
-        ["docker", "exec", "-i", "-e", f"HBOT_PASSWORD={password}", "hummingbot", "python", "-"],
-        input=script, text=True, cwd=ROOT,
+        [local_python(), "-"],
+        input=script,
+        text=True,
+        cwd=ROOT,
+        env=env,
     )
 
 
 def verify_password(password: str) -> None:
-    _compose_up()
     script = (
         "import os, sys\n"
         "from hummingbot.client.config.config_crypt import ETHKeyFileSecretManger, validate_password\n"
         "ok = validate_password(ETHKeyFileSecretManger(os.environ['HBOT_PASSWORD']))\n"
         "sys.exit(0 if ok else 1)\n"
     )
-    if _docker_python(password, script).returncode != 0:
+    if _local_python_exec(password, script).returncode != 0:
         raise SystemExit("密码不正确，未保存。")
 
 
@@ -166,20 +204,18 @@ def install_keys(password: str, keys: dict[str, str]) -> None:
         "okx_perpetual_passphrase": keys["okx_perpetual_passphrase"],
     })
     try:
-        _compose_up()
-        completed = _docker_python(password, WRITE_SCRIPT.read_text(encoding="utf-8"))
+        completed = _local_python_exec(password, WRITE_SCRIPT.read_text(encoding="utf-8"))
         if completed.returncode != 0:
-            raise SystemExit("写入 OKX API 失败。请确认 Docker 已启动，并且密码与已有密钥库一致。")
+            raise SystemExit("写入 OKX API 失败。请确认本地 Python 环境正常，并且密码与已有密钥库一致。")
     finally:
         KEYS_FILE.unlink(missing_ok=True)
 
 
 def ensure(replace_keys: bool = False) -> dict[str, str]:
     env = load_compose_env()
-    env.setdefault("COMPOSE_PROFILES", "")
     env_changed = False
-    if not env.get("GATEWAY_PASSPHRASE"):
-        env["GATEWAY_PASSPHRASE"] = secrets.token_urlsafe(24)
+    if env.get("OKX_HTTP_PROXY") == LEGACY_DOCKER_PROXY or "host.docker.internal" in env.get("OKX_HTTP_PROXY", ""):
+        env["OKX_HTTP_PROXY"] = normalize_proxy(env["OKX_HTTP_PROXY"])
         env_changed = True
     keystore_exists = PASSWORD_FILE.is_file()
     connector_exists = CONNECTOR_FILE.is_file()
@@ -208,8 +244,7 @@ def ensure(replace_keys: bool = False) -> dict[str, str]:
         print("本机配置已保存。后续启动不会再次询问密码和 OKX API。")
     else:
         if "OKX_HTTP_PROXY" not in env:
-            # Existing installs used the compose file's fixed local proxy.
-            env["OKX_HTTP_PROXY"] = LEGACY_PROXY
+            env["OKX_HTTP_PROXY"] = ""
             env_changed = True
         if env_changed:
             save_compose_env(env)

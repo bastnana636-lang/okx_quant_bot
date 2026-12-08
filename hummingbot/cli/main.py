@@ -28,11 +28,11 @@ from hummingbot.cli.commands import (
 from hummingbot.cli.output import SortedCommandsGroup
 
 app = typer.Typer(
-    name="hbot",
+    name="banot",
     cls=SortedCommandsGroup,
     no_args_is_help=True,
     add_completion=False,
-    help="Run, control, and monitor a Hummingbot bot (one bot per install).",
+    help="Run, control, and monitor banot (one bot per install).",
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 

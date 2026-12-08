@@ -4,7 +4,6 @@ from typing import Any, Dict, List, Optional
 from hummingbot.client.config.config_helpers import ClientConfigAdapter, get_connector_class
 from hummingbot.client.config.security import Security
 from hummingbot.client.settings import AllConnectorSettings
-from hummingbot.connector.exchange.paper_trade import create_paper_trade_market
 from hummingbot.connector.exchange_base import ExchangeBase
 from hummingbot.core.rate_oracle.rate_oracle import RateOracle
 
@@ -67,18 +66,7 @@ class ConnectorManager:
 
             # Handle paper trading
             if connector_name.endswith("paper_trade"):
-
-                base_connector = base_connector_name
-                connector = create_paper_trade_market(
-                    base_connector,
-                    trading_pairs
-                )
-
-                # Set paper trade balances if configured
-                paper_trade_account_balance = self.client_config_map.paper_trade.paper_trade_account_balance
-                if paper_trade_account_balance is not None:
-                    for asset, balance in paper_trade_account_balance.items():
-                        connector.set_balance(asset, balance)
+                raise NotImplementedError("Paper trade connectors are not supported in slim build.")
             else:
                 # Create live connector
                 keys = api_keys or Security.api_keys(connector_name)

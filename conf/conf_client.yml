@@ -18,7 +18,7 @@ logger_override_whitelist:
 - hummingbot.strategy.cross_exchange_market_making
 - conf
 
-log_file_path: /home/hummingbot/logs
+log_file_path: logs
 
 kill_switch_mode: {}
 
@@ -112,9 +112,9 @@ gateway:
 anonymized_metrics_mode:
   anonymized_metrics_interval_min: 15.0
 
-# A source for rate oracle, currently binance, coin_gecko, coin_cap, dexalot, evedex_perpetual, decibel_perpetual, kucoin, gate_io, backpack, coinbase_advanced_trade, hyperliquid, hyperliquid_perpetual, architect_perpetual, derive, mexc
+# A source for rate oracle
 rate_oracle_source:
-  name: gate_io
+  name: okx_perpetual
 
 # A universal token which to display tokens values in, e.g. USD,EUR,BTC
 global_token:

@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock
 from hummingbot.core.data_type.common import PriceType, TradeType
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.strategy_v2.controllers.controller_base import ControllerBase, ControllerConfigBase, ExecutorFilter
-from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, LimitChaserConfig
 from hummingbot.strategy_v2.executors.position_executor.data_types import TripleBarrierConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType
@@ -491,48 +490,14 @@ class TestControllerBase(IsolatedAsyncioWrapperTestCase):
 
     # Tests for Trading API functionality
 
-    def test_buy_market_order(self):
-        """Test creating a market buy order."""
-        # Mock market data provider
+    def test_buy_without_triple_barrier_raises_not_implemented(self):
         self.mock_market_data_provider.time.return_value = 1640995200000
-        self.mock_market_data_provider.get_price_by_type.return_value = Decimal("2000")
-        self.mock_market_data_provider.ready = True
-
-        executor_id = self.controller.buy(
-            connector_name="binance",
-            trading_pair="ETH-USDT",
-            amount=Decimal("0.1"),
-            execution_strategy=ExecutionStrategy.MARKET
-        )
-
-        self.assertIsNotNone(executor_id)
-        self.assertNotEqual(executor_id, "")
-
-        # Check that action was added to queue using put_nowait
-        self.mock_actions_queue.put_nowait.assert_called_once()
-        # Verify the action is a CreateExecutorAction
-        args = self.mock_actions_queue.put_nowait.call_args[0][0]
-        self.assertEqual(len(args), 1)  # One action in the list
-
-    def test_sell_limit_order(self):
-        """Test creating a limit sell order."""
-        # Mock market data provider
-        self.mock_market_data_provider.time.return_value = 1640995200000
-        self.mock_market_data_provider.ready = True
-
-        executor_id = self.controller.sell(
-            connector_name="binance",
-            trading_pair="ETH-USDT",
-            amount=Decimal("0.1"),
-            price=Decimal("2100"),
-            execution_strategy=ExecutionStrategy.LIMIT_MAKER
-        )
-
-        self.assertIsNotNone(executor_id)
-        self.assertNotEqual(executor_id, "")
-
-        # Check that action was added to queue using put_nowait
-        self.mock_actions_queue.put_nowait.assert_called_once()
+        with self.assertRaises(NotImplementedError):
+            self.controller.buy(
+                connector_name="okx_perpetual",
+                trading_pair="ETH-USDT",
+                amount=Decimal("0.1"),
+            )
 
     def test_buy_with_triple_barrier(self):
         """Test creating a buy order with triple barrier risk management."""
@@ -547,7 +512,7 @@ class TestControllerBase(IsolatedAsyncioWrapperTestCase):
         )
 
         executor_id = self.controller.buy(
-            connector_name="binance",
+            connector_name="okx_perpetual",
             trading_pair="ETH-USDT",
             amount=Decimal("0.1"),
             triple_barrier_config=triple_barrier
@@ -559,29 +524,27 @@ class TestControllerBase(IsolatedAsyncioWrapperTestCase):
         # Check that action was added to queue using put_nowait
         self.mock_actions_queue.put_nowait.assert_called_once()
 
-    def test_buy_with_limit_chaser(self):
-        """Test creating a buy order with limit chaser strategy."""
-        # Mock market data provider
+    def test_sell_with_triple_barrier(self):
+        """Test creating a sell order with triple barrier risk management."""
         self.mock_market_data_provider.time.return_value = 1640995200000
         self.mock_market_data_provider.ready = True
 
-        chaser_config = LimitChaserConfig(
-            distance=Decimal("0.001"),
-            refresh_threshold=Decimal("0.002")
+        triple_barrier = TripleBarrierConfig(
+            stop_loss=Decimal("0.02"),
+            take_profit=Decimal("0.03"),
+            time_limit=300
         )
 
-        executor_id = self.controller.buy(
-            connector_name="binance",
+        executor_id = self.controller.sell(
+            connector_name="okx_perpetual",
             trading_pair="ETH-USDT",
             amount=Decimal("0.1"),
-            execution_strategy=ExecutionStrategy.LIMIT_CHASER,
-            chaser_config=chaser_config
+            price=Decimal("2100"),
+            triple_barrier_config=triple_barrier
         )
 
         self.assertIsNotNone(executor_id)
         self.assertNotEqual(executor_id, "")
-
-        # Check that action was added to queue using put_nowait
         self.mock_actions_queue.put_nowait.assert_called_once()
 
     def test_cancel_order(self):

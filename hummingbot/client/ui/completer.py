@@ -26,7 +26,6 @@ from hummingbot.client.settings import (
 )
 from hummingbot.client.ui.parser import ThrowingArgumentParser
 from hummingbot.core.rate_oracle.rate_oracle import RATE_ORACLE_SOURCES
-from hummingbot.core.utils.gateway_config_utils import list_gateway_wallets
 from hummingbot.core.utils.trading_pair_fetcher import TradingPairFetcher
 from hummingbot.strategy.strategy_v2_base import StrategyV2ConfigBase
 
@@ -177,7 +176,7 @@ class HummingbotCompleter(Completer):
 
     @property
     def _gateway_wallet_address_completer(self):
-        return WordCompleter(list_gateway_wallets(self._list_gateway_wallets_parameters["wallets"], self._list_gateway_wallets_parameters["chain"]), ignore_case=True)
+        return WordCompleter([], ignore_case=True)
 
     @property
     def _option_completer(self):

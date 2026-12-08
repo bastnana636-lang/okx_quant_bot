@@ -10,7 +10,6 @@ from hummingbot.strategy_v2.controllers.market_making_controller_base import (
     MarketMakingControllerConfigBase,
 )
 from hummingbot.strategy_v2.executors.data_types import PositionSummary
-from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TrailingStop
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, ExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo
@@ -216,195 +215,37 @@ class TestMarketMakingControllerBase(IsolatedAsyncioWrapperTestCase):
         # 0.99 vs 1.0 = 0.01 difference, which is 1% (below 5% threshold)
         self.assertIsNone(result)
 
-    def test_check_position_rebalance_buy_needed(self):
-        # Test that buy order is created when base asset is insufficient
-        self.mock_controller_config.connector_name = "binance"  # Spot market
-        self.mock_controller_config.position_rebalance_threshold_pct = Decimal("0.05")  # 5% threshold
-        controller = MarketMakingControllerBase(
-            config=self.mock_controller_config,
-            market_data_provider=self.mock_market_data_provider,
-            actions_queue=self.mock_actions_queue
-        )
-        controller.processed_data = {"reference_price": Decimal("100")}
-        controller.executors_info = []  # No active executors
-        controller.positions_held = []  # No positions held
-
-        with patch('hummingbot.strategy_v2.controllers.market_making_controller_base.MarketMakingControllerConfigBase.get_required_base_amount', return_value=Decimal("10.0")):
-            with patch.object(self.mock_market_data_provider, 'time', return_value=1234567890):
-                result = controller.check_position_rebalance()
-
-        # Should create a buy order for 10.0 base asset
-        self.assertIsInstance(result, CreateExecutorAction)
-        self.assertEqual(result.controller_id, "test")
-        self.assertIsInstance(result.executor_config, OrderExecutorConfig)
-        self.assertEqual(result.executor_config.side, TradeType.BUY)
-        self.assertEqual(result.executor_config.amount, Decimal("10.0"))
-        self.assertEqual(result.executor_config.execution_strategy, ExecutionStrategy.MARKET)
-
-    def test_check_position_rebalance_sell_needed(self):
-        # Test that sell order is created when base asset is excessive
-        self.mock_controller_config.connector_name = "binance"  # Spot market
-        self.mock_controller_config.position_rebalance_threshold_pct = Decimal("0.05")  # 5% threshold
-        controller = MarketMakingControllerBase(
-            config=self.mock_controller_config,
-            market_data_provider=self.mock_market_data_provider,
-            actions_queue=self.mock_actions_queue
-        )
-        controller.processed_data = {"reference_price": Decimal("100")}
-        controller.executors_info = []  # No active executors
-
-        # Mock positions_held to have too much base asset
-        mock_position = MagicMock(spec=PositionSummary)
-        mock_position.connector_name = "binance"
-        mock_position.trading_pair = "ETH-USDT"
-        mock_position.side = TradeType.BUY
-        mock_position.amount = Decimal("15.0")  # More than required
-        controller.positions_held = [mock_position]
-
-        with patch('hummingbot.strategy_v2.controllers.market_making_controller_base.MarketMakingControllerConfigBase.get_required_base_amount', return_value=Decimal("10.0")):
-            with patch.object(self.mock_market_data_provider, 'time', return_value=1234567890):
-                result = controller.check_position_rebalance()
-
-        # Should create a sell order for 5.0 base asset (15.0 - 10.0)
-        self.assertIsInstance(result, CreateExecutorAction)
-        self.assertEqual(result.controller_id, "test")
-        self.assertIsInstance(result.executor_config, OrderExecutorConfig)
-        self.assertEqual(result.executor_config.side, TradeType.SELL)
-        self.assertEqual(result.executor_config.amount, Decimal("5.0"))
-        self.assertEqual(result.executor_config.execution_strategy, ExecutionStrategy.MARKET)
-
-    def test_get_current_base_position_buy_side(self):
-        # Test calculation of current base position for buy side
-        controller = MarketMakingControllerBase(
-            config=self.mock_controller_config,
-            market_data_provider=self.mock_market_data_provider,
-            actions_queue=self.mock_actions_queue
-        )
-
-        # Mock buy position
-        mock_position = MagicMock(spec=PositionSummary)
-        mock_position.connector_name = "binance_perpetual"
-        mock_position.trading_pair = "ETH-USDT"
-        mock_position.side = TradeType.BUY
-        mock_position.amount = Decimal("5.0")
-        controller.positions_held = [mock_position]
-
-        result = controller.get_current_base_position()
-        self.assertEqual(result, Decimal("5.0"))
-
-    def test_get_current_base_position_sell_side(self):
-        # Test calculation of current base position for sell side
-        controller = MarketMakingControllerBase(
-            config=self.mock_controller_config,
-            market_data_provider=self.mock_market_data_provider,
-            actions_queue=self.mock_actions_queue
-        )
-
-        # Mock sell position
-        mock_position = MagicMock(spec=PositionSummary)
-        mock_position.connector_name = "binance_perpetual"
-        mock_position.trading_pair = "ETH-USDT"
-        mock_position.side = TradeType.SELL
-        mock_position.amount = Decimal("3.0")
-        controller.positions_held = [mock_position]
-
-        result = controller.get_current_base_position()
-        self.assertEqual(result, Decimal("-3.0"))
-
-    def test_get_current_base_position_mixed(self):
-        # Test calculation with both buy and sell positions
-        controller = MarketMakingControllerBase(
-            config=self.mock_controller_config,
-            market_data_provider=self.mock_market_data_provider,
-            actions_queue=self.mock_actions_queue
-        )
-
-        # Mock multiple positions
-        mock_buy_position = MagicMock(spec=PositionSummary)
-        mock_buy_position.connector_name = "binance_perpetual"
-        mock_buy_position.trading_pair = "ETH-USDT"
-        mock_buy_position.side = TradeType.BUY
-        mock_buy_position.amount = Decimal("10.0")
-
-        mock_sell_position = MagicMock(spec=PositionSummary)
-        mock_sell_position.connector_name = "binance_perpetual"
-        mock_sell_position.trading_pair = "ETH-USDT"
-        mock_sell_position.side = TradeType.SELL
-        mock_sell_position.amount = Decimal("3.0")
-
-        # Include a position for different trading pair that should be ignored
-        mock_other_position = MagicMock(spec=PositionSummary)
-        mock_other_position.connector_name = "binance_perpetual"
-        mock_other_position.trading_pair = "BTC-USDT"
-        mock_other_position.side = TradeType.BUY
-        mock_other_position.amount = Decimal("1.0")
-
-        controller.positions_held = [mock_buy_position, mock_sell_position, mock_other_position]
-
-        result = controller.get_current_base_position()
-        self.assertEqual(result, Decimal("7.0"))  # 10.0 - 3.0
-
-    def test_get_current_base_position_no_positions(self):
-        # Test with no positions
-        controller = MarketMakingControllerBase(
-            config=self.mock_controller_config,
-            market_data_provider=self.mock_market_data_provider,
-            actions_queue=self.mock_actions_queue
-        )
-        controller.positions_held = []
-
-        result = controller.get_current_base_position()
-        self.assertEqual(result, Decimal("0"))
-
-    def test_create_position_rebalance_order(self):
-        # Test creation of position rebalance order
+    def test_create_position_rebalance_order_not_implemented(self):
         controller = MarketMakingControllerBase(
             config=self.mock_controller_config,
             market_data_provider=self.mock_market_data_provider,
             actions_queue=self.mock_actions_queue
         )
         controller.processed_data = {"reference_price": Decimal("150")}
-
-        with patch.object(self.mock_market_data_provider, 'time', return_value=1234567890):
-            result = controller.create_position_rebalance_order(TradeType.BUY, Decimal("2.5"))
-
-        self.assertIsInstance(result, CreateExecutorAction)
-        self.assertEqual(result.controller_id, "test")
-        self.assertIsInstance(result.executor_config, OrderExecutorConfig)
-        self.assertEqual(result.executor_config.timestamp, 1234567890)
-        self.assertEqual(result.executor_config.connector_name, "binance_perpetual")
-        self.assertEqual(result.executor_config.trading_pair, "ETH-USDT")
-        self.assertEqual(result.executor_config.execution_strategy, ExecutionStrategy.MARKET)
-        self.assertEqual(result.executor_config.side, TradeType.BUY)
-        self.assertEqual(result.executor_config.amount, Decimal("2.5"))
-        self.assertEqual(result.executor_config.price, Decimal("150"))  # Will be ignored for market orders
-        self.assertEqual(result.executor_config.level_id, "position_rebalance")
+        with self.assertRaises(NotImplementedError):
+            controller.create_position_rebalance_order(TradeType.BUY, Decimal("2.5"))
 
     def test_create_actions_proposal_with_position_rebalance(self):
-        # Test that position rebalance action is added to create actions
-        self.mock_controller_config.connector_name = "binance"  # Spot market
+        self.mock_controller_config.connector_name = "okx_perpetual"
         controller = MarketMakingControllerBase(
             config=self.mock_controller_config,
             market_data_provider=self.mock_market_data_provider,
             actions_queue=self.mock_actions_queue
         )
         controller.processed_data = {"reference_price": Decimal("100"), "spread_multiplier": Decimal("1")}
-        controller.executors_info = []  # No active executors
-        controller.positions_held = []  # No positions
+        controller.executors_info = []
+        controller.positions_held = []
 
-        # Mock the methods
         mock_rebalance_action = CreateExecutorAction(
             controller_id="test",
-            executor_config=OrderExecutorConfig(
+            executor_config=PositionExecutorConfig(
                 timestamp=1234,
-                connector_name="binance",
+                connector_name="okx_perpetual",
                 trading_pair="ETH-USDT",
-                execution_strategy=ExecutionStrategy.MARKET,
                 side=TradeType.BUY,
                 amount=Decimal("1.0"),
-                price=Decimal("100"),
-                level_id="position_rebalance",
-                controller_id="test"
+                entry_price=Decimal("100"),
+                controller_id="test",
             )
         )
 
@@ -414,7 +255,6 @@ class TestMarketMakingControllerBase(IsolatedAsyncioWrapperTestCase):
                     with patch.object(controller, 'get_executor_config', return_value=None):
                         actions = controller.create_actions_proposal()
 
-        # Should include the rebalance action
         self.assertEqual(len(actions), 1)
         self.assertEqual(actions[0], mock_rebalance_action)
 

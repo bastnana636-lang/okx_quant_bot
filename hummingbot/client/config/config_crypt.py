@@ -1,27 +1,82 @@
 import binascii
+import hashlib
+import hmac
 import json
+import os
 from abc import ABC, abstractmethod
 
-from eth_account import Account
-from eth_keyfile.keyfile import (
-    DKLEN,
-    SCRYPT_P,
-    SCRYPT_R,
-    Random,
-    _pbkdf2_hash,
-    _scrypt_hash,
-    big_endian_to_int,
-    encode_hex_no_prefix,
-    encrypt_aes_ctr,
-    get_default_work_factor_for_kdf,
-    keccak,
-)
+from Crypto.Hash import keccak
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from pydantic import SecretStr
 
 from hummingbot.client.settings import CONF_DIR_PATH
 
 PASSWORD_VERIFICATION_WORD = "HummingBot"
 PASSWORD_VERIFICATION_PATH = CONF_DIR_PATH / ".password_verification"
+
+DKLEN = 32
+PBKDF2_DEFAULT_WORK_FACTOR = 1000000
+SCRYPT_DEFAULT_WORK_FACTOR = 262144
+SCRYPT_R = 8
+SCRYPT_P = 1
+
+
+def _keccak256(data: bytes) -> bytes:
+    return keccak.new(digest_bits=256, data=data).digest()
+
+
+def _derive_key(password_bytes: bytes, kdf: str, kdfparams: dict) -> bytes:
+    salt = binascii.unhexlify(kdfparams["salt"])
+    dklen = int(kdfparams.get("dklen", DKLEN))
+    if kdf == "pbkdf2":
+        prf = kdfparams.get("prf", "hmac-sha256")
+        if prf != "hmac-sha256":
+            raise NotImplementedError(f"PBKDF2 PRF not implemented: {prf}")
+        return hashlib.pbkdf2_hmac("sha256", password_bytes, salt, int(kdfparams["c"]), dklen=dklen)
+    if kdf == "scrypt":
+        return hashlib.scrypt(
+            password_bytes,
+            salt=salt,
+            n=int(kdfparams["n"]),
+            r=int(kdfparams["r"]),
+            p=int(kdfparams["p"]),
+            maxmem=1024 * 1024 * 1024,
+            dklen=dklen,
+        )
+    raise NotImplementedError(f"KDF not implemented: {kdf}")
+
+
+def _aes_ctr_transform(key: bytes, iv_bytes: bytes, data: bytes) -> bytes:
+    if len(iv_bytes) < 16:
+        iv_bytes = iv_bytes.rjust(16, b"\x00")
+    cipher = Cipher(algorithms.AES(key), modes.CTR(iv_bytes))
+    encryptor = cipher.encryptor()
+    return encryptor.update(data) + encryptor.finalize()
+
+
+def _decrypt_v3_keyfile_json(keyfile_json: dict, password_bytes: bytes) -> bytes:
+    crypto = keyfile_json.get("crypto") or keyfile_json.get("Crypto")
+    if crypto is None:
+        raise ValueError("Invalid keyfile JSON: missing crypto section")
+    cipher_name = crypto.get("cipher")
+    if cipher_name != "aes-128-ctr":
+        raise NotImplementedError(f"Cipher not implemented: {cipher_name}")
+
+    kdf = crypto["kdf"]
+    kdfparams = crypto["kdfparams"]
+    derived_key = _derive_key(password_bytes, kdf, kdfparams)
+
+    ciphertext = binascii.unhexlify(crypto["ciphertext"])
+    expected_mac = binascii.unhexlify(crypto["mac"])
+    actual_mac = _keccak256(derived_key[16:32] + ciphertext)
+    if not hmac.compare_digest(actual_mac, expected_mac):
+        raise ValueError("MAC mismatch")
+
+    iv_hex = crypto["cipherparams"]["iv"]
+    if len(iv_hex) % 2:
+        iv_hex = "0" + iv_hex
+    iv_bytes = binascii.unhexlify(iv_hex)
+    return _aes_ctr_transform(derived_key[:16], iv_bytes, ciphertext)
 
 
 class BaseSecretsManager(ABC):
@@ -55,9 +110,10 @@ class ETHKeyFileSecretManger(BaseSecretsManager):
     def decrypt_secret_value(self, attr: str, value: str) -> str:
         if self._password is None:
             raise ValueError(f"Could not decrypt secret attribute {attr} because no password was provided.")
-        value = binascii.unhexlify(value)
-        decrypted_value = Account.decrypt(value.decode(), self._password).decode()
-        return decrypted_value
+        raw_bytes = binascii.unhexlify(value)
+        keyfile_json = json.loads(raw_bytes.decode())
+        decrypted_bytes = _decrypt_v3_keyfile_json(keyfile_json, self._password.encode())
+        return decrypted_bytes.decode()
 
 
 def store_password_verification(secrets_manager: BaseSecretsManager):
@@ -81,63 +137,48 @@ def validate_password(secrets_manager: BaseSecretsManager) -> bool:
 
 def _create_v3_keyfile_json(message_to_encrypt, password, kdf="pbkdf2", work_factor=None):
     """
-    Encrypt message by a given password.
-    Most of this code is copied from eth_key_file.key_file, removed address and is from json result.
+    Encrypt message by a given password in Ethereum V3 keyfile JSON format.
     """
-    salt = Random.get_random_bytes(16)
+    salt = os.urandom(16)
 
     if work_factor is None:
-        work_factor = get_default_work_factor_for_kdf(kdf)
+        work_factor = PBKDF2_DEFAULT_WORK_FACTOR if kdf == "pbkdf2" else SCRYPT_DEFAULT_WORK_FACTOR
 
-    if kdf == 'pbkdf2':
-        derived_key = _pbkdf2_hash(
-            password,
-            hash_name='sha256',
-            salt=salt,
-            iterations=work_factor,
-            dklen=DKLEN,
-        )
+    if kdf == "pbkdf2":
         kdfparams = {
-            'c': work_factor,
-            'dklen': DKLEN,
-            'prf': 'hmac-sha256',
-            'salt': encode_hex_no_prefix(salt),
+            "c": work_factor,
+            "dklen": DKLEN,
+            "prf": "hmac-sha256",
+            "salt": binascii.hexlify(salt).decode(),
         }
-    elif kdf == 'scrypt':
-        derived_key = _scrypt_hash(
-            password,
-            salt=salt,
-            buflen=DKLEN,
-            r=SCRYPT_R,
-            p=SCRYPT_P,
-            n=work_factor,
-        )
+    elif kdf == "scrypt":
         kdfparams = {
-            'dklen': DKLEN,
-            'n': work_factor,
-            'r': SCRYPT_R,
-            'p': SCRYPT_P,
-            'salt': encode_hex_no_prefix(salt),
+            "dklen": DKLEN,
+            "n": work_factor,
+            "r": SCRYPT_R,
+            "p": SCRYPT_P,
+            "salt": binascii.hexlify(salt).decode(),
         }
     else:
         raise NotImplementedError("KDF not implemented: {0}".format(kdf))
 
-    iv = big_endian_to_int(Random.get_random_bytes(16))
+    derived_key = _derive_key(password, kdf, kdfparams)
+    iv_bytes = os.urandom(16)
     encrypt_key = derived_key[:16]
-    ciphertext = encrypt_aes_ctr(message_to_encrypt, encrypt_key, iv)
-    mac = keccak(derived_key[16:32] + ciphertext)
+    ciphertext = _aes_ctr_transform(encrypt_key, iv_bytes, message_to_encrypt)
+    mac = _keccak256(derived_key[16:32] + ciphertext)
 
     return {
-        'crypto': {
-            'cipher': 'aes-128-ctr',
-            'cipherparams': {
-                'iv': encode_hex_no_prefix(iv.to_bytes((iv.bit_length() + 7) // 8 or 1, "big")),
+        "crypto": {
+            "cipher": "aes-128-ctr",
+            "cipherparams": {
+                "iv": binascii.hexlify(iv_bytes).decode(),
             },
-            'ciphertext': encode_hex_no_prefix(ciphertext),
-            'kdf': kdf,
-            'kdfparams': kdfparams,
-            'mac': encode_hex_no_prefix(mac),
+            "ciphertext": binascii.hexlify(ciphertext).decode(),
+            "kdf": kdf,
+            "kdfparams": kdfparams,
+            "mac": binascii.hexlify(mac).decode(),
         },
-        'version': 3,
-        'alias': '',  # Add this line to include the 'alias' field with an empty string value
+        "version": 3,
+        "alias": "",
     }

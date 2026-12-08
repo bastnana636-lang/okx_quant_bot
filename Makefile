@@ -1,67 +1,57 @@
 .ONESHELL:
-.PHONY: test run run_coverage report_coverage development-diff-cover uninstall build install setup deploy down link-cli start stop status logs wait-ready
+.PHONY: test run run_coverage report_coverage development-diff-cover uninstall build-ext install link-cli start stop status logs wait-ready
 
-DYDX ?= 0
-ENV_FILE := setup/environment.yml
-ifeq ($(DYDX),1)
-  ENV_FILE := setup/environment_dydx.yml
-endif
+VENV_DIR := .venv
+VENV_PY := $(VENV_DIR)/bin/python
+PYTHON := $(shell if [ -x "$(VENV_PY)" ]; then echo "$(VENV_PY)"; else command -v python3; fi)
+
+CONFIG ?= conf_okx_multi.yml
+READY_TIMEOUT ?= 120
 
 test:
-	coverage run -m pytest \
- 	--ignore="test/mock" \
- 	--ignore="test/hummingbot/connector/exchange/ndax/" \
- 	--ignore="test/hummingbot/connector/derivative/dydx_v4_perpetual/" \
- 	--ignore="test/connector/utilities/oms_connector/" \
- 	--ignore="test/hummingbot/strategy/amm_arb/" \
- 	--ignore="test/hummingbot/strategy/cross_exchange_market_making/" \
+	$(PYTHON) -m coverage run -m pytest \
+		test/strategy_unit/ \
+		test/hummingbot/connector/derivative/okx_perpetual/ \
+		test/hummingbot/data_feed/candles_feed/okx_perpetual_candles/ \
+		test/hummingbot/data_feed/candles_feed/test_candles_base.py \
+		test/hummingbot/data_feed/candles_feed/test_candles_factory.py \
+		test/hummingbot/strategy/test_strategy_v2_base.py \
+		test/hummingbot/strategy_v2/executors/position_executor/ \
+		test/hummingbot/strategy_v2/executors/test_executor_base.py \
+		test/hummingbot/strategy_v2/executors/test_executor_orchestrator.py \
+		test/hummingbot/strategy_v2/controllers/ \
+		test/hummingbot/cli/
 
 run_coverage: test
-	coverage report
-	coverage html
+	$(PYTHON) -m coverage report
+	$(PYTHON) -m coverage html
 
 report_coverage:
-	coverage report
-	coverage html
+	$(PYTHON) -m coverage report
+	$(PYTHON) -m coverage html
 
 development-diff-cover:
-	coverage xml
+	$(PYTHON) -m coverage xml
 	diff-cover --compare-branch=origin/development coverage.xml
 
-build:
-	git clean -xdf && make clean && docker build -t hummingbot/hummingbot${TAG} -f Dockerfile .
-
-
 uninstall:
-	conda env remove -n hummingbot -y
+	rm -rf $(VENV_DIR) build
+
+build-ext:
+	$(PYTHON) setup.py build_ext --inplace
 
 install:
-	@if ! command -v conda >/dev/null 2>&1; then \
-		echo "Error: Conda is not found in PATH. Please install Conda or add it to your PATH."; \
-		exit 1; \
-	fi
 	@mkdir -p logs
-	@echo "Using env file: $(ENV_FILE)"
-	@if conda env list | awk '{print $$1}' | grep -qx hummingbot; then \
-		conda env update -n hummingbot -f "$(ENV_FILE)"; \
+	@if command -v uv >/dev/null 2>&1; then \
+		uv venv $(VENV_DIR) --python 3.12; \
+		uv pip install --python $(VENV_PY) -r setup/requirements.txt; \
 	else \
-		conda env create -n hummingbot -f "$(ENV_FILE)"; \
+		python3 -m venv $(VENV_DIR); \
+		$(VENV_PY) -m pip install --upgrade pip; \
+		$(VENV_PY) -m pip install -r setup/requirements.txt; \
 	fi
-	@if [ "$$(uname)" = "Darwin" ]; then \
-		conda install -n hummingbot -y appnope; \
-	fi
-	@conda run -n hummingbot conda develop .
-	@conda run -n hummingbot python -m pip install --no-deps -r setup/pip_packages.txt > logs/pip_install.log 2>&1
-	@conda run -n hummingbot pre-commit install
-	@if [ "$$(uname)" = "Linux" ] && command -v dpkg >/dev/null 2>&1; then \
-		if ! dpkg -s build-essential >/dev/null 2>&1; then \
-			echo "build-essential not found, installing..."; \
-			sudo apt-get update && sudo apt-get upgrade -y && sudo apt-get install -y build-essential; \
-		fi; \
-	fi
-	@conda run -n hummingbot --no-capture-output python setup.py build_ext --inplace
-	@conda run -n hummingbot bash -c 'ln -sf "$(CURDIR)/bin/hbot" "$$CONDA_PREFIX/bin/hbot"'
-	@echo "Done. Run: conda activate hummingbot && hbot --help"
+	@$(VENV_PY) setup.py build_ext --inplace
+	@echo "Done. Run: $(VENV_PY) -m hummingbot.cli.main --help  (or make link-cli && banot --help)"
 
 link-cli:
 	@src="$(CURDIR)/bin/hbot-host"; dir="$${HBOT_BIN:-}"; \
@@ -75,47 +65,25 @@ link-cli:
 		echo "Set HBOT_BIN to a writable dir on your PATH and retry, e.g.  make link-cli HBOT_BIN=\$$HOME/.local/bin"; \
 		exit 1; \
 	fi; \
-	mkdir -p "$$dir"; ln -sf "$$src" "$$dir/hbot"; \
-	echo "Linked $$dir/hbot -> bin/hbot-host"; \
-	case ":$$PATH:" in *":$$dir:"*) ;; *) echo "NOTE: add $$dir to your PATH to run 'hbot'." ;; esac; \
-	echo "Now 'hbot <command>' dispatches to your source env or the docker container."
+	mkdir -p "$$dir"; ln -sf "$$src" "$$dir/banot"; ln -sf "$$src" "$$dir/hbot"; \
+	echo "Linked $$dir/banot and $$dir/hbot -> bin/hbot-host"; \
+	case ":$$PATH:" in *":$$dir:"*) ;; *) echo "NOTE: add $$dir to your PATH to run 'banot'." ;; esac
 
 run:
-	conda run -n hummingbot --no-capture-output ./bin/hummingbot_quickstart.py $(ARGS)
-
-setup:
-	@read -r -p "Include Gateway? [y/N] " ans; \
-	if [ "$$ans" = "y" ] || [ "$$ans" = "Y" ]; then \
-		echo "COMPOSE_PROFILES=gateway" > .compose.env; \
-		echo "Gateway will be included."; \
-	else \
-		echo "COMPOSE_PROFILES=" > .compose.env; \
-		echo "Gateway will NOT be included."; \
-	fi
-
-deploy:
-	@if [ -f ./.compose.env ]; then set -a; . ./.compose.env; set +a; fi; \
-	docker compose up -d
-
-down:
-	docker compose --profile gateway down
-
-CONFIG ?= conf_okx_multi.yml
-READY_TIMEOUT ?= 120
+	$(PYTHON) ./bin/hummingbot_quickstart.py $(ARGS)
 
 start:
 	@set -eu; \
 	if [ "$${SKIP_SETUP:-}" != 1 ]; then \
-		python3 scripts/ensure_setup.py; \
-		eval "$$(python3 scripts/ensure_setup.py --shell-exports)"; \
+		$(PYTHON) scripts/ensure_setup.py; \
+		eval "$$($(PYTHON) scripts/ensure_setup.py --shell-exports)"; \
 	fi; \
-	docker compose --env-file .compose.env up -d hummingbot; \
-	docker exec hummingbot python -m scripts.validate_mean_reversion --config "$(CONFIG)"; \
-	docker exec -e HBOT_PASSWORD="$$HBOT_PASSWORD" hummingbot hbot start "$(CONFIG)" --v2-script --replace; \
+	$(PYTHON) -m scripts.validate_mean_reversion --config "$(CONFIG)"; \
+	$(PYTHON) -m hummingbot.cli.main start "$(CONFIG)" --v2-script --replace; \
 	$(MAKE) wait-ready CONFIG="$(CONFIG)" READY_TIMEOUT="$(READY_TIMEOUT)"
 
 wait-ready:
-	@docker exec -i hummingbot python - --config "$(CONFIG)" --timeout "$(READY_TIMEOUT)" < scripts/wait_for_bot_ready.py
+	@$(PYTHON) -m scripts.wait_for_bot_ready --config "$(CONFIG)" --timeout "$(READY_TIMEOUT)"
 
 stop:
 	@sh scripts/hbot_control.sh stop
@@ -124,4 +92,4 @@ status:
 	@sh scripts/hbot_control.sh status
 
 logs:
-	docker exec -it hummingbot hbot logs -f
+	$(PYTHON) -m hummingbot.cli.main logs -f

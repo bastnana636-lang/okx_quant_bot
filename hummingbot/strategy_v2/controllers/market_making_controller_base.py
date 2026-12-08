@@ -9,7 +9,6 @@ from hummingbot.core.data_type.common import MarketDict, OrderType, PositionMode
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.strategy_v2.controllers.controller_base import ControllerBase, ControllerConfigBase
 from hummingbot.strategy_v2.executors.data_types import ConnectorPair
-from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
 from hummingbot.strategy_v2.executors.position_executor.data_types import TrailingStop, TripleBarrierConfig
 from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, ExecutorAction, StopExecutorAction
 from hummingbot.strategy_v2.models.executors import CloseType
@@ -506,7 +505,7 @@ class MarketMakingControllerBase(ControllerBase):
         trade_type = self.get_trade_type_from_level_id(level_id)
         spreads, _ = self.config.get_spreads_and_amounts_in_quote(trade_type)
         reference_price = Decimal(self.processed_data["reference_price"])
-        spread_in_pct = Decimal(spreads[int(level)]) * Decimal(self.processed_data["spread_multiplier"])
+        spread_in_pct = Decimal(str(spreads[int(level)])) * Decimal(self.processed_data["spread_multiplier"])
         side_multiplier = Decimal("-1") if trade_type == TradeType.BUY else Decimal("1")
         order_price = reference_price * (1 + side_multiplier * spread_in_pct)
         amount_quote = self._get_level_amount_quote(level_id)
@@ -624,24 +623,5 @@ class MarketMakingControllerBase(ControllerBase):
         return total_base_amount
 
     def create_position_rebalance_order(self, side: TradeType, amount: Decimal) -> CreateExecutorAction:
-        """
-        Create an OrderExecutor to rebalance position.
-        """
-        reference_price = self.processed_data["reference_price"]
-
-        # Use market price for quick execution
-        order_config = OrderExecutorConfig(
-            timestamp=self.market_data_provider.time(),
-            connector_name=self.config.connector_name,
-            trading_pair=self.config.trading_pair,
-            execution_strategy=ExecutionStrategy.MARKET,
-            side=side,
-            amount=amount,
-            price=reference_price,  # Will be ignored for market orders
-            level_id="position_rebalance",
-        )
-
-        return CreateExecutorAction(
-            controller_id=self.config.id,
-            executor_config=order_config
-        )
+        """Spot position rebalance via OrderExecutor is not included in slim build."""
+        raise NotImplementedError("OrderExecutor is not included in slim build.")

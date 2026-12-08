@@ -31,7 +31,6 @@ from hummingbot.exceptions import ArgumentParserError
 from hummingbot.logger import HummingbotLogger
 from hummingbot.logger.application_warning import ApplicationWarning
 from hummingbot.model.trade_fill import TradeFill
-from hummingbot.remote_iface.mqtt import MQTTGateway
 
 s_logger = None
 
@@ -73,8 +72,8 @@ class HummingbotApplication(*commands):
         self.placeholder_mode = False
         self._app_warnings: Deque[ApplicationWarning] = deque()
 
-        # MQTT management
-        self._mqtt: Optional[MQTTGateway] = None
+        # MQTT management (disabled in slim build)
+        self._mqtt = None
 
         # Script configuration support
         self.script_config: Optional[str] = None
@@ -87,10 +86,6 @@ class HummingbotApplication(*commands):
             # In headless mode, we don't initialize UI components
             self.app = None
             self.parser = None
-
-        # MQTT Bridge (always available in both modes)
-        if self.client_config_map.mqtt_bridge.mqtt_autostart:
-            self.mqtt_start()
 
     def _init_ui_components(self):
         """Initialize UI components (CLI, parser, etc.) for non-headless mode."""
@@ -114,7 +109,7 @@ class HummingbotApplication(*commands):
 
     @property
     def gateway_config_keys(self) -> List[str]:
-        return self.trading_core.gateway_monitor.gateway_config_keys
+        return []
 
     @property
     def strategy_file_name(self) -> str:
@@ -211,33 +206,14 @@ class HummingbotApplication(*commands):
     async def run(self):
         """Run the application - either UI mode or headless mode."""
         if self.headless_mode:
-            # Start MQTT market events forwarding if MQTT is available
-            if self._mqtt is not None:
-                self._mqtt.start_market_events_fw()
             await self.run_headless()
         else:
             await self.app.run()
 
     async def run_headless(self):
-        """Run in headless mode - just keep alive for MQTT/strategy execution."""
+        """Run in headless mode - just keep alive for strategy execution."""
         try:
             self.logger().info("Starting Hummingbot in headless mode...")
-
-            # Validate MQTT is enabled for headless mode
-            if not self.client_config_map.mqtt_bridge.mqtt_autostart:
-                error_msg = (
-                    "ERROR: MQTT must be enabled for headless mode!\n"
-                    "Without MQTT, there would be no way to control the bot.\n"
-                    "Please enable MQTT by setting 'mqtt_autostart: true' in your config file.\n"
-                    "You can also start it manually with 'mqtt start' before switching to headless mode."
-                )
-                self.logger().error(error_msg)
-                raise RuntimeError("MQTT is required for headless mode")
-
-            self.logger().info("MQTT enabled - waiting for MQTT commands...")
-            self.logger().info("Bot is ready to receive commands via MQTT")
-
-            # Keep running until shutdown
             while True:
                 await asyncio.sleep(1)
 

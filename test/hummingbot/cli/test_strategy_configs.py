@@ -118,27 +118,43 @@ class StrategyConfigHelpersTest(unittest.TestCase):
         self.assertEqual(data["exchange"], "gate_io")
 
     def test_template_legacy_handles_raising_required_property(self):
-        # pure_market_making's `required` evaluates a required_if lambda that touches still-unset
-        # values and raises on access; template_legacy_data must tolerate that, not crash.
         from hummingbot.cli.strategy_configs import template_legacy_data
-        from hummingbot.client.config.config_helpers import get_strategy_config_map
 
-        config_map = get_strategy_config_map("pure_market_making")
+        class RaisingConfigVar:
+            def __init__(self, key, default, raises=False):
+                self.key = key
+                self.default = default
+                self._raises = raises
+
+            @property
+            def required(self):
+                if self._raises:
+                    raise KeyError("missing dependent field")
+                return False
+
+        config_map = {
+            "strategy": RaisingConfigVar("strategy", "custom_legacy", raises=False),
+            "exchange": RaisingConfigVar("exchange", None, raises=True),
+        }
         data, required = template_legacy_data(config_map)
-        self.assertEqual(data["strategy"], "pure_market_making")
-        self.assertIn("exchange", required)
+        self.assertEqual(data["strategy"], "custom_legacy")
+        self.assertEqual(required, [])
 
     def test_available_sources(self):
         from hummingbot.cli.strategy_configs import available_sources
         self.assertIn("pmm_simple", available_sources("controller"))
-        self.assertIn("simple_pmm.py", available_sources("v2-script"))
-        self.assertIn("pure_market_making", available_sources("v1-strategy"))
+        self.assertIn("v2_with_controllers.py", available_sources("v2-script"))
+        self.assertEqual(available_sources("v1-strategy"), [])
 
     def test_describe_strategy_controller(self):
         from hummingbot.cli.strategy_configs import describe_strategy
-        data, required, updatable = describe_strategy("controller", "pmm_simple")
+        with TemporaryDirectory() as d:
+            controllers_dir = Path(d) / "controllers" / "market_making"
+            controllers_dir.mkdir(parents=True)
+            (controllers_dir / "pmm_simple.py").write_text("# marker\n")
+            data, required, updatable = describe_strategy("controller", "pmm_simple")
         self.assertEqual(data["controller_name"], "pmm_simple")
-        self.assertIn("total_amount_quote", updatable)
+        self.assertIn("manual_kill_switch", updatable)
         self.assertNotIn("id", required)  # filled with a generated id, not prompted
         # A controller needs a STABLE, persisted id: blank ids make StrategyV2Base regenerate one each
         # start and spawn a duplicate controller every live-reload cycle. Create must fill it.
@@ -320,8 +336,8 @@ class SourceCatalogTest(unittest.TestCase):
 
 class DescribeStrategyTest(unittest.TestCase):
     def test_v2_script_uses_script_config_class(self):
-        data, required, updatable = sc.describe_strategy("v2-script", "simple_pmm")
-        self.assertEqual(data["script_file_name"], "simple_pmm.py")
+        data, required, updatable = sc.describe_strategy("v2-script", "v2_with_controllers")
+        self.assertEqual(data["script_file_name"], "v2_with_controllers.py")
         self.assertEqual(updatable, set())
 
     def test_v1_pydantic_config_class(self):
@@ -374,9 +390,9 @@ class ResolverErrorsTest(unittest.TestCase):
             sc.resolve_controller_class_by_name("definitely_not_a_controller_xyz")
 
     def test_resolve_script_config_class_finds_class(self):
-        cls = sc.resolve_script_config_class("simple_pmm.py")
-        self.assertEqual(cls.__name__, "SimplePMMConfig")
-        self.assertIs(sc.resolve_script_config_class("simple_pmm"), cls)  # .py optional
+        cls = sc.resolve_script_config_class("v2_with_controllers.py")
+        self.assertEqual(cls.__name__, "V2WithControllersConfig")
+        self.assertIs(sc.resolve_script_config_class("v2_with_controllers"), cls)  # .py optional
 
     def test_resolve_script_config_class_none_found_raises(self):
         fake_importlib = SimpleNamespace(import_module=lambda name: SimpleNamespace())
