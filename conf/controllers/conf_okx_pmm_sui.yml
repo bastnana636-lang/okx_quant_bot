@@ -88,7 +88,7 @@ idio_risk_frac: 0.0075
 counter_macro_long_scale: 0.50
 counter_macro_short_scale: 1.0
 max_rvol_1h: 1.60
-rvol_climax_scale: 0.40
+rvol_climax_scale: 0.0
 idio_trigger_mode: breakout
 idio_breakout_bars: 144
 idio_max_positions: 2
@@ -98,3 +98,13 @@ core_trend_leverage: 3
 core_trend_max_pos: 2
 core_trend_atr_mult: 3.0
 core_trend_time_limit: 1209600
+eu_session_scale: 0.50
+vr_low_thresh: 0.80
+vr_low_scale: 0.50
+b3_handoff_same_dir: true
+enable_xsec_mom: true
+xsec_top_k: 2
+xsec_rebal_hours: 48
+xsec_leg_margin_ratio: 0.04
+xsec_leverage: 1.5
+xsec_sl_pct: 0.35

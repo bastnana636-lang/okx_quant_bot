@@ -57,6 +57,9 @@ class PMMSimpleController(ControllerBase):
         self._chop_snapshot = None
         self._chop_funding_snapshot = None
         self._core_snapshot = None
+        self._xsec_signal = 0
+        self._xsec_ir = 0.0
+        self._xsec_bucket = 0
         self._funding_hist_cache = None
         self._last_entry_candle = None
         self._cooldown_until = 0.0
@@ -67,6 +70,7 @@ class PMMSimpleController(ControllerBase):
     def get_candles_config(self):
         if self.config.signal_mode == "human_swing":
             min_5m = max(310, int(self.config.chop_mr_window) + 2) if self.config.chop_mr_enabled else 310
+            max_4h = 210 if float(getattr(self.config, "vr_low_thresh", Decimal("0"))) > 0.0 else 72
             configs = [
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
                               interval="5m", max_records=min_5m),
@@ -75,14 +79,14 @@ class PMMSimpleController(ControllerBase):
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
                               interval="1h", max_records=180),
                 CandlesConfig(connector=self.config.connector_name, trading_pair=self.config.trading_pair,
-                              interval="4h", max_records=72),
+                              interval="4h", max_records=max_4h),
             ]
             if (self.config.require_btc_4h or self.config.chop_mr_enabled or self.config.chop_funding_enabled) and self.config.trading_pair != "BTC-USDT":
                 configs.extend([
                     CandlesConfig(connector=self.config.connector_name, trading_pair="BTC-USDT",
                                   interval="1h", max_records=180),
                     CandlesConfig(connector=self.config.connector_name, trading_pair="BTC-USDT",
-                                  interval="4h", max_records=72),
+                                  interval="4h", max_records=max_4h),
                 ])
             if (
                 self.config.counter_macro_long_scale < Decimal("1")
@@ -331,12 +335,16 @@ class PMMSimpleController(ControllerBase):
         self._chop_snapshot = None
         self._chop_funding_snapshot = None
         self._core_snapshot = None
+        self._xsec_signal = 0
+        self._xsec_ir = 0.0
+        self._xsec_bucket = 0
         self.processed_data = {
             "strategy": self.config.signal_mode,
             "signal": 0,
             "chop_mr_signal": 0,
             "chop_funding_signal": 0,
             "core_trend_signal": 0,
+            "xsec_mom_signal": 0,
             "reason": "waiting_for_data",
         }
         try:
@@ -356,16 +364,17 @@ class PMMSimpleController(ControllerBase):
 
                 now = self.market_data_provider.time()
                 min_5m = max(310, int(self.config.chop_mr_window) + 2) if self.config.chop_mr_enabled else 310
+                max_4h = 210 if float(getattr(self.config, "vr_low_thresh", Decimal("0"))) > 0.0 else 72
                 c5 = self._get_candle_source(self.config.trading_pair, "5m", min_5m)
                 c15 = self._get_candle_source(self.config.trading_pair, "15m", max(self.config.atr_length + 10, 32))
                 c1h = self._get_candle_source(self.config.trading_pair, "1h", 40)
-                c4h = self._get_candle_source(self.config.trading_pair, "4h", 72)
+                c4h = self._get_candle_source(self.config.trading_pair, "4h", max_4h)
                 shared_btc_4h, shared_breadth = self._get_shared_human_swing_regime(now)
                 self._update_shared_open_risk_meta(mid)
                 btc4h = None
                 if (shared_btc_4h is None and self.config.require_btc_4h) or self.config.chop_mr_enabled or self.config.chop_funding_enabled or self.config.enable_core_trend:
                     btc4h = (c4h if self.config.trading_pair == "BTC-USDT"
-                             else self._get_candle_source("BTC-USDT", "4h", 72))
+                             else self._get_candle_source("BTC-USDT", "4h", max_4h))
                 peer_feeds = None if shared_breadth is not None else self._collect_peer_regime_feeds()
                 # Compute causal 5m 1h-vs-24h relative volume ratio when available
                 rvol_1h = None
@@ -383,6 +392,10 @@ class PMMSimpleController(ControllerBase):
 
                 cache = getattr(self.market_data_provider, "_human_swing_regime_cache", None)
                 shared_btc_1d_bull = cache.get("btc_1d_bull") if isinstance(cache, dict) else None
+                shared_vr_30d = (
+                    cache.get("pair_vr_30d", {}).get(self.config.trading_pair)
+                    if isinstance(cache, dict) else None
+                )
                 btc1d = None
                 if shared_btc_1d_bull is None and (
                     self.config.counter_macro_long_scale < Decimal("1")
@@ -401,6 +414,7 @@ class PMMSimpleController(ControllerBase):
                     precomputed_btc_4h=shared_btc_4h,
                     precomputed_btc_1d_bull=shared_btc_1d_bull,
                     precomputed_breadth=shared_breadth,
+                    precomputed_vr_30d=shared_vr_30d,
                     is_btc=(self.config.trading_pair == "BTC-USDT"),
                     rvol_1h=rvol_1h,
                 )
@@ -512,6 +526,26 @@ class PMMSimpleController(ControllerBase):
                         })
                     except ValueError as b3_err:
                         self.processed_data["chop_funding_reason"] = str(b3_err)
+                if bool(getattr(self.config, "enable_xsec_mom", False)):
+                    from controllers.market_making.human_swing import compute_xsec_ir72_targets
+
+                    xsec_targets = cache.get("xsec_targets") if isinstance(cache, dict) else None
+                    xsec_ir = cache.get("xsec_ir") if isinstance(cache, dict) else None
+                    if not isinstance(xsec_targets, dict):
+                        p_feeds = peer_feeds if peer_feeds is not None else self._collect_peer_regime_feeds()
+                        peer_4h_only = {p: tup[1] for p, tup in (p_feeds or {}).items()}
+                        xsec_targets, xsec_ir = compute_xsec_ir72_targets(
+                            peer_4h_only, now, top_k=int(getattr(self.config, "xsec_top_k", 2))
+                        )
+                    rebal_s = max(14400, int(getattr(self.config, "xsec_rebal_hours", 48)) * 3600)
+                    self._xsec_bucket = int(now // rebal_s)
+                    self._xsec_signal = int((xsec_targets or {}).get(self.config.trading_pair, 0))
+                    self._xsec_ir = float((xsec_ir or {}).get(self.config.trading_pair, 0.0))
+                    self.processed_data.update({
+                        "xsec_mom_signal": self._xsec_signal,
+                        "xsec_ir72": round(self._xsec_ir, 3),
+                        "xsec_bucket": self._xsec_bucket,
+                    })
                 return
             candles = self.market_data_provider.get_candles_df(
                 connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
@@ -564,7 +598,10 @@ class PMMSimpleController(ControllerBase):
         chop_signal = self.processed_data.get("chop_mr_signal", 0)
         chop_funding_signal = self.processed_data.get("chop_funding_signal", 0)
         core_trend_signal = self.processed_data.get("core_trend_signal", 0)
+        xsec_mom_signal = self.processed_data.get("xsec_mom_signal", 0)
         regime_dir = self.processed_data.get("regime_dir", 0)
+        rebal_s = max(14400, int(getattr(self.config, "xsec_rebal_hours", 48)) * 3600)
+        cur_xsec_bucket = int(now // rebal_s)
         stops = []
         for executor in self.executors_info:
             if not executor.is_active:
@@ -573,21 +610,52 @@ class PMMSimpleController(ControllerBase):
             is_chop_mr = level_id in ("chop_mr_buy", "chop_mr_sell")
             is_chop_b3 = level_id == "chop_b3_sell"
             is_core_trend = level_id in ("core_trend_buy", "core_trend_sell")
+            is_xsec_mom = level_id in ("xsec_mom_buy", "xsec_mom_sell")
             if (is_chop_mr or is_chop_b3) and regime_dir != 0:
+                if (
+                    is_chop_b3
+                    and bool(getattr(self.config, "b3_handoff_same_dir", False))
+                    and regime_dir == -1
+                    and (executor.is_trading or executor.filled_amount_quote > 0)
+                ):
+                    self.processed_data["b3_handed_off"] = True
+                    continue
                 stops.append(StopExecutorAction(
                     controller_id=self.config.id,
                     executor_id=executor.id,
                     keep_position=False,
                 ))
                 continue
+            side = 1 if executor.config.side == TradeType.BUY else -1
+            if is_xsec_mom and (executor.is_trading or executor.filled_amount_quote > 0):
+                # Yield cleanly to primary SWING/IDIO_SWING on ONEWAY accounts
+                if signal != 0:
+                    stops.append(StopExecutorAction(
+                        controller_id=self.config.id,
+                        executor_id=executor.id,
+                        keep_position=False,
+                    ))
+                    continue
+                # 48h cross-sectional rebalance with zero-turnover retention for continuing Top/Bottom-k pairs
+                entry_bucket = int(float(executor.timestamp) // rebal_s)
+                if cur_xsec_bucket != entry_bucket and xsec_mom_signal != side:
+                    stops.append(StopExecutorAction(
+                        controller_id=self.config.id,
+                        executor_id=executor.id,
+                        keep_position=False,
+                    ))
+                continue
             # Do not cancel partially filled exposure as if it were an empty order.
             if executor.is_trading or executor.filled_amount_quote > 0:
                 continue
-            side = 1 if executor.config.side == TradeType.BUY else -1
             expected_sig = (
-                chop_funding_signal
-                if is_chop_b3
-                else (chop_signal if is_chop_mr else (core_trend_signal if is_core_trend else signal))
+                xsec_mom_signal
+                if is_xsec_mom
+                else (
+                    chop_funding_signal
+                    if is_chop_b3
+                    else (chop_signal if is_chop_mr else (core_trend_signal if is_core_trend else signal))
+                )
             )
             if expected_sig != side or now - executor.timestamp >= self.config.executor_refresh_time:
                 stops.append(StopExecutorAction(controller_id=self.config.id, executor_id=executor.id))
@@ -602,6 +670,9 @@ class PMMSimpleController(ControllerBase):
             return self._chop_funding_snapshot.candle_timestamp
         if self._core_snapshot is not None and self._core_snapshot.signal:
             return self._core_snapshot.candle_timestamp
+        if getattr(self, "_xsec_signal", 0):
+            rebal_s = max(14400, int(getattr(self.config, "xsec_rebal_hours", 48)) * 3600)
+            return float(self._xsec_bucket * rebal_s)
         if self._snapshot is not None:
             return self._snapshot.candle_timestamp
         return None
@@ -628,6 +699,8 @@ class PMMSimpleController(ControllerBase):
                     ex_level_id = getattr(getattr(executor, "config", None), "level_id", "") or ""
                     if ex_level_id.startswith("core_trend"):
                         cooldown = max(int(self.config.cooldown_time), 14400)
+                    elif ex_level_id.startswith("xsec_mom"):
+                        cooldown = self.config.stop_loss_cooldown_time if executor.close_type == CloseType.STOP_LOSS else 10
                     elif executor.close_type == CloseType.STOP_LOSS:
                         cooldown = self.config.stop_loss_cooldown_time
                     else:
@@ -692,6 +765,8 @@ class PMMSimpleController(ControllerBase):
             compute_btc_4h_state,
             compute_corr_btc_7d,
             compute_market_breadth,
+            compute_vr_30d,
+            compute_xsec_ir72_targets,
         )
 
         feeds = getattr(self.market_data_provider, "candles_feeds", None)
@@ -761,6 +836,17 @@ class PMMSimpleController(ControllerBase):
                 pair_corrs[pair] = 1.0
             elif "1h" in pair_map and btc_1h is not None:
                 pair_corrs[pair] = compute_corr_btc_7d(pair_map["1h"], btc_1h, now)
+        pair_vr_30d = {}
+        if float(getattr(self.config, "vr_low_thresh", Decimal("0"))) > 0.0:
+            for pair, pair_map in by_pair.items():
+                if "4h" in pair_map:
+                    pair_vr_30d[pair] = compute_vr_30d(pair_map["4h"], now)
+        xsec_targets, xsec_ir = {}, {}
+        if bool(getattr(self.config, "enable_xsec_mom", False)):
+            peer_4h_only = {p: pm["4h"] for p, pm in by_pair.items() if "4h" in pm}
+            xsec_targets, xsec_ir = compute_xsec_ir72_targets(
+                peer_4h_only, now, top_k=int(getattr(self.config, "xsec_top_k", 2))
+            )
         try:
             self.market_data_provider._human_swing_regime_cache = {
                 "key": cache_key,
@@ -769,6 +855,9 @@ class PMMSimpleController(ControllerBase):
                 "btc_1d_bull": btc_1d_bull,
                 "breadth": breadth,
                 "pair_corrs": pair_corrs,
+                "pair_vr_30d": pair_vr_30d,
+                "xsec_targets": xsec_targets,
+                "xsec_ir": xsec_ir,
             }
         except Exception:
             pass
@@ -800,6 +889,8 @@ class PMMSimpleController(ControllerBase):
             mode = "CHOP_B3"
         elif level_id.startswith("core_trend"):
             mode = "CORE_TREND"
+        elif level_id.startswith("xsec_mom"):
+            mode = "XSEC_MOM"
         else:
             prev_mode = prev.get("mode") if isinstance(prev, dict) else None
             mode = prev_mode if prev_mode in ("SWING", "IDIO_SWING") else "SWING"
@@ -1067,7 +1158,15 @@ class PMMSimpleController(ControllerBase):
             and self._core_snapshot is not None
             and bool(self._core_snapshot.signal)
         )
-        if not swing_sig and not use_chop_mr and not use_chop_b3 and not use_core_trend:
+        use_xsec_mom = (
+            swing_sig == 0
+            and not use_chop_mr
+            and not use_chop_b3
+            and not use_core_trend
+            and bool(getattr(self.config, "enable_xsec_mom", False))
+            and bool(getattr(self, "_xsec_signal", 0))
+        )
+        if not swing_sig and not use_chop_mr and not use_chop_b3 and not use_core_trend and not use_xsec_mom:
             return []
         if not self._can_enter():
             return []
@@ -1076,6 +1175,7 @@ class PMMSimpleController(ControllerBase):
             chop_mr_notional,
             core_trend_notional,
             human_swing_notional,
+            xsec_mom_notional,
         )
 
         config = self.config
@@ -1090,14 +1190,18 @@ class PMMSimpleController(ControllerBase):
                 else (
                     (self._chop_funding_snapshot.signal == 1)
                     if use_chop_b3
-                    else (self._core_snapshot.signal == 1)
+                    else (
+                        (self._core_snapshot.signal == 1)
+                        if use_core_trend
+                        else (self._xsec_signal == 1)
+                    )
                 )
             )
         )
         if is_buy is False and config.long_only:
             return []
 
-        # Enforce global concurrent position limits (CORE_TREND runs in its own isolated slot pool)
+        # Enforce global concurrent position limits (CORE_TREND & XSEC_MOM run in isolated slot pools)
         open_pairs = {
             getattr(p, "trading_pair", "")
             for p in getattr(connector, "account_positions", {}).values()
@@ -1114,15 +1218,30 @@ class PMMSimpleController(ControllerBase):
             and isinstance(meta_map.get(p), dict)
             and meta_map[p].get("mode") == "CORE_TREND"
         }
-        # Also honor pending CORE_TREND entries registered in shared meta before order ack
+        xsec_open_pairs = {
+            p
+            for p in open_pairs
+            if p != config.trading_pair
+            and isinstance(meta_map.get(p), dict)
+            and meta_map[p].get("mode") == "XSEC_MOM"
+        }
+        # Also honor pending CORE_TREND / XSEC_MOM entries registered in shared meta before order ack
         for p, m in meta_map.items():
-            if p != config.trading_pair and isinstance(m, dict) and m.get("mode") == "CORE_TREND":
-                core_open_pairs.add(p)
-        other_open = (open_pairs - {config.trading_pair}) - core_open_pairs
+            if p != config.trading_pair and isinstance(m, dict):
+                if m.get("mode") == "CORE_TREND":
+                    core_open_pairs.add(p)
+                elif m.get("mode") == "XSEC_MOM":
+                    xsec_open_pairs.add(p)
+        other_open = (open_pairs - {config.trading_pair}) - core_open_pairs - xsec_open_pairs
 
         if use_core_trend:
             if len(core_open_pairs) >= int(getattr(config, "core_trend_max_pos", 2)):
                 self.processed_data["reason"] = "max_core_trend_positions"
+                return []
+        elif use_xsec_mom:
+            max_xsec_legs = 2 * max(1, int(getattr(config, "xsec_top_k", 2)))
+            if len(xsec_open_pairs) >= max_xsec_legs:
+                self.processed_data["reason"] = "max_xsec_mom_positions"
                 return []
         else:
             if swing_sig and getattr(self._snapshot, "mode", "SWING") == "IDIO_SWING":
@@ -1212,7 +1331,8 @@ class PMMSimpleController(ControllerBase):
                 swing_tb_kwargs = {}
             elif use_chop_b3:
                 stop_pct = self._chop_funding_snapshot.stop_pct
-                tp_pct = self._chop_funding_snapshot.take_profit_pct
+                b3_handoff = bool(getattr(config, "b3_handoff_same_dir", False))
+                tp_pct = Decimal("0.08") if b3_handoff else self._chop_funding_snapshot.take_profit_pct
                 notional = chop_mr_notional(
                     cap=config.total_amount_quote,
                     equity=effective_equity,
@@ -1220,14 +1340,18 @@ class PMMSimpleController(ControllerBase):
                     margin_ratio=config.chop_mr_margin_ratio,
                     max_margin_cap=config.chop_mr_max_margin_cap,
                 )
-                trailing = None
-                time_limit = config.chop_funding_time_limit
+                trailing = (
+                    TrailingStop(activation_price=Decimal("0.015"), trailing_delta=Decimal("0.012"))
+                    if b3_handoff else None
+                )
+                time_limit = max(int(config.chop_funding_time_limit), 172800) if b3_handoff else config.chop_funding_time_limit
                 level_id = "chop_b3_sell"
                 candle_ts = self._chop_funding_snapshot.candle_timestamp
                 reason_tag = "chop_funding_entry_submitted"
                 extra_info = {
                     "chop_funding_rate": self._chop_funding_snapshot.funding_rate,
                     "chop_funding_z": self._chop_funding_snapshot.funding_z,
+                    "b3_handoff_same_dir": b3_handoff,
                 }
                 swing_tb_kwargs = {}
             elif use_core_trend:
@@ -1259,6 +1383,26 @@ class PMMSimpleController(ControllerBase):
                     "dd_risk_mult": dd_mult,
                     "eff_risk_frac": eff_core_risk,
                 }
+            elif use_xsec_mom:
+                stop_pct = config.xsec_sl_pct
+                tp_pct = None
+                notional = xsec_mom_notional(
+                    cap=config.total_amount_quote,
+                    equity=effective_equity,
+                    xsec_leverage=config.xsec_leverage,
+                    leg_margin_ratio=config.xsec_leg_margin_ratio,
+                )
+                trailing = None
+                time_limit = None
+                rebal_s = max(14400, int(getattr(config, "xsec_rebal_hours", 48)) * 3600)
+                level_id = "xsec_mom_buy" if is_buy else "xsec_mom_sell"
+                candle_ts = float(self._xsec_bucket * rebal_s)
+                reason_tag = "xsec_mom_entry_submitted"
+                extra_info = {
+                    "xsec_ir72": round(self._xsec_ir, 3),
+                    "xsec_bucket": self._xsec_bucket,
+                }
+                swing_tb_kwargs = {}
             else:
                 stop_pct = self._snapshot.stop_pct
                 tp_pct = config.swing_tp_pct
@@ -1403,7 +1547,11 @@ class PMMSimpleController(ControllerBase):
         if not (use_chop_mr or use_chop_b3):
             sl_f = float(stop_pct)
             px_f = float(price)
-            pending_mode = "CORE_TREND" if use_core_trend else getattr(self._snapshot, "mode", "SWING")
+            pending_mode = (
+                "XSEC_MOM"
+                if use_xsec_mom
+                else ("CORE_TREND" if use_core_trend else getattr(self._snapshot, "mode", "SWING"))
+            )
             self._update_shared_open_risk_meta(
                 mid,
                 pending_meta={

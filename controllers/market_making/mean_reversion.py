@@ -133,6 +133,18 @@ class MeanReversionSettings(BaseModel):
     core_trend_atr_mult: Decimal = Field(default=Decimal("3.0"), gt=0)
     core_trend_time_limit: int = Field(default=1209600, ge=3600)
 
+    # Champion C8 extensions (default-OFF for backward compatibility; enabled in conf/controllers/*.yml)
+    eu_session_scale: Decimal = Field(default=Decimal("1.0"), ge=0, le=1)
+    vr_low_thresh: Decimal = Field(default=Decimal("0"), ge=0, le=2)
+    vr_low_scale: Decimal = Field(default=Decimal("1.0"), gt=0, le=1)
+    b3_handoff_same_dir: bool = False
+    enable_xsec_mom: bool = False
+    xsec_top_k: int = Field(default=2, ge=1, le=5)
+    xsec_rebal_hours: int = Field(default=48, ge=4, le=168)
+    xsec_leg_margin_ratio: Decimal = Field(default=Decimal("0.04"), gt=0, le=Decimal("0.25"))
+    xsec_leverage: Decimal = Field(default=Decimal("1.5"), gt=0, le=Decimal("5.0"))
+    xsec_sl_pct: Decimal = Field(default=Decimal("0.35"), gt=Decimal("0.05"), le=Decimal("0.80"))
+
     @field_validator("chop_mr_max_margin_cap", mode="before")
     @classmethod
     def _validate_chop_max_margin_cap(cls, value):

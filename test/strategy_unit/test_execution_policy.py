@@ -324,7 +324,17 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.counter_macro_long_scale == D('0.50')
         assert runtime.counter_macro_short_scale == D('1.0')
         assert runtime.max_rvol_1h == D('1.60')
-        assert runtime.rvol_climax_scale == D('0.40')
+        assert runtime.rvol_climax_scale == D('0.0')
+        assert runtime.eu_session_scale == D('0.50')
+        assert runtime.vr_low_thresh == D('0.80')
+        assert runtime.vr_low_scale == D('0.50')
+        assert runtime.b3_handoff_same_dir is True
+        assert runtime.enable_xsec_mom is True
+        assert runtime.xsec_top_k == 2
+        assert runtime.xsec_rebal_hours == 48
+        assert runtime.xsec_leg_margin_ratio == D('0.04')
+        assert runtime.xsec_leverage == D('1.5')
+        assert runtime.xsec_sl_pct == D('0.35')
         assert runtime.idio_trigger_mode == 'breakout'
         assert runtime.idio_breakout_bars == 144
         assert runtime.idio_max_positions == 2
@@ -990,6 +1000,167 @@ def test_triple_barrier_c7_tp2_and_chand4h_fields(policy):
     ex.config.triple_barrier_config.trailing_stop.trailing_delta = D("0.040")
     policy.control_trailing_stop(ex)
     assert ex._trailing_stop_trigger_pct == D("0.015")
+
+
+def test_c8_all_11_controller_yamls_valid_and_aligned(policy):
+    import yaml
+    from pathlib import Path
+
+    ymls = sorted(Path("conf/controllers").glob("conf_okx_pmm_*.yml"))
+    assert len(ymls) == 11
+    for p in ymls:
+        raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+        cfg = policy.PMMSimpleConfig(**raw)
+        assert cfg.rvol_climax_scale == D("0")
+        assert cfg.eu_session_scale == D("0.50")
+        assert cfg.vr_low_thresh == D("0.80")
+        assert cfg.vr_low_scale == D("0.50")
+        assert cfg.b3_handoff_same_dir is True
+        assert cfg.enable_xsec_mom is True
+        assert cfg.xsec_top_k == 2
+        assert cfg.xsec_rebal_hours == 48
+        assert cfg.xsec_leg_margin_ratio == D("0.04")
+        assert cfg.xsec_leverage == D("1.5")
+        assert cfg.xsec_sl_pct == D("0.35")
+
+
+def test_c8_vr30d_and_xsec_ir72_causal_helpers():
+    import numpy as np
+    from controllers.market_making.human_swing import (
+        compute_vr_30d,
+        compute_xsec_ir72_targets,
+        xsec_mom_notional,
+    )
+
+    now = 1800000000.0
+    n = 210
+    ts = now - np.arange(n, 0, -1, dtype=np.float64) * 14400.0
+
+    # Mean-reverting alternating 4H returns -> VR_30d strictly < 0.80
+    alt_ret = np.where(np.arange(n) % 2 == 0, 0.02, -0.0195)
+    c_mr = 100.0 * np.cumprod(1.0 + alt_ret)
+    arr_mr = np.column_stack([ts, c_mr, c_mr * 1.005, c_mr * 0.995, c_mr])
+    vr_mr = compute_vr_30d(arr_mr, now)
+    assert 0.0 < vr_mr < 0.5
+
+    # Trending 4H returns -> VR_30d > 1.0
+    c_tr = 100.0 * np.exp(np.cumsum(np.full(n, 0.005) + np.sin(np.arange(n) * 0.2) * 0.001))
+    arr_tr = np.column_stack([ts, c_tr, c_tr * 1.005, c_tr * 0.995, c_tr])
+    vr_tr = compute_vr_30d(arr_tr, now)
+    assert vr_tr > 1.0
+
+    # XSEC IR72 ranking across 6 pairs: Top-2 -> +1, Bottom-2 -> -1, middle -> 0
+    slopes = {
+        "SUI-USDT": 0.012,
+        "XRP-USDT": 0.009,
+        "SOL-USDT": 0.002,
+        "ETH-USDT": -0.001,
+        "ADA-USDT": -0.008,
+        "LINK-USDT": -0.013,
+    }
+    peer_4h = {}
+    rng = np.random.default_rng(7)
+    for pair, slp in slopes.items():
+        noise = rng.normal(0.0, 0.0015, size=30)
+        ts30 = now - np.arange(30, 0, -1, dtype=np.float64) * 14400.0
+        c30 = 100.0 * np.cumprod(1.0 + slp + noise)
+        peer_4h[pair] = np.column_stack([ts30, c30, c30 * 1.002, c30 * 0.998, c30])
+    targets, scores = compute_xsec_ir72_targets(peer_4h, now, top_k=2)
+    assert targets["SUI-USDT"] == 1
+    assert targets["XRP-USDT"] == 1
+    assert targets["SOL-USDT"] == 0
+    assert targets["ETH-USDT"] == 0
+    assert targets["ADA-USDT"] == -1
+    assert targets["LINK-USDT"] == -1
+    assert scores["SUI-USDT"] > scores["XRP-USDT"] > scores["ADA-USDT"] > scores["LINK-USDT"]
+    assert xsec_mom_notional(D("300000"), D("10000"), D("1.5"), D("0.04")) == D("600.000")
+
+
+def test_c8_b3_same_dir_handoff_and_xsec_mom_lifecycle(policy):
+    from controllers.market_making.human_swing import HumanSwingSnapshot
+
+    provider = MagicMock()
+    rebal_s = 48 * 3600
+    t0 = float(1000 * rebal_s + 600)
+    provider.time.return_value = t0
+    provider.ready = True
+    connector = provider.get_connector.return_value
+    connector.account_positions = {}
+    connector.in_flight_orders = {}
+    connector.get_leverage.return_value = 10
+    connector.get_balance.return_value = D("10000")
+    connector.get_available_balance.return_value = D("9000")
+    provider.get_price_by_type.side_effect = lambda c, p, kind: {
+        PriceType.BestBid: D("99.95"), PriceType.BestAsk: D("100.05"), PriceType.MidPrice: D("100.00"),
+    }[kind]
+    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
+    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
+    provider.get_trading_rules.return_value = SimpleNamespace(
+        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0"))
+
+    config = policy.PMMSimpleConfig(
+        id="test_c8", trading_pair="XRP-USDT", total_amount_quote="300000", leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.15",
+        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=259200, executor_refresh_time=300,
+        b3_handoff_same_dir=True, enable_xsec_mom=True, xsec_top_k=2, xsec_rebal_hours=48,
+        xsec_leg_margin_ratio="0.04", xsec_leverage="1.5", xsec_sl_pct="0.35",
+    )
+    controller = policy.PMMSimpleController(config, provider)
+
+    # 1. B3 same-dir handoff: filled chop_b3_sell survives regime_dir == -1, flattens on regime_dir == +1
+    b3_exec = SimpleNamespace(
+        id="ex_b3", is_active=True, is_trading=True, filled_amount_quote=D("1200"),
+        timestamp=t0 - 1200, config=SimpleNamespace(level_id="chop_b3_sell", side=TradeType.SELL),
+    )
+    controller.executors_info = [b3_exec]
+    controller.processed_data = {"signal": 0, "chop_mr_signal": 0, "chop_funding_signal": 0, "core_trend_signal": 0, "xsec_mom_signal": 0, "regime_dir": -1}
+    assert controller.stop_actions_proposal() == []
+    assert controller.processed_data.get("b3_handed_off") is True
+
+    controller.processed_data["regime_dir"] = 1
+    stops_bull = controller.stop_actions_proposal()
+    assert len(stops_bull) == 1 and stops_bull[0].executor_id == "ex_b3"
+
+    # 2. XSEC_MOM entry: equal-dollar 4% * 1.5x = $540 on usable $9000, SL = 35%
+    controller.executors_info = []
+    controller._snapshot = HumanSwingSnapshot(
+        candle_timestamp=t0 - 300, signal=0, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
+        rsi9=D("50.0"), er4h=D("0.20"), eff_risk_frac=D("0.015"),
+        regime_dir=0, reason="regime_neutral",
+    )
+    controller._xsec_signal = 1
+    controller._xsec_ir = 2.4
+    controller._xsec_bucket = 1000
+    actions = controller.create_actions_proposal()
+    assert len(actions) == 1
+    xcfg = actions[0].executor_config
+    assert xcfg.level_id == "xsec_mom_buy"
+    assert xcfg.side == TradeType.BUY
+    assert xcfg.triple_barrier_config.stop_loss == D("0.35")
+    assert xcfg.triple_barrier_config.take_profit is None
+    assert D("520") <= xcfg.amount * xcfg.entry_price <= D("545")
+
+    # 3. XSEC_MOM 48h rebalance: zero-turnover retention when still +1; rotate out when 0/-1; yield to SWING
+    xsec_exec = SimpleNamespace(
+        id="ex_xsec", is_active=True, is_trading=True, filled_amount_quote=D("540"),
+        timestamp=t0, config=SimpleNamespace(level_id="xsec_mom_buy", side=TradeType.BUY),
+    )
+    controller.executors_info = [xsec_exec]
+    provider.time.return_value = t0 + rebal_s  # Next 48h bucket
+    controller.processed_data = {"signal": 0, "chop_mr_signal": 0, "chop_funding_signal": 0, "core_trend_signal": 0, "xsec_mom_signal": 1, "regime_dir": 0}
+    assert controller.stop_actions_proposal() == []  # Retained with zero turnover!
+
+    controller.processed_data["xsec_mom_signal"] = 0
+    stops_rebal = controller.stop_actions_proposal()
+    assert len(stops_rebal) == 1 and stops_rebal[0].executor_id == "ex_xsec"
+
+    # Same bucket, but primary SWING signal fires -> XSEC yields immediately
+    provider.time.return_value = t0 + 1800
+    controller.processed_data = {"signal": -1, "chop_mr_signal": 0, "chop_funding_signal": 0, "core_trend_signal": 0, "xsec_mom_signal": 1, "regime_dir": -1}
+    stops_yield = controller.stop_actions_proposal()
+    assert len(stops_yield) == 1 and stops_yield[0].executor_id == "ex_xsec"
+
 
 
 

@@ -39,6 +39,9 @@ class RegimeConfig:
     btc_solo_trend: bool = False
     eth_solo_with_btc: bool = False
     solo_min_er4h: float = 0.30
+    alt_basket_solo: bool = False
+    alt_basket_min_cnt: int = 6
+    alt_basket_min_er: float = 0.25
 
 
 def _wilder_atr(
@@ -108,6 +111,8 @@ def precompute_regime_features(
         df1h["ema20"] = ema20_1h
         df1h["ret1h"] = df1h["c"].pct_change()
         df1h["ret12"] = df1h["c"] / df1h["c"].shift(12) - 1.0
+        atr1h_med_7d = atr1h.rolling(168, min_periods=48).median().replace(0.0, np.nan)
+        atr_exp_1h = atr1h / atr1h_med_7d
         sym_1h[s] = df1h
 
         ema20_4h = df4h["c"].ewm(span=20, adjust=False).mean()
@@ -117,6 +122,17 @@ def precompute_regime_features(
         er4h_net = (df4h["c"] - df4h["c"].shift(18)).abs()
         er4h_path = df4h["c"].diff().abs().rolling(18, min_periods=18).sum().replace(0.0, np.nan)
         er4h_18 = er4h_net / er4h_path
+        # Causal 72h (18 x 4h) volatility-adjusted momentum (Information Ratio)
+        ret4h_1 = df4h["c"].pct_change()
+        ret72_4h = df4h["c"] / df4h["c"].shift(18) - 1.0
+        vol72_4h = ret4h_1.rolling(18, min_periods=18).std(ddof=0).clip(lower=1e-4)
+        ir_72h = ret72_4h / vol72_4h
+        # Causal 30-day (180 x 4h) Variance Ratio (trend persistence vs chop, pure price structure)
+        log_r1 = np.log(df4h["c"] / df4h["c"].shift(1))
+        log_r4 = np.log(df4h["c"] / df4h["c"].shift(4))
+        var1 = log_r1.rolling(180, min_periods=60).var(ddof=0)
+        var4 = log_r4.rolling(180, min_periods=60).var(ddof=0)
+        vr_30d = var4 / np.maximum(4.0 * var1, 1e-12)
         hh4h_20 = df4h["h"].rolling(20, min_periods=20).max().shift(1)
         ll4h_20 = df4h["l"].rolling(20, min_periods=20).min().shift(1)
         brk_4h_long = df4h["c"] > hh4h_20
@@ -128,9 +144,12 @@ def precompute_regime_features(
             "atr15m": _align(atr15),
             "atr1h": _align(atr1h),
             "atr4h": _align(atr4h),
+            "atr_exp_ratio": _align(atr_exp_1h, fill_val=1.0, dtype=np.float64),
             "bull_4h": _align(bull_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "bear_4h": _align(bear_4h.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "er4h_18": _align(er4h_18, fill_val=0.0, dtype=np.float64),
+            "ir_72h": _align(ir_72h, fill_val=0.0, dtype=np.float64),
+            "vr_30d": _align(vr_30d, fill_val=1.0, dtype=np.float64),
             "ret12h": _align(df1h["ret12"], fill_val=0.0, dtype=np.float64),
             "brk_4h_long": _align(brk_4h_long.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
             "brk_4h_short": _align(brk_4h_short.astype(float), fill_val=0.0, dtype=np.float64) > 0.5,
@@ -184,12 +203,40 @@ def precompute_regime_features(
     btc_bull_4h = features[btc_sym]["bull_4h"]
     btc_bear_4h = features[btc_sym]["bear_4h"]
 
+    # Causal ALT_INDEX / BTC 4H relative strength (internal BTC.D proxy) & altcoin 4H trend counts
+    alt_syms = [s for s in symbols if s != btc_sym]
+    common_4h_idx = sym_4h[btc_sym].index
+    for s in alt_syms:
+        common_4h_idx = common_4h_idx.intersection(sym_4h[s].index)
+    if alt_syms and len(common_4h_idx) > 0:
+        btc_c4 = sym_4h[btc_sym]["c"].reindex(common_4h_idx).to_numpy(dtype=np.float64)
+        log_ratios = np.mean(
+            [np.log(np.maximum(sym_4h[s]["c"].reindex(common_4h_idx).to_numpy(dtype=np.float64), 1e-12) / np.maximum(btc_c4, 1e-12)) for s in alt_syms],
+            axis=0,
+        )
+        alt_btc_ser = pd.Series(np.exp(log_ratios), index=common_4h_idx)
+        ab_e20 = alt_btc_ser.ewm(span=20, adjust=False).mean()
+        ab_e50 = alt_btc_ser.ewm(span=50, adjust=False).mean()
+        alt_btc_bull = _align(((alt_btc_ser > ab_e20) & (ab_e20 > ab_e50)).astype(float), fill_val=0.0, dtype=np.float64) > 0.5
+        alt_btc_bear = _align(((alt_btc_ser < ab_e20) & (ab_e20 < ab_e50)).astype(float), fill_val=0.0, dtype=np.float64) > 0.5
+        alt_bull_cnt = np.sum([features[s]["bull_4h"].astype(np.int32) for s in alt_syms], axis=0)
+        alt_bear_cnt = np.sum([features[s]["bear_4h"].astype(np.int32) for s in alt_syms], axis=0)
+    else:
+        alt_btc_bull = np.zeros(n_bars, dtype=bool)
+        alt_btc_bear = np.zeros(n_bars, dtype=bool)
+        alt_bull_cnt = np.zeros(n_bars, dtype=np.int32)
+        alt_bear_cnt = np.zeros(n_bars, dtype=np.int32)
+
     for s in symbols:
         features[s]["btc_bull_4h"] = btc_bull_4h
         features[s]["btc_bear_4h"] = btc_bear_4h
         features[s]["univ_bull_frac"] = bull_frac_5m
         features[s]["univ_bear_frac"] = bear_frac_5m
         features[s]["univ_med_ret12"] = med_ret12_5m
+        features[s]["alt_btc_bull_4h"] = alt_btc_bull
+        features[s]["alt_btc_bear_4h"] = alt_btc_bear
+        features[s]["alt_bull_cnt_4h"] = alt_bull_cnt
+        features[s]["alt_bear_cnt_4h"] = alt_bear_cnt
 
     assert len(bull_frac_5m) == n_bars
     return features
@@ -233,6 +280,29 @@ def compute_regime_masks(
                 solo_short = rf["bear_4h"] & rf["btc_bear_4h"] & solo_er_ok & btc_er_ok & (ret12_arr < 0.0)
                 long_ok = long_ok | solo_long
                 short_ok = short_ok | solo_short
+
+        # Optional C8 M1C-2: Allow altcoin basket trend when BTC 4H is flat but >= N alts trend together
+        if cfg.alt_basket_solo and s != "BTC-USDT-SWAP" and "alt_bull_cnt_4h" in rf:
+            btc_flat = (~rf["btc_bull_4h"]) & (~rf["btc_bear_4h"])
+            er_ok_a = rf["er4h_18"] >= cfg.alt_basket_min_er
+            ab_long = (
+                btc_flat
+                & rf["bull_4h"]
+                & er_ok_a
+                & (rf["alt_bull_cnt_4h"] >= cfg.alt_basket_min_cnt)
+                & (rf["univ_bull_frac"] >= long_b_min)
+                & (rf["univ_med_ret12"] > cfg.min_median_ret_12h)
+            )
+            ab_short = (
+                btc_flat
+                & rf["bear_4h"]
+                & er_ok_a
+                & (rf["alt_bear_cnt_4h"] >= cfg.alt_basket_min_cnt)
+                & (rf["univ_bear_frac"] >= short_b_min)
+                & (rf["univ_med_ret12"] < -cfg.min_median_ret_12h)
+            )
+            long_ok = long_ok | ab_long
+            short_ok = short_ok | ab_short
 
         masks[s] = (long_ok, short_ok)
     return masks

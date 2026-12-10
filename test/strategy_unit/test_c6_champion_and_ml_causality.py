@@ -236,3 +236,73 @@ def test_c7_hybrid_chase_accounting():
     pnl_hc = float(tr_hc["net_pnl"].sum()) if len(tr_hc) else 0.0
     assert abs((10000.0 + pnl_hc) - cash_hc) < 0.10
     assert abs(float(eq_hc["equity"].iloc[-1]) - cash_hc) < 0.10
+
+
+def test_c8_candidate_modules_zero_lookahead_and_accounting():
+    """Verify zero lookahead and penny-exact accounting across all C8 modular extensions."""
+    ts, orig_data = _build_trending_synthetic_universe(n_bars=1800, seed=99)
+    cut_bar = 1250
+    c8_kwargs = dict(
+        execution="maker",
+        exit_execution="taker",
+        initial_capital=10000.0,
+        regime_filter=True,
+        enable_chop_mr=True,
+        enable_chop_b3=True,
+        chop_max_margin_cap=None,
+        chop_margin_ratio=0.05,
+        min_regime_age_bars=12,
+        fresh_regime_scale=0.50,
+        recycle_tp1_slots=True,
+        signal_ranking="ir72_er_vr",
+        enable_idio_swing=True,
+        idio_trigger_mode="breakout",
+        idio_breakout_bars=72,
+        enable_core_trend=True,
+        core_er_min=0.15,
+        core_be_r_mult=1.5,
+        core_tp1_r_mult=1.5,
+        enable_hv_breakout=True,
+        hv_brk_atr_ratio=1.1,
+        hv_brk_bars=12,
+        mr_min_group_z=2,
+        mr_partial_mean_frac=0.50,
+        enable_hv_sweep=True,
+        hv_sweep_min_group=2,
+        hv_sweep_er_max=0.40,
+        alt_basket_solo=True,
+        alt_basket_min_cnt=4,
+        enable_xsec_mom=True,
+        xsec_mode="always",
+        xsec_rebal_hours=24,
+        exit_unprot_regime_flip_bars=72,
+        b3_handoff_same_dir=True,
+        eu_session_scale=0.50,
+        idio_tp1_pct=0.03,
+        max_nominal_equity_mult=1.3,
+        fast_dd_recovery=True,
+        alt_btc_gate_scale=0.60,
+        vr_low_thresh=0.85,
+        vr_low_scale=0.50,
+    )
+    cash_o, tr_o, eq_o = trader.run_human_trading_simulation(preloaded_data=(ts, orig_data), **c8_kwargs)
+    pnl_o = float(tr_o["net_pnl"].sum()) if len(tr_o) else 0.0
+    assert abs((10000.0 + pnl_o) - cash_o) < 0.25
+    assert abs(float(eq_o["equity"].iloc[-1]) - cash_o) < 0.25
+
+    pert_data = {s: {k: v.copy() for k, v in d.items()} for s, d in orig_data.items()}
+    for s in trader.SYMBOLS:
+        for col in ("o", "h", "l", "c", "v", "ema12", "ema36", "ema144", "ema288", "atr14"):
+            pert_data[s][col][cut_bar + 1 :] *= 1.80
+    _, tr_p, eq_p = trader.run_human_trading_simulation(preloaded_data=(ts, pert_data), **c8_kwargs)
+    cut_ts = ts[cut_bar]
+    pd.testing.assert_frame_equal(
+        eq_o[eq_o["dt"] < cut_ts].reset_index(drop=True),
+        eq_p[eq_p["dt"] < cut_ts].reset_index(drop=True),
+    )
+    if len(tr_o) > 0:
+        cutoff_str = cut_ts.strftime("%Y-%m-%d %H:%M UTC")
+        pd.testing.assert_frame_equal(
+            tr_o[tr_o["exit_time"] < cutoff_str].reset_index(drop=True),
+            tr_p[tr_p["exit_time"] < cutoff_str].reset_index(drop=True),
+        )

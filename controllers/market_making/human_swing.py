@@ -268,6 +268,92 @@ def compute_market_breadth(
     return float(np.mean(bull_votes)), float(np.mean(bear_votes)), med_ret
 
 
+def compute_vr_30d(
+    candles_4h: Optional[CandleSource],
+    now: float,
+    window: int = 180,
+) -> float:
+    """Compute strictly causal 30-day 4H Variance Ratio: Var(16h log-ret) / (4 * Var(4h log-ret)).
+
+    Matches regime_engine.py `vr_30d`. Returns 1.0 (neutral fail-open) when < window+5 bars exist.
+    """
+    if candles_4h is None:
+        return 1.0
+    try:
+        _, _, _, _, c4 = _extract_completed_ohlcv(candles_4h, 14400, now, window + 5)
+    except ValueError:
+        return 1.0
+    log_c = np.log(np.maximum(c4, 1e-12))
+    r1 = np.diff(log_c)[-window:]
+    r4 = (log_c[4:] - log_c[:-4])[-window:]
+    if len(r1) < window or len(r4) < window:
+        return 1.0
+    v1 = float(np.var(r1, ddof=1))
+    v4 = float(np.var(r4, ddof=1))
+    if not (np.isfinite(v1) and np.isfinite(v4)) or v1 <= 1e-12:
+        return 1.0
+    vr = v4 / (4.0 * v1)
+    return float(vr) if np.isfinite(vr) else 1.0
+
+
+def compute_xsec_ir72_targets(
+    peer_4h_arrays: Dict[str, CandleSource],
+    now: float,
+    top_k: int = 2,
+) -> Tuple[Dict[str, int], Dict[str, float]]:
+    """Compute strictly causal 72h vol-adjusted Information Ratio (IR_72h) cross-sectional L/S targets.
+
+    Matches okx_human_trader.py Champion C8 `XSEC_MOM`:
+      - ret_72h = c4[-1] / c4[-19] - 1  (18 completed 4H bars = 72h)
+      - vol_4h  = std(pct_change(c4[-19:]), ddof=1)
+      - ir_72h  = ret_72h / max(vol_4h * sqrt(18), 1e-9)
+      - Top-k highest IR -> +1 (LONG), Bottom-k lowest IR -> -1 (SHORT), others -> 0.
+    """
+    ir_scores: Dict[str, float] = {}
+    for pair, arr in (peer_4h_arrays or {}).items():
+        try:
+            _, _, _, _, c4 = _extract_completed_ohlcv(arr, 14400, now, 20)
+        except ValueError:
+            continue
+        c_now = float(c4[-1])
+        c_prev = float(c4[-19])
+        if c_prev <= 0.0:
+            continue
+        ret_72h = c_now / c_prev - 1.0
+        rets_4h = np.diff(c4[-19:]) / np.maximum(c4[-19:-1], 1e-12)
+        vol_4h = float(np.std(rets_4h, ddof=1)) if len(rets_4h) >= 2 else 0.0
+        denom = vol_4h * float(np.sqrt(18.0))
+        if not np.isfinite(denom) or denom <= 1e-9:
+            continue
+        ir = ret_72h / denom
+        if np.isfinite(ir):
+            ir_scores[pair] = float(ir)
+
+    k = max(1, int(top_k))
+    if len(ir_scores) < max(4, 2 * k):
+        return {}, ir_scores
+
+    ranked = sorted(ir_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    targets: Dict[str, int] = {pair: 0 for pair in ir_scores}
+    for pair, _ in ranked[:k]:
+        targets[pair] = 1
+    for pair, _ in ranked[-k:]:
+        targets[pair] = -1
+    return targets, ir_scores
+
+
+def xsec_mom_notional(
+    cap: Decimal,
+    equity: Decimal,
+    xsec_leverage: Decimal,
+    leg_margin_ratio: Decimal,
+) -> Decimal:
+    """Compute equal-dollar Beta-neutral leg notional for Champion C8 XSEC_MOM."""
+    if cap <= 0 or equity <= 0 or xsec_leverage <= 0 or leg_margin_ratio <= 0:
+        return Decimal("0")
+    return min(cap, equity * leg_margin_ratio * xsec_leverage)
+
+
 def human_swing_snapshot(
     candles_5m: CandleSource,
     candles_15m: CandleSource,
@@ -284,6 +370,7 @@ def human_swing_snapshot(
     precomputed_btc_4h: Optional[Tuple[bool, bool]] = None,
     precomputed_btc_1d_bull: Optional[bool] = None,
     precomputed_breadth: Optional[Tuple[float, float, float]] = None,
+    precomputed_vr_30d: Optional[float] = None,
     is_btc: bool = False,
     rvol_1h: Optional[float] = None,
 ) -> HumanSwingSnapshot:
@@ -509,6 +596,27 @@ def human_swing_snapshot(
             else:
                 rvol_scale_mult = rv_sc
 
+    # C8 Pillar 1 & Pillar 4: EU dead-zone (08:00-13:00 UTC) de-risk + 30d 4H Variance Ratio regime gate
+    eu_scale_mult = 1.0
+    vr_scale_mult = 1.0
+    if signal != 0 and snap_mode == "SWING":
+        eu_sc = float(getattr(settings, "eu_session_scale", Decimal("1.0")))
+        if eu_sc < 1.0:
+            utc_hr = datetime.fromtimestamp(last_ts + 300.0, tz=timezone.utc).hour
+            if 8 <= utc_hr < 13:
+                if eu_sc <= 0.0:
+                    signal = 0
+                    reason = "eu_session_blocked"
+                else:
+                    eu_scale_mult = eu_sc
+    if signal != 0 and snap_mode == "SWING":
+        vr_thr = float(getattr(settings, "vr_low_thresh", Decimal("0")))
+        vr_sc = float(getattr(settings, "vr_low_scale", Decimal("1.0")))
+        if vr_thr > 0.0 and vr_sc < 1.0:
+            vr_val = float(precomputed_vr_30d) if precomputed_vr_30d is not None else compute_vr_30d(candles_4h, now)
+            if np.isfinite(vr_val) and vr_val < vr_thr:
+                vr_scale_mult = vr_sc
+
     # C7 Pillar 4: Idiosyncratic altcoin 12h Donchian volume-confirmed breakout (decoupled from RSI pullback)
     if (
         signal == 0
@@ -552,6 +660,8 @@ def human_swing_snapshot(
             eff_risk *= float(getattr(settings, "solo_risk_scale", Decimal("0.75")))
         eff_risk *= macro_scale_mult
         eff_risk *= rvol_scale_mult
+        eff_risk *= eu_scale_mult
+        eff_risk *= vr_scale_mult
         if float(settings.er4h_soft_thresh) > 0 and er4h_18 < float(settings.er4h_soft_thresh):
             eff_risk *= float(settings.er4h_soft_scale)
         if same_side_unprotected_count == 1:
@@ -667,7 +777,7 @@ def estimate_open_swing_risk_items(
             continue
         seen_pairs.add(pair)
         meta = (open_risk_meta or {}).get(pair)
-        if isinstance(meta, dict) and meta.get("mode") in ("CHOP_MR", "CHOP_B3", "CORE_TREND"):
+        if isinstance(meta, dict) and meta.get("mode") in ("CHOP_MR", "CHOP_B3", "CORE_TREND", "XSEC_MOM"):
             continue
         sgn = 1.0 if amt > 0 else -1.0
         qty = abs(amt)
