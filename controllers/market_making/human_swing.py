@@ -268,6 +268,33 @@ def compute_market_breadth(
     return float(np.mean(bull_votes)), float(np.mean(bear_votes)), med_ret
 
 
+def compute_market_breadth_with_prev(
+    peer_feeds: Dict[str, Tuple[CandleSource, CandleSource]],
+    now: float,
+    offset_1h: int = 2,
+) -> Tuple[Tuple[float, float, float], Optional[Tuple[float, float, float]]]:
+    """Compute current breadth and causal breadth `offset_1h` completed 1h bars earlier."""
+    cur = compute_market_breadth(peer_feeds, now)
+    if not peer_feeds or offset_1h <= 0:
+        return cur, None
+    latest_1h_end: Optional[float] = None
+    for df1h_raw, _ in peer_feeds.values():
+        try:
+            ts1, _, _, _, _ = _extract_completed_ohlcv(df1h_raw, 3600, now, 21 + offset_1h)
+            t_end = float(ts1[-1]) + 3600.0
+            if latest_1h_end is None or t_end > latest_1h_end:
+                latest_1h_end = t_end
+        except ValueError:
+            continue
+    if latest_1h_end is None:
+        return cur, None
+    prev_now = latest_1h_end - float(offset_1h) * 3600.0
+    if prev_now <= 0:
+        return cur, None
+    prev = compute_market_breadth(peer_feeds, prev_now)
+    return cur, prev
+
+
 def compute_vr_30d(
     candles_4h: Optional[CandleSource],
     now: float,
@@ -370,6 +397,7 @@ def human_swing_snapshot(
     precomputed_btc_4h: Optional[Tuple[bool, bool]] = None,
     precomputed_btc_1d_bull: Optional[bool] = None,
     precomputed_breadth: Optional[Tuple[float, float, float]] = None,
+    precomputed_prev_breadth: Optional[Tuple[float, float, float]] = None,
     precomputed_vr_30d: Optional[float] = None,
     is_btc: bool = False,
     rvol_1h: Optional[float] = None,
@@ -449,8 +477,9 @@ def human_swing_snapshot(
 
     if precomputed_breadth is not None:
         bull_frac, bear_frac, med_ret12 = precomputed_breadth
+        prev_breadth = precomputed_prev_breadth
     else:
-        bull_frac, bear_frac, med_ret12 = compute_market_breadth(peer_feeds or {}, now)
+        (bull_frac, bear_frac, med_ret12), prev_breadth = compute_market_breadth_with_prev(peer_feeds or {}, now, offset_1h=2)
 
     min_breadth = float(settings.min_breadth_frac)
     long_regime_ok = sym_bull_4h and btc_bull_4h and bull_frac >= min_breadth and med_ret12 > 0.0
@@ -617,6 +646,21 @@ def human_swing_snapshot(
             if np.isfinite(vr_val) and vr_val < vr_thr:
                 vr_scale_mult = vr_sc
 
+    # Champion C9: Breadth velocity edge contraction de-risk (past 2 completed 1h bars)
+    bv_scale_mult = 1.0
+    if signal != 0 and snap_mode == "SWING":
+        bv_sc = float(getattr(settings, "breadth_contract_scale", Decimal("1.0")))
+        bv_edge = float(getattr(settings, "breadth_edge_thresh", Decimal("0.75")))
+        if bv_sc < 1.0 and prev_breadth is not None:
+            cur_br_v = bull_frac if signal == 1 else bear_frac
+            prev_br_v = prev_breadth[0] if signal == 1 else prev_breadth[1]
+            if cur_br_v < bv_edge and (cur_br_v - prev_br_v) < -1e-9:
+                if bv_sc <= 0.0:
+                    signal = 0
+                    reason = "breadth_contraction_blocked"
+                else:
+                    bv_scale_mult = bv_sc
+
     # C7 Pillar 4: Idiosyncratic altcoin 12h Donchian volume-confirmed breakout (decoupled from RSI pullback)
     if (
         signal == 0
@@ -662,6 +706,7 @@ def human_swing_snapshot(
         eff_risk *= rvol_scale_mult
         eff_risk *= eu_scale_mult
         eff_risk *= vr_scale_mult
+        eff_risk *= bv_scale_mult
         if float(settings.er4h_soft_thresh) > 0 and er4h_18 < float(settings.er4h_soft_thresh):
             eff_risk *= float(settings.er4h_soft_scale)
         if same_side_unprotected_count == 1:

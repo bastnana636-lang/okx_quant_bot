@@ -28,6 +28,7 @@ from hummingbot.strategy_v2.models.executor_actions import (
     ExecutorAction,
     StopExecutorAction,
     StoreExecutorAction,
+    UpdateExecutorBarriersAction,
 )
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.models.executors_info import ExecutorInfo, PerformanceReport
@@ -616,6 +617,8 @@ class ExecutorOrchestrator:
             self.create_executor(action)
         elif isinstance(action, StopExecutorAction):
             self.stop_executor(action)
+        elif isinstance(action, UpdateExecutorBarriersAction):
+            self.update_executor_barriers(action)
         elif isinstance(action, StoreExecutorAction):
             self.store_executor(action)
 
@@ -667,6 +670,25 @@ class ExecutorOrchestrator:
             self.logger().error(f"Executor ID {executor_id} not found for controller {controller_id}.")
             return
         executor.early_stop(action.keep_position)
+
+    def update_executor_barriers(self, action: UpdateExecutorBarriersAction):
+        """Apply dynamic barrier updates to an active executor."""
+        controller_id = action.controller_id
+        executor_id = action.executor_id
+        executor = next(
+            (ex for ex in self.active_executors.get(controller_id, []) if ex.config.id == executor_id),
+            None,
+        )
+        if not executor:
+            self.logger().error(f"Executor ID {executor_id} not found for controller {controller_id}.")
+            return
+        if hasattr(executor, "update_barriers"):
+            executor.update_barriers(
+                take_profit=action.take_profit,
+                time_limit=action.time_limit,
+                trailing_stop=action.trailing_stop,
+                use_gross_pnl_triggers=action.use_gross_pnl_triggers,
+            )
 
     def _update_positions_from_done_executors(self):
         """

@@ -15,7 +15,11 @@ from hummingbot.strategy_v2.executors.position_executor.data_types import (
     TrailingStop,
     TripleBarrierConfig,
 )
-from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, StopExecutorAction
+from hummingbot.strategy_v2.models.executor_actions import (
+    CreateExecutorAction,
+    StopExecutorAction,
+    UpdateExecutorBarriersAction,
+)
 from hummingbot.strategy_v2.models.executors import CloseType
 from hummingbot.strategy_v2.utils.common import parse_enum_value
 
@@ -63,6 +67,7 @@ class PMMSimpleController(ControllerBase):
         self._funding_hist_cache = None
         self._last_entry_candle = None
         self._cooldown_until = 0.0
+        self._b3_handed_off_ids = set()
         self.market_data_provider.initialize_rate_sources([
             ConnectorPair(connector_name=config.connector_name, trading_pair=config.trading_pair)
         ])
@@ -358,6 +363,7 @@ class PMMSimpleController(ControllerBase):
                 from controllers.market_making.human_swing import (
                     chop_funding_snapshot,
                     chop_mr_snapshot,
+                    compute_market_breadth_with_prev,
                     core_trend_snapshot,
                     human_swing_snapshot,
                 )
@@ -392,6 +398,7 @@ class PMMSimpleController(ControllerBase):
 
                 cache = getattr(self.market_data_provider, "_human_swing_regime_cache", None)
                 shared_btc_1d_bull = cache.get("btc_1d_bull") if isinstance(cache, dict) else None
+                shared_prev_breadth = cache.get("prev_breadth") if isinstance(cache, dict) else None
                 shared_vr_30d = (
                     cache.get("pair_vr_30d", {}).get(self.config.trading_pair)
                     if isinstance(cache, dict) else None
@@ -414,6 +421,7 @@ class PMMSimpleController(ControllerBase):
                     precomputed_btc_4h=shared_btc_4h,
                     precomputed_btc_1d_bull=shared_btc_1d_bull,
                     precomputed_breadth=shared_breadth,
+                    precomputed_prev_breadth=shared_prev_breadth,
                     precomputed_vr_30d=shared_vr_30d,
                     is_btc=(self.config.trading_pair == "BTC-USDT"),
                     rvol_1h=rvol_1h,
@@ -619,6 +627,23 @@ class PMMSimpleController(ControllerBase):
                     and (executor.is_trading or executor.filled_amount_quote > 0)
                 ):
                     self.processed_data["b3_handed_off"] = True
+                    already_handed = (
+                        executor.id in self._b3_handed_off_ids
+                        or bool((getattr(executor, "custom_info", None) or {}).get("b3_handed_off"))
+                    )
+                    if not already_handed:
+                        self._b3_handed_off_ids.add(executor.id)
+                        stops.append(UpdateExecutorBarriersAction(
+                            controller_id=self.config.id,
+                            executor_id=executor.id,
+                            take_profit=Decimal("0.08"),
+                            time_limit=max(int(self.config.chop_funding_time_limit), 172800),
+                            trailing_stop=TrailingStop(
+                                activation_price=Decimal("0.015"),
+                                trailing_delta=Decimal("0.012"),
+                            ),
+                            use_gross_pnl_triggers=True,
+                        ))
                     continue
                 stops.append(StopExecutorAction(
                     controller_id=self.config.id,
@@ -764,7 +789,7 @@ class PMMSimpleController(ControllerBase):
             compute_btc_1d_bull,
             compute_btc_4h_state,
             compute_corr_btc_7d,
-            compute_market_breadth,
+            compute_market_breadth_with_prev,
             compute_vr_30d,
             compute_xsec_ir72_targets,
         )
@@ -828,7 +853,7 @@ class PMMSimpleController(ControllerBase):
                 btc_1d_bull = compute_btc_1d_bull(btc_1d_arr, now)
             except ValueError:
                 btc_1d_bull = True
-        breadth = compute_market_breadth(peer_arrays, now)
+        breadth, prev_breadth = compute_market_breadth_with_prev(peer_arrays, now, offset_1h=2)
         btc_1h = by_pair.get("BTC-USDT", {}).get("1h")
         pair_corrs = {}
         for pair, pair_map in by_pair.items():
@@ -854,6 +879,7 @@ class PMMSimpleController(ControllerBase):
                 "btc_state": btc_state,
                 "btc_1d_bull": btc_1d_bull,
                 "breadth": breadth,
+                "prev_breadth": prev_breadth,
                 "pair_corrs": pair_corrs,
                 "pair_vr_30d": pair_vr_30d,
                 "xsec_targets": xsec_targets,
@@ -1332,7 +1358,8 @@ class PMMSimpleController(ControllerBase):
             elif use_chop_b3:
                 stop_pct = self._chop_funding_snapshot.stop_pct
                 b3_handoff = bool(getattr(config, "b3_handoff_same_dir", False))
-                tp_pct = Decimal("0.08") if b3_handoff else self._chop_funding_snapshot.take_profit_pct
+                # Enter with standard 3% / 24h chop-carry barriers; dynamic handoff promotes to 8% / 48h + trail only on regime_dir == -1
+                tp_pct = self._chop_funding_snapshot.take_profit_pct
                 notional = chop_mr_notional(
                     cap=config.total_amount_quote,
                     equity=effective_equity,
@@ -1340,11 +1367,8 @@ class PMMSimpleController(ControllerBase):
                     margin_ratio=config.chop_mr_margin_ratio,
                     max_margin_cap=config.chop_mr_max_margin_cap,
                 )
-                trailing = (
-                    TrailingStop(activation_price=Decimal("0.015"), trailing_delta=Decimal("0.012"))
-                    if b3_handoff else None
-                )
-                time_limit = max(int(config.chop_funding_time_limit), 172800) if b3_handoff else config.chop_funding_time_limit
+                trailing = None
+                time_limit = config.chop_funding_time_limit
                 level_id = "chop_b3_sell"
                 candle_ts = self._chop_funding_snapshot.candle_timestamp
                 reason_tag = "chop_funding_entry_submitted"

@@ -51,6 +51,7 @@ services:
       - ./hummingbot/data_feed/candles_feed/okx_perpetual_candles/okx_perpetual_candles.py:/home/hummingbot/hummingbot/data_feed/candles_feed/okx_perpetual_candles/okx_perpetual_candles.py:ro
       - ./hummingbot/connector/perpetual_derivative_py_base.py:/home/hummingbot/hummingbot/connector/perpetual_derivative_py_base.py:ro
       - ./hummingbot/core/data_type/order_book_tracker.py:/home/hummingbot/hummingbot/core/data_type/order_book_tracker.py:ro
+      - ./hummingbot/strategy_v2/models/executor_actions.py:/home/hummingbot/hummingbot/strategy_v2/models/executor_actions.py:ro
       - ./hummingbot/strategy_v2/executors/position_executor/data_types.py:/home/hummingbot/hummingbot/strategy_v2/executors/position_executor/data_types.py:ro
       - ./hummingbot/strategy_v2/executors/position_executor/position_executor.py:/home/hummingbot/hummingbot/strategy_v2/executors/position_executor/position_executor.py:ro
       - ./hummingbot/strategy_v2/executors/executor_orchestrator.py:/home/hummingbot/hummingbot/strategy_v2/executors/executor_orchestrator.py:ro

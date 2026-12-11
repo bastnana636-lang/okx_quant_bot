@@ -1,8 +1,10 @@
+from decimal import Decimal
 from typing import Optional, TypeVar
 
 from pydantic import BaseModel
 
 from hummingbot.strategy_v2.executors.data_types import ExecutorConfigBase
+from hummingbot.strategy_v2.executors.position_executor.data_types import TrailingStop
 
 ExecutorConfigType = TypeVar("ExecutorConfigType", bound=ExecutorConfigBase)
 
@@ -34,3 +36,14 @@ class StoreExecutorAction(ExecutorAction):
     Action to store an executor.
     """
     executor_id: str
+
+
+class UpdateExecutorBarriersAction(ExecutorAction):
+    """
+    Action to dynamically update triple-barrier parameters on an active PositionExecutor (e.g., B3 handoff).
+    """
+    executor_id: str
+    take_profit: Optional[Decimal] = None
+    time_limit: Optional[int] = None
+    trailing_stop: Optional[TrailingStop] = None
+    use_gross_pnl_triggers: Optional[bool] = None

@@ -65,6 +65,7 @@ def policy():
     scope = dict(globals(), ControllerBase=ControllerDouble, ControllerConfigBase=ControllerConfigDouble,
                  ExecutorConfigBase=ExecutorConfigDouble, ConnectorPair=SimpleNamespace, CandlesConfig=SimpleNamespace,
                  CreateExecutorAction=SimpleNamespace, StopExecutorAction=SimpleNamespace,
+                 UpdateExecutorBarriersAction=SimpleNamespace,
                  parse_enum_value=lambda enum, value, field: enum[value] if isinstance(value, str) else value)
     load_definitions('hummingbot/strategy_v2/models/executors.py', ['CloseType'], scope)
     load_definitions('hummingbot/strategy_v2/models/base.py', ['RunnableStatus'], scope)
@@ -74,7 +75,7 @@ def policy():
     # Execute the real barrier method without importing the compiled exchange stack.
     tree = ast.parse((ROOT / 'hummingbot/strategy_v2/executors/position_executor/position_executor.py').read_text())
     executor = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'PositionExecutor')
-    for mname in ('control_barriers', 'control_tp2', 'control_trailing_stop', 'control_stop_loss', '_apply_sl_floor_lock', '_apply_tp2_be_lock'):
+    for mname in ('control_barriers', 'control_tp2', 'control_trailing_stop', 'control_stop_loss', '_apply_sl_floor_lock', '_apply_tp2_be_lock', 'update_barriers'):
         method = next(node for node in executor.body if isinstance(node, ast.FunctionDef) and node.name == mname)
         exec(compile(ast.Module(body=[method], type_ignores=[]), f'<production {mname}>', 'exec'), scope)
     return SimpleNamespace(**scope)
@@ -323,8 +324,10 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.idio_risk_frac == D('0.0075')
         assert runtime.counter_macro_long_scale == D('0.50')
         assert runtime.counter_macro_short_scale == D('1.0')
-        assert runtime.max_rvol_1h == D('1.60')
+        assert runtime.max_rvol_1h == D('1.45')
         assert runtime.rvol_climax_scale == D('0.0')
+        assert runtime.breadth_contract_scale == D('0.75')
+        assert runtime.breadth_edge_thresh == D('0.75')
         assert runtime.eu_session_scale == D('0.50')
         assert runtime.vr_low_thresh == D('0.80')
         assert runtime.vr_low_scale == D('0.50')
@@ -1011,7 +1014,10 @@ def test_c8_all_11_controller_yamls_valid_and_aligned(policy):
     for p in ymls:
         raw = yaml.safe_load(p.read_text(encoding="utf-8"))
         cfg = policy.PMMSimpleConfig(**raw)
+        assert cfg.max_rvol_1h == D("1.45")
         assert cfg.rvol_climax_scale == D("0")
+        assert cfg.breadth_contract_scale == D("0.75")
+        assert cfg.breadth_edge_thresh == D("0.75")
         assert cfg.eu_session_scale == D("0.50")
         assert cfg.vr_low_thresh == D("0.80")
         assert cfg.vr_low_scale == D("0.50")
@@ -1107,15 +1113,24 @@ def test_c8_b3_same_dir_handoff_and_xsec_mom_lifecycle(policy):
     )
     controller = policy.PMMSimpleController(config, provider)
 
-    # 1. B3 same-dir handoff: filled chop_b3_sell survives regime_dir == -1, flattens on regime_dir == +1
+    # 1. B3 same-dir handoff: filled chop_b3_sell enters at 3%/24h, dynamically promotes to 8%/48h/trailing on regime_dir == -1, flattens on regime_dir == +1
     b3_exec = SimpleNamespace(
         id="ex_b3", is_active=True, is_trading=True, filled_amount_quote=D("1200"),
         timestamp=t0 - 1200, config=SimpleNamespace(level_id="chop_b3_sell", side=TradeType.SELL),
+        custom_info={},
     )
     controller.executors_info = [b3_exec]
     controller.processed_data = {"signal": 0, "chop_mr_signal": 0, "chop_funding_signal": 0, "core_trend_signal": 0, "xsec_mom_signal": 0, "regime_dir": -1}
-    assert controller.stop_actions_proposal() == []
+    first_handoff = controller.stop_actions_proposal()
+    assert len(first_handoff) == 1
+    assert first_handoff[0].executor_id == "ex_b3"
+    assert first_handoff[0].take_profit == D("0.08")
+    assert first_handoff[0].time_limit == 172800
+    assert first_handoff[0].trailing_stop == policy.TrailingStop(activation_price=D("0.015"), trailing_delta=D("0.012"))
+    assert first_handoff[0].use_gross_pnl_triggers is True
     assert controller.processed_data.get("b3_handed_off") is True
+    # Subsequent tick does not re-emit barrier upgrade once handed off
+    assert controller.stop_actions_proposal() == []
 
     controller.processed_data["regime_dir"] = 1
     stops_bull = controller.stop_actions_proposal()
@@ -1160,6 +1175,163 @@ def test_c8_b3_same_dir_handoff_and_xsec_mom_lifecycle(policy):
     controller.processed_data = {"signal": -1, "chop_mr_signal": 0, "chop_funding_signal": 0, "core_trend_signal": 0, "xsec_mom_signal": 1, "regime_dir": -1}
     stops_yield = controller.stop_actions_proposal()
     assert len(stops_yield) == 1 and stops_yield[0].executor_id == "ex_xsec"
+
+
+def test_c9_b3_entry_starts_at_3pct_24h_and_breadth_velocity_scales_swing(policy):
+    import numpy as np
+    from unittest.mock import MagicMock
+    from controllers.market_making.human_swing import (
+        HumanSwingSnapshot,
+        compute_market_breadth_with_prev,
+        human_swing_snapshot,
+    )
+    from controllers.market_making.mean_reversion import MeanReversionSettings
+    from hummingbot.core.data_type.common import TradeType
+
+    # 1. Initial B3 entry stays at 3% TP / 24h time_limit / trailing_stop=None until handoff occurs
+    t0 = 1710000000
+    provider = MagicMock()
+    provider.time.return_value = t0
+    provider.ready = True
+    connector = provider.get_connector.return_value
+    connector.account_positions = {}
+    connector.in_flight_orders = {}
+    connector.get_leverage.return_value = 10
+    connector.get_balance.return_value = D("10000")
+    connector.get_available_balance.return_value = D("9000")
+    provider.get_price_by_type.side_effect = lambda c, p, kind: {
+        PriceType.BestBid: D("99.95"), PriceType.BestAsk: D("100.05"), PriceType.MidPrice: D("100.00"),
+    }[kind]
+    provider.quantize_order_price.side_effect = lambda c, p, v: v.quantize(D(".01"))
+    provider.quantize_order_amount.side_effect = lambda c, p, v: v.quantize(D(".01"), rounding=ROUND_DOWN)
+    provider.get_trading_rules.return_value = SimpleNamespace(
+        min_order_size=D(".01"), min_notional_size=D("1"), min_order_value=D("0")
+    )
+    provider._human_swing_open_risk_meta = {}
+    cfg = policy.PMMSimpleConfig(
+        id="test_c9", trading_pair="XRP-USDT", total_amount_quote="300000", leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.15",
+        cooldown_time=3600, stop_loss_cooldown_time=3600, time_limit=259200, executor_refresh_time=300,
+        chop_funding_enabled=True, b3_handoff_same_dir=True, breadth_contract_scale="0.75", breadth_edge_thresh="0.75",
+    )
+    ctrl = policy.PMMSimpleController(cfg, provider)
+    ctrl._snapshot = HumanSwingSnapshot(
+        candle_timestamp=t0 - 300, signal=0, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.75"),
+        rsi9=D("50.0"), er4h=D("0.20"), eff_risk_frac=D("0.015"),
+        regime_dir=0, reason="regime_neutral",
+    )
+    ctrl._chop_funding_snapshot = SimpleNamespace(
+        candle_timestamp=t0 - 300, signal=-1, stop_pct=D("0.030"),
+        take_profit_pct=D("0.030"), funding_rate=0.0005, funding_z=2.0,
+        risk_frac=D("0.0040"), reason="chop_b3_short",
+    )
+    ctrl._chop_mr_snapshot = None
+    ctrl._core_trend_snapshot = None
+    actions = ctrl.create_actions_proposal()
+    assert len(actions) == 1
+    b3_cfg = actions[0].executor_config
+    assert b3_cfg.level_id == "chop_b3_sell"
+    assert b3_cfg.triple_barrier_config.take_profit == D("0.030")
+    assert b3_cfg.triple_barrier_config.time_limit == 86400
+    assert b3_cfg.triple_barrier_config.trailing_stop is None
+
+    # 2. C9 breadth velocity scaling: contracts 0.75x when breadth < 0.75 and falling over 2h; 1.0x when rising or >= 0.75
+    base_now = 1_710_000_000.0
+    n_5m = 320
+    ts_5m = base_now - np.arange(n_5m, 0, -1, dtype=np.float64) * 300.0
+    rng_5m = np.random.default_rng(534)
+    c_5m = 100.0 + np.cumsum(0.06 + rng_5m.normal(0.0, 0.45, n_5m))
+    o_5m = np.concatenate(([c_5m[0] - 0.1], c_5m[:-1]))
+    h_5m = np.maximum(o_5m, c_5m) + 0.2
+    l_5m = np.minimum(o_5m, c_5m) - 0.2
+    l_5m[-1] = min(l_5m[-1], c_5m[-1] - 1.5)  # ensure tested_sup (low <= ema12 * 1.002)
+    arr_5m = np.column_stack((ts_5m, o_5m, h_5m, l_5m, c_5m))
+
+    n_15m = 60
+    ts_15m = base_now - np.arange(n_15m, 0, -1, dtype=np.float64) * 900.0
+    c_15m = np.linspace(100.0, 126.0, n_15m)
+    arr_15m = np.column_stack((ts_15m, c_15m - 0.1, c_15m + 0.5, c_15m - 0.5, c_15m))
+
+    n_1h = 120
+    ts_1h = base_now - np.arange(n_1h, 0, -1, dtype=np.float64) * 3600.0
+    c_1h = np.linspace(95.0, 126.0, n_1h)
+    arr_1h = np.column_stack((ts_1h, c_1h - 0.2, c_1h + 0.4, c_1h - 0.4, c_1h))
+
+    n_4h = 120
+    ts_4h = base_now - np.arange(n_4h, 0, -1, dtype=np.float64) * 14400.0
+    c_4h = np.linspace(90.0, 126.0, n_4h)
+    arr_4h = np.column_stack((ts_4h, c_4h - 0.5, c_4h + 1.0, c_4h - 1.0, c_4h))
+
+    peer_feeds = {"BTC-USDT": (arr_1h, arr_4h)}
+    cur_b, prev_b = compute_market_breadth_with_prev(peer_feeds, base_now, offset_1h=2)
+    assert abs(cur_b[0] - 1.0) < 1e-9 and prev_b is not None
+
+    settings_c9 = MeanReversionSettings(
+        signal_mode="human_swing",
+        long_only=False,
+        risk_frac=D("0.015"),
+        max_open_risk_pct=D("0.032"),
+        er4h_soft_thresh=D("0.22"),
+        er4h_soft_scale=D("0.50"),
+        breadth_contract_scale=D("0.75"),
+        breadth_edge_thresh=D("0.75"),
+    )
+    snap_contract = human_swing_snapshot(
+        arr_5m, arr_15m, arr_1h, arr_4h, base_now, D("126.8"), settings_c9,
+        precomputed_btc_4h=(True, False),
+        precomputed_btc_1d_bull=True,
+        precomputed_breadth=(0.68, 0.20, 0.01),
+        precomputed_prev_breadth=(0.78, 0.10, 0.01),
+        precomputed_vr_30d=1.0,
+    )
+    snap_expand = human_swing_snapshot(
+        arr_5m, arr_15m, arr_1h, arr_4h, base_now, D("126.8"), settings_c9,
+        precomputed_btc_4h=(True, False),
+        precomputed_btc_1d_bull=True,
+        precomputed_breadth=(0.68, 0.20, 0.01),
+        precomputed_prev_breadth=(0.60, 0.20, 0.01),
+        precomputed_vr_30d=1.0,
+    )
+    assert snap_expand.signal == 1 and snap_contract.signal == 1, (snap_expand.reason, snap_contract.reason)
+    assert abs(float(snap_contract.eff_risk_frac) / float(snap_expand.eff_risk_frac) - 0.75) < 1e-6
+
+
+def test_position_executor_update_barriers_cancels_tp_and_extends_limit(policy):
+    cancels = []
+    pe = SimpleNamespace(
+        config=SimpleNamespace(
+            triple_barrier_config=policy.TripleBarrierConfig(
+                take_profit=D("0.03"),
+                stop_loss=D("0.03"),
+                time_limit=86400,
+                trailing_stop=None,
+            )
+        ),
+        _take_profit_limit_order=SimpleNamespace(
+            order_id="tp_old", is_open=True, is_filled=False,
+            order=SimpleNamespace(is_pending_cancel_confirmation=False),
+        ),
+        cancel_take_profit=lambda: cancels.append("tp_old"),
+        _trailing_stop_trigger_pct=None,
+        _b3_handed_off=False,
+        _time_limit=86400,
+    )
+    policy.update_barriers(
+        pe,
+        take_profit=D("0.08"),
+        time_limit=172800,
+        trailing_stop=policy.TrailingStop(activation_price=D("0.015"), trailing_delta=D("0.012")),
+        use_gross_pnl_triggers=True,
+    )
+    assert cancels == ["tp_old"]
+    assert pe.config.triple_barrier_config.take_profit == D("0.08")
+    assert pe.config.triple_barrier_config.time_limit == 172800
+    assert pe.config.triple_barrier_config.trailing_stop == policy.TrailingStop(
+        activation_price=D("0.015"), trailing_delta=D("0.012")
+    )
+    assert pe.config.triple_barrier_config.use_gross_pnl_triggers is True
+    assert pe._b3_handed_off is True
 
 
 

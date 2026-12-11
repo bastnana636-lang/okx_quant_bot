@@ -18,7 +18,7 @@ from hummingbot.core.event.events import (
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
-from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
+from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TrailingStop
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executors import CloseType, TrackedOrder
 
@@ -71,6 +71,7 @@ class PositionExecutor(ExecutorBase):
         self._tp2_done: bool = False
         self._tp2_skipped_small: bool = False
         self._soft_be_triggered: bool = False
+        self._b3_handed_off: bool = False
         self._peak_gross_pnl_pct: Optional[Decimal] = None
         sl_cfg = config.triple_barrier_config.stop_loss
         self._effective_sl_floor_pct: Optional[Decimal] = (-sl_cfg if sl_cfg is not None else None)
@@ -1109,6 +1110,32 @@ class PositionExecutor(ExecutorBase):
         self.close_type = CloseType.POSITION_HOLD if keep_position else CloseType.EARLY_STOP
         self._status = RunnableStatus.SHUTTING_DOWN
 
+    def update_barriers(
+        self,
+        take_profit: Optional[Decimal] = None,
+        time_limit: Optional[int] = None,
+        trailing_stop: Optional[TrailingStop] = None,
+        use_gross_pnl_triggers: Optional[bool] = None,
+    ) -> None:
+        """Dynamically update triple-barrier limits on an active executor (e.g., B3 regime handoff)."""
+        tb = self.config.triple_barrier_config
+        if take_profit is not None and tb.take_profit != take_profit:
+            tb.take_profit = take_profit
+            if (
+                self._take_profit_limit_order is not None
+                and self._take_profit_limit_order.is_open
+                and not self._take_profit_limit_order.is_filled
+                and not getattr(self._take_profit_limit_order.order, "is_pending_cancel_confirmation", False)
+            ):
+                self.cancel_take_profit()
+        if time_limit is not None:
+            tb.time_limit = max(int(tb.time_limit or 0), int(time_limit))
+        if trailing_stop is not None and tb.trailing_stop is None:
+            tb.trailing_stop = trailing_stop
+        if use_gross_pnl_triggers is not None:
+            tb.use_gross_pnl_triggers = bool(use_gross_pnl_triggers)
+        self._b3_handed_off = True
+
     def _collect_held_position_orders(self) -> List[Dict]:
         """Snapshot residual exposure for a forced stop at the shutdown deadline.
 
@@ -1306,6 +1333,7 @@ class PositionExecutor(ExecutorBase):
             "tp1_done": getattr(self, "_tp1_done", False),
             "tp2_done": getattr(self, "_tp2_done", False),
             "soft_be_triggered": getattr(self, "_soft_be_triggered", False),
+            "b3_handed_off": getattr(self, "_b3_handed_off", False),
             "effective_sl_floor_pct": self._effective_sl_floor_pct,
         }
 

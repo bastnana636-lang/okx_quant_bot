@@ -144,6 +144,9 @@ class MeanReversionSettings(BaseModel):
     xsec_leg_margin_ratio: Decimal = Field(default=Decimal("0.04"), gt=0, le=Decimal("0.25"))
     xsec_leverage: Decimal = Field(default=Decimal("1.5"), gt=0, le=Decimal("5.0"))
     xsec_sl_pct: Decimal = Field(default=Decimal("0.35"), gt=Decimal("0.05"), le=Decimal("0.80"))
+    # Champion C9 extensions (default-OFF for backward compatibility; enabled in conf/controllers/*.yml)
+    breadth_contract_scale: Decimal = Field(default=Decimal("1.0"), ge=0, le=1)
+    breadth_edge_thresh: Decimal = Field(default=Decimal("0.75"), ge=0, le=1)
 
     @field_validator("chop_mr_max_margin_cap", mode="before")
     @classmethod

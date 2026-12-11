@@ -908,6 +908,9 @@ def run_human_trading_simulation(
     alt_btc_gate_scale: float = 1.0,
     vr_low_thresh: float = 0.0,
     vr_low_scale: float = 1.0,
+    # Champion C9: Breadth velocity edge contraction de-risk (past 2 completed 1h bars)
+    breadth_contract_scale: float = 1.0,
+    breadth_edge_thresh: float = 0.75,
     chop_cfg: Optional[object] = None,
     precomputed_chop_bundle: Optional[Dict[str, object]] = None,
     preloaded_data: Optional[Tuple[List[pd.Timestamp], Dict[str, Dict[str, np.ndarray]]]] = None,
@@ -2226,6 +2229,14 @@ def run_human_trading_simulation(
                         if vr_low_scale <= 0.0:
                             continue
                         extra_mult *= vr_low_scale
+                # Champion C9: Breadth velocity edge contraction de-risk
+                if breadth_contract_scale < 1.0 and precomputed_regime is not None:
+                    b_arr_v = precomputed_regime[sym]["univ_bull_frac"] if side == "LONG" else precomputed_regime[sym]["univ_bear_frac"]
+                    b_vel_2h = float(b_arr_v[i]) - float(b_arr_v[max(0, i - 24)])
+                    if b_cur_all < breadth_edge_thresh and b_vel_2h < -1e-9:
+                        if breadth_contract_scale <= 0.0:
+                            continue
+                        extra_mult *= breadth_contract_scale
                 swing_candidates.append((cand_score, sym, side, stop_atr, whipsaw_hit, fresh_scale_mult, is_solo_entry, extra_mult))
 
             if (signal_ranking != "none" or deprioritize_btc_broad) and len(swing_candidates) > 1:
@@ -3149,6 +3160,8 @@ def generate_outputs(
     counter_macro_long_scale: float = 0.50,
     max_rvol_1h: float = 1.60,
     rvol_climax_scale: float = 0.40,
+    breadth_contract_scale: float = 1.0,
+    breadth_edge_thresh: float = 0.75,
     enable_core_trend: bool = True,
     core_trend_risk_pct: float = 0.004,
     core_trend_leverage: float = 3.0,
@@ -3245,6 +3258,8 @@ def generate_outputs(
         counter_macro_long_scale=counter_macro_long_scale,
         max_rvol_1h=max_rvol_1h,
         rvol_climax_scale=rvol_climax_scale,
+        breadth_contract_scale=breadth_contract_scale,
+        breadth_edge_thresh=breadth_edge_thresh,
         enable_core_trend=enable_core_trend,
         core_trend_risk_pct=core_trend_risk_pct,
         core_trend_leverage=core_trend_leverage,
@@ -3518,6 +3533,8 @@ def generate_outputs(
         enh_parts.append(f"日线非对称门控（BTC `1D < EMA50` 时做多降仓 `{counter_macro_long_scale:.2f}x`，做空保持 1.0x）")
     if max_rvol_1h > 0.0:
         enh_parts.append(f"天量高潮过滤（`RVOL_1h > {max_rvol_1h:.2f}x` 降仓 `{rvol_climax_scale:.2f}x`）")
+    if breadth_contract_scale < 1.0:
+        enh_parts.append(f"广度边缘收缩降仓（`breadth<{breadth_edge_thresh*100:.0f}%` 且 2h 收缩时 `{breadth_contract_scale:.2f}x`）")
     if enable_core_trend:
         enh_parts.append(f"慢周期 4H 结构趋势核心仓（`CORE_TREND`, Donchian20 + `{core_trend_atr_mult:.1f}*ATR_4h`, `{core_trend_leverage:.0f}x`, `{core_trend_risk_pct*100:.2f}%` 风险, 最多 `{core_trend_max_pos}` 仓）")
     if signal_ranking != "none":
@@ -3746,10 +3763,13 @@ if __name__ == "__main__":
     parser.add_argument("--counter-macro-long-scale", type=float, default=0.50, help="Risk scale for SWING LONG when BTC 1D Close < EMA50_1D (default: 0.50)")
     parser.add_argument("--max-rvol-1h", type=float, default=1.60, help="Climax 1h RVOL threshold on pullback entries (default: 1.60, 0=off)")
     parser.add_argument("--rvol-climax-scale", type=float, default=0.40, help="Risk scale when 1h RVOL > max-rvol-1h (default: 0.40, 0=block)")
+    parser.add_argument("--breadth-contract-scale", type=float, default=1.0, help="Risk scale when breadth < breadth-edge-thresh and contracting over 2h (default: 1.0=off)")
+    parser.add_argument("--breadth-edge-thresh", type=float, default=0.75, help="Breadth edge threshold for contraction scaling (default: 0.75)")
     parser.add_argument("--no-core-trend", dest="enable_core_trend", action="store_false", help="Disable slow 4H Donchian20 structural core trend sleeve")
     parser.add_argument("--core-trend-risk-pct", type=float, default=0.004, help="Per-trade risk fraction for CORE_TREND sleeve (default: 0.004)")
     parser.add_argument("--entry-fill-mode", choices=["instant", "passive_only", "hybrid_chase"], default="instant", help="Entry fill realism mode (default: instant)")
     parser.add_argument("--out-prefix", type=str, default=None, help="Output file path prefix (default: data/okx_human)")
+    parser.add_argument("--c9-champion", action="store_true", help="Run Champion C9 (C8 + BV75_0.75 breadth contraction de-risk + RVOL 1.45x climax guard) configuration")
     parser.add_argument("--c8-champion", action="store_true", help="Run Champion C8 (CORE3 + VR80 + Dollar-Neutral 48h XSEC_MOM) configuration")
     parser.add_argument("--c8-lite", action="store_true", help="Run C8-Lite (CORE3 + VR80 pure directional core, no XSEC_MOM) configuration")
     parser.add_argument("--c6-baseline", action="store_true", help="Run previous C6 baseline configuration for comparison")
@@ -3766,7 +3786,27 @@ if __name__ == "__main__":
     args = parser.parse_args()
     champ_lbl = "Champion C7"
     extra_c8_kwargs: dict = {}
-    if args.c8_champion:
+    if args.c9_champion:
+        champ_lbl = "Champion C9 (Multi-Engine)"
+        args.max_rvol_1h = 1.45
+        args.rvol_climax_scale = 0.0
+        args.breadth_contract_scale = 0.75
+        args.breadth_edge_thresh = 0.75
+        extra_c8_kwargs = dict(
+            eu_session_scale=0.50,
+            b3_handoff_same_dir=True,
+            vr_low_thresh=0.80,
+            vr_low_scale=0.50,
+            enable_xsec_mom=True,
+            xsec_mode="always",
+            xsec_rebal_hours=48,
+            xsec_leg_margin_ratio=0.04,
+            xsec_leverage=1.5,
+            xsec_sl_pct=0.35,
+            xsec_isolated_book=True,
+            xsec_inv_vol=False,
+        )
+    elif args.c8_champion:
         champ_lbl = "Champion C8 (Multi-Engine)"
         args.rvol_climax_scale = 0.0
         extra_c8_kwargs = dict(
@@ -3888,6 +3928,8 @@ if __name__ == "__main__":
         counter_macro_long_scale=args.counter_macro_long_scale,
         max_rvol_1h=args.max_rvol_1h,
         rvol_climax_scale=args.rvol_climax_scale,
+        breadth_contract_scale=args.breadth_contract_scale,
+        breadth_edge_thresh=args.breadth_edge_thresh,
         enable_core_trend=args.enable_core_trend,
         core_trend_risk_pct=args.core_trend_risk_pct,
         entry_fill_mode=args.entry_fill_mode,

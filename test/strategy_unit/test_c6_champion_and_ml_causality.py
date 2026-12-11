@@ -284,6 +284,10 @@ def test_c8_candidate_modules_zero_lookahead_and_accounting():
         alt_btc_gate_scale=0.60,
         vr_low_thresh=0.85,
         vr_low_scale=0.50,
+        max_rvol_1h=1.45,
+        rvol_climax_scale=0.0,
+        breadth_contract_scale=0.75,
+        breadth_edge_thresh=0.75,
     )
     cash_o, tr_o, eq_o = trader.run_human_trading_simulation(preloaded_data=(ts, orig_data), **c8_kwargs)
     pnl_o = float(tr_o["net_pnl"].sum()) if len(tr_o) else 0.0

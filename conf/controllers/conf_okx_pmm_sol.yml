@@ -87,7 +87,7 @@ idio_rvol_min: 1.25
 idio_risk_frac: 0.0075
 counter_macro_long_scale: 0.50
 counter_macro_short_scale: 1.0
-max_rvol_1h: 1.60
+max_rvol_1h: 1.45
 rvol_climax_scale: 0.0
 idio_trigger_mode: breakout
 idio_breakout_bars: 144
@@ -108,3 +108,5 @@ xsec_rebal_hours: 48
 xsec_leg_margin_ratio: 0.04
 xsec_leverage: 1.5
 xsec_sl_pct: 0.35
+breadth_contract_scale: 0.75
+breadth_edge_thresh: 0.75

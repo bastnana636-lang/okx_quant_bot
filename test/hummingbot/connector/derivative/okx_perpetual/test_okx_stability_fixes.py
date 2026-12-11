@@ -345,7 +345,7 @@ class OkxStabilityFixesTest(IsolatedAsyncioTestCase):
         c2.config = PMMSimpleConfig(id="eth", trading_pair="ETH-USDT", signal_mode="human_swing")
         c2.market_data_provider = provider
 
-        with patch.object(hs_mod, "compute_market_breadth", wraps=hs_mod.compute_market_breadth) as spy_breadth:
+        with patch.object(hs_mod, "compute_market_breadth_with_prev", wraps=hs_mod.compute_market_breadth_with_prev) as spy_breadth:
             b1 = c1._get_shared_human_swing_regime(now)
             b2 = c2._get_shared_human_swing_regime(now)
             self.assertEqual(b1, b2)
