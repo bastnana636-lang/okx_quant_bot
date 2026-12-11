@@ -28,10 +28,14 @@ from controllers.market_making.human_swing import (
     compute_corr_btc_7d,
     compute_live_dd_risk_mult,
     compute_market_breadth,
+    compute_market_breadth_with_prev,
+    compute_vr_30d,
+    compute_xsec_ir72_targets,
     core_trend_notional,
     core_trend_snapshot,
     human_swing_notional,
     human_swing_snapshot,
+    xsec_mom_notional,
 )
 from controllers.market_making.mean_reversion import calculate_barriers, calculate_snapshot
 from controllers.market_making.momentum import momentum_notional, momentum_snapshot
@@ -59,13 +63,14 @@ def required_candles_configs(pairs: Sequence[PairConfig]) -> List[CandlesConfig]
     for cfg in pairs:
         if cfg.signal_mode == "human_swing":
             min_5m = max(310, int(cfg.chop_mr_window) + 2) if cfg.chop_mr_enabled else 310
+            max_4h = 210 if float(cfg.vr_low_thresh) > 0.0 else 72
             _add(cfg.connector_name, cfg.trading_pair, "5m", min_5m)
             _add(cfg.connector_name, cfg.trading_pair, "15m", max(cfg.atr_length + 10, 32))
             _add(cfg.connector_name, cfg.trading_pair, "1h", 180)
-            _add(cfg.connector_name, cfg.trading_pair, "4h", 72)
+            _add(cfg.connector_name, cfg.trading_pair, "4h", max_4h)
             if (cfg.require_btc_4h or cfg.chop_mr_enabled or cfg.chop_funding_enabled) and cfg.trading_pair != "BTC-USDT":
                 _add(cfg.connector_name, "BTC-USDT", "1h", 180)
-                _add(cfg.connector_name, "BTC-USDT", "4h", 72)
+                _add(cfg.connector_name, "BTC-USDT", "4h", max_4h)
             if cfg.counter_macro_long_scale < Decimal("1") or cfg.counter_macro_short_scale < Decimal("1"):
                 _add(cfg.connector_name, "BTC-USDT", "1d_utc", 80)
         else:
@@ -83,6 +88,9 @@ class PairController:
         self.chop_snapshot: Any = None
         self.chop_funding_snapshot: Any = None
         self.core_snapshot: Any = None
+        self.xsec_signal: int = 0
+        self.xsec_ir: float = 0.0
+        self.xsec_bucket: int = 0
         self.last_entry_candle: Optional[float] = None
         self.cooldown_until: float = 0.0
         self.halted: bool = False
@@ -93,6 +101,7 @@ class PairController:
             "chop_mr_signal": 0,
             "chop_funding_signal": 0,
             "core_trend_signal": 0,
+            "xsec_mom_signal": 0,
             "reason": "waiting_for_data",
         }
 
@@ -106,6 +115,8 @@ class PairController:
         if is_filled_or_pos:
             if pos.spec.mode == "CORE_TREND":
                 cd = max(int(self.config.cooldown_time), 14400)
+            elif pos.spec.mode == "XSEC_MOM":
+                cd = self.config.stop_loss_cooldown_time if pos.close_type == CloseType.STOP_LOSS else 10
             elif pos.close_type == CloseType.STOP_LOSS:
                 cd = self.config.stop_loss_cooldown_time
             else:
@@ -189,7 +200,7 @@ class StrategyCoordinator:
                 btc_1d_bull = compute_btc_1d_bull(btc_1d_arr, now)
             except ValueError:
                 btc_1d_bull = True
-        breadth = compute_market_breadth(peer_arrays, now)
+        breadth, prev_breadth = compute_market_breadth_with_prev(peer_arrays, now, offset_1h=2)
 
         btc_1h = by_pair.get("BTC-USDT", {}).get("1h")
         pair_corrs: Dict[str, float] = {}
@@ -199,13 +210,32 @@ class StrategyCoordinator:
             elif "1h" in m and btc_1h is not None:
                 pair_corrs[p] = compute_corr_btc_7d(m["1h"], btc_1h, now)
 
+        pair_vr_30d: Dict[str, float] = {}
+        if any(float(c.config.vr_low_thresh) > 0.0 for c in self.controllers.values()):
+            for p, m in by_pair.items():
+                if "4h" in m:
+                    pair_vr_30d[p] = compute_vr_30d(m["4h"], now)
+
+        xsec_targets: Dict[str, int] = {}
+        xsec_ir: Dict[str, float] = {}
+        xsec_cfgs = [c.config for c in self.controllers.values() if c.config.enable_xsec_mom]
+        if xsec_cfgs:
+            peer_4h_only = {p: m["4h"] for p, m in by_pair.items() if "4h" in m}
+            xsec_targets, xsec_ir = compute_xsec_ir72_targets(
+                peer_4h_only, now, top_k=max(1, int(xsec_cfgs[0].xsec_top_k))
+            )
+
         self.market_data.regime_cache = {
             "key": cache_key,
             "btc_4h": btc_4h,
             "btc_state": btc_state,
             "btc_1d_bull": btc_1d_bull,
             "breadth": breadth,
+            "prev_breadth": prev_breadth,
             "pair_corrs": pair_corrs,
+            "pair_vr_30d": pair_vr_30d,
+            "xsec_targets": xsec_targets,
+            "xsec_ir": xsec_ir,
         }
         return btc_4h, breadth
 
@@ -350,6 +380,12 @@ class StrategyCoordinator:
 
                 cache = self.market_data.regime_cache
                 shared_btc_1d_bull = cache.get("btc_1d_bull") if isinstance(cache, dict) else None
+                shared_prev_breadth = cache.get("prev_breadth") if isinstance(cache, dict) else None
+                shared_vr_30d = (
+                    cache.get("pair_vr_30d", {}).get(cfg.trading_pair)
+                    if isinstance(cache, dict)
+                    else None
+                )
 
                 snap = human_swing_snapshot(
                     c5,
@@ -364,6 +400,8 @@ class StrategyCoordinator:
                     precomputed_btc_4h=shared_btc_4h,
                     precomputed_btc_1d_bull=shared_btc_1d_bull,
                     precomputed_breadth=shared_breadth,
+                    precomputed_prev_breadth=shared_prev_breadth,
+                    precomputed_vr_30d=shared_vr_30d,
                     is_btc=(cfg.trading_pair == "BTC-USDT"),
                     rvol_1h=rvol_1h,
                 )
@@ -479,6 +517,20 @@ class StrategyCoordinator:
                         )
                     except ValueError as b3_err:
                         ctrl.processed_data["chop_funding_reason"] = str(b3_err)
+                if cfg.enable_xsec_mom:
+                    xsec_targets = cache.get("xsec_targets") if isinstance(cache, dict) else None
+                    xsec_ir = cache.get("xsec_ir") if isinstance(cache, dict) else None
+                    rebal_s = max(14400, int(cfg.xsec_rebal_hours) * 3600)
+                    ctrl.xsec_bucket = int(now // rebal_s)
+                    ctrl.xsec_signal = int((xsec_targets or {}).get(cfg.trading_pair, 0))
+                    ctrl.xsec_ir = float((xsec_ir or {}).get(cfg.trading_pair, 0.0))
+                    ctrl.processed_data.update(
+                        {
+                            "xsec_mom_signal": ctrl.xsec_signal,
+                            "xsec_ir72": round(ctrl.xsec_ir, 3),
+                            "xsec_bucket": ctrl.xsec_bucket,
+                        }
+                    )
                 return
 
             candles_df = self.market_data.get_candles_df(
@@ -536,26 +588,65 @@ class StrategyCoordinator:
                 await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.TAKE_PROFIT)
                 return True
 
-        # CHOP_MR / CHOP_B3: immediately close when trend regime resumes (regime_dir != 0)
+        # CHOP_MR / CHOP_B3: close when trend regime resumes, except C8/C9 CHOP_B3 dynamic handoff on regime_dir == -1
         regime_dir = ctrl.processed_data.get("regime_dir", 0)
         if pos.spec.mode in ("CHOP_MR", "CHOP_B3") and regime_dir != 0:
+            if (
+                pos.spec.mode == "CHOP_B3"
+                and cfg.b3_handoff_same_dir
+                and regime_dir == -1
+                and (pos.is_trading or pos.open_filled_amount > s_decimal_0)
+            ):
+                ctrl.processed_data["b3_handed_off"] = True
+                if not pos.b3_handed_off:
+                    await self.pm.update_barriers(
+                        cfg.trading_pair,
+                        take_profit=Decimal("0.08"),
+                        time_limit=max(int(cfg.chop_funding_time_limit), 172800),
+                        trailing_stop=TrailingStop(
+                            activation_price=Decimal("0.015"),
+                            trailing_delta=Decimal("0.012"),
+                        ),
+                        use_gross_pnl_triggers=True,
+                    )
+                return False
             logger.info("[%s] Regime resumed (%s); closing %s position", cfg.trading_pair, regime_dir, pos.spec.mode)
             await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.EARLY_STOP)
             return True
+
+        # XSEC_MOM lifecycle: yield immediately on SWING signal; zero-turnover 48h rebalance
+        if pos.spec.mode == "XSEC_MOM" and (pos.is_trading or pos.open_filled_amount > s_decimal_0):
+            if ctrl.processed_data.get("signal", 0) != 0:
+                logger.info("[%s] SWING signal active; stopping XSEC_MOM position", cfg.trading_pair)
+                await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.EARLY_STOP)
+                return True
+            rebal_s = max(14400, int(cfg.xsec_rebal_hours) * 3600)
+            cur_bucket = int(now // rebal_s)
+            entry_bucket = int(pos.created_at // rebal_s)
+            side_int = 1 if pos.spec.side == TradeType.BUY else -1
+            if cur_bucket != entry_bucket and ctrl.processed_data.get("xsec_mom_signal", 0) != side_int:
+                logger.info("[%s] XSEC_MOM rebalance rotated out; closing position", cfg.trading_pair)
+                await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.EARLY_STOP)
+                return True
+            return False
 
         # Unfilled entry order: cancel if signal flipped away
         if not pos.is_trading and pos.open_filled_amount == s_decimal_0:
             side_int = 1 if pos.spec.side == TradeType.BUY else -1
             expected = (
-                ctrl.processed_data.get("chop_funding_signal", 0)
-                if pos.spec.mode == "CHOP_B3"
+                ctrl.processed_data.get("xsec_mom_signal", 0)
+                if pos.spec.mode == "XSEC_MOM"
                 else (
-                    ctrl.processed_data.get("chop_mr_signal", 0)
-                    if pos.spec.mode == "CHOP_MR"
+                    ctrl.processed_data.get("chop_funding_signal", 0)
+                    if pos.spec.mode == "CHOP_B3"
                     else (
-                        ctrl.processed_data.get("core_trend_signal", 0)
-                        if pos.spec.mode == "CORE_TREND"
-                        else ctrl.processed_data.get("signal", 0)
+                        ctrl.processed_data.get("chop_mr_signal", 0)
+                        if pos.spec.mode == "CHOP_MR"
+                        else (
+                            ctrl.processed_data.get("core_trend_signal", 0)
+                            if pos.spec.mode == "CORE_TREND"
+                            else ctrl.processed_data.get("signal", 0)
+                        )
                     )
                 )
             )
@@ -573,6 +664,9 @@ class StrategyCoordinator:
             return ctrl.chop_funding_snapshot.candle_timestamp
         if ctrl.core_snapshot is not None and ctrl.core_snapshot.signal:
             return ctrl.core_snapshot.candle_timestamp
+        if getattr(ctrl, "xsec_signal", 0):
+            rebal_s = max(14400, int(ctrl.config.xsec_rebal_hours) * 3600)
+            return float(ctrl.xsec_bucket * rebal_s)
         if ctrl.snapshot is not None:
             return ctrl.snapshot.candle_timestamp
         return None
@@ -640,7 +734,15 @@ class StrategyCoordinator:
             and ctrl.core_snapshot is not None
             and bool(ctrl.core_snapshot.signal)
         )
-        if not swing_sig and not use_chop_mr and not use_chop_b3 and not use_core_trend:
+        use_xsec_mom = (
+            swing_sig == 0
+            and not use_chop_mr
+            and not use_chop_b3
+            and not use_core_trend
+            and cfg.enable_xsec_mom
+            and bool(ctrl.xsec_signal)
+        )
+        if not swing_sig and not use_chop_mr and not use_chop_b3 and not use_core_trend and not use_xsec_mom:
             return
         if not self._can_enter(ctrl, now):
             return
@@ -654,27 +756,40 @@ class StrategyCoordinator:
                 else (
                     (ctrl.chop_funding_snapshot.signal == 1)
                     if use_chop_b3
-                    else (ctrl.core_snapshot.signal == 1)
+                    else (
+                        (ctrl.core_snapshot.signal == 1)
+                        if use_core_trend
+                        else (ctrl.xsec_signal == 1)
+                    )
                 )
             )
         )
         if not is_buy and cfg.long_only:
             return
 
-        # Global concurrent position limits (CORE_TREND runs in its own isolated slot pool)
+        # Global concurrent position limits (CORE_TREND & XSEC_MOM run in isolated slot pools)
         core_open_pairs = {
             p.trading_pair
             for p in self.pm.active_positions.values()
             if p.spec.mode == "CORE_TREND" and p.trading_pair != cfg.trading_pair
         }
+        xsec_open_pairs = {
+            p.trading_pair
+            for p in self.pm.active_positions.values()
+            if p.spec.mode == "XSEC_MOM" and p.trading_pair != cfg.trading_pair
+        }
         open_pairs = {p.trading_pair for p in self.okx.account_positions.values() if p.amount != s_decimal_0}
         open_pairs |= {o.trading_pair for o in self.okx.in_flight_orders.values() if not o.is_done}
         open_pairs |= set(self.pm.active_positions.keys())
-        other_open = (open_pairs - {cfg.trading_pair}) - core_open_pairs
+        other_open = (open_pairs - {cfg.trading_pair}) - core_open_pairs - xsec_open_pairs
 
         if use_core_trend:
             if len(core_open_pairs) >= cfg.core_trend_max_pos:
                 ctrl.processed_data["reason"] = "max_core_trend_positions"
+                return
+        elif use_xsec_mom:
+            if len(xsec_open_pairs) >= 2 * max(1, int(cfg.xsec_top_k)):
+                ctrl.processed_data["reason"] = "max_xsec_mom_positions"
                 return
         else:
             if swing_sig and getattr(ctrl.snapshot, "mode", "SWING") == "IDIO_SWING":
@@ -785,6 +900,7 @@ class StrategyCoordinator:
                 extra = {
                     "chop_funding_rate": ctrl.chop_funding_snapshot.funding_rate,
                     "chop_funding_z": ctrl.chop_funding_snapshot.funding_z,
+                    "b3_handoff_same_dir": cfg.b3_handoff_same_dir,
                 }
             elif use_core_trend:
                 csnap = ctrl.core_snapshot
@@ -819,6 +935,32 @@ class StrategyCoordinator:
                     "core_trend_atr4h": csnap.atr4h,
                     "dd_risk_mult": dd_mult,
                     "eff_risk_frac": eff_core_risk,
+                }
+            elif use_xsec_mom:
+                stop_pct = cfg.xsec_sl_pct
+                notional = xsec_mom_notional(
+                    cap=cfg.total_amount_quote,
+                    equity=effective_equity,
+                    xsec_leverage=cfg.xsec_leverage,
+                    leg_margin_ratio=cfg.xsec_leg_margin_ratio,
+                )
+                rebal_s = max(14400, int(cfg.xsec_rebal_hours) * 3600)
+                mode = "XSEC_MOM"
+                level_id = "xsec_mom_buy" if is_buy else "xsec_mom_sell"
+                candle_ts = float(ctrl.xsec_bucket * rebal_s)
+                exit_plan = TripleBarrierConfig(
+                    take_profit=None,
+                    stop_loss=stop_pct,
+                    time_limit=None,
+                    open_order_type=OrderType.LIMIT_MAKER,
+                    take_profit_order_type=OrderType.LIMIT,
+                    stop_loss_order_type=OrderType.MARKET,
+                    time_limit_order_type=OrderType.MARKET,
+                )
+                reason_tag = "xsec_mom_entry_submitted"
+                extra = {
+                    "xsec_ir72": round(ctrl.xsec_ir, 3),
+                    "xsec_bucket": ctrl.xsec_bucket,
                 }
             else:
                 snap = ctrl.snapshot

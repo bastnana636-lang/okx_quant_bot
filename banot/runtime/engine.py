@@ -17,7 +17,9 @@ import os
 import signal
 import sys
 import time
+from collections import deque
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from banot.config.secrets import load_okx_credentials
@@ -27,10 +29,11 @@ from banot.market.store import MarketDataStore
 from banot.okx import constants as C
 from banot.okx.client import OKXPerpClient
 from banot.runtime import state as bot_state
+from banot.runtime.alerts import AlertDispatcher
 from banot.runtime.logging_setup import init_logging
 from banot.storage.db import LedgerDB
 from banot.strategy.coordinator import StrategyCoordinator, required_candles_configs
-from banot.types import CloseType, PositionMode, TrackedOrder, TradeFillEvent
+from banot.types import CloseType, OrderState, PositionMode, TrackedOrder, TradeFillEvent
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,27 @@ TICK_INTERVAL_S = 1.0
 SNAPSHOT_INTERVAL_S = 2.0
 RECONCILE_INTERVAL_S = 30.0
 FUNDING_SYNC_INTERVAL_S = 300.0
+TICK_LAG_WARN_S = 2.0
+WS_DISCONNECT_ALERT_S = 60.0
+DRAWDOWN_STATE_KEY = "drawdown_state"
+EXIT_DRAWDOWN_HALT = 10
+
+
+def read_password_from_credential_dir() -> str:
+    """Read keystore password from systemd LoadCredential (``$CREDENTIALS_DIRECTORY/hbot_password``)."""
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if not cred_dir:
+        return ""
+    for fname in ("hbot_password", "banot_password"):
+        p = Path(cred_dir) / fname
+        if p.is_file():
+            try:
+                val = p.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+            except OSError:
+                pass
+    return ""
 
 
 def _sanitize_json(value: Any) -> Any:
@@ -63,6 +87,7 @@ class TradingEngine:
         password: str,
         demo: bool = False,
         ledger: Optional[LedgerDB] = None,
+        alerts: Optional[AlertDispatcher] = None,
     ):
         self.bot_config = bot_config
         self.name = bot_config.name
@@ -71,8 +96,22 @@ class TradingEngine:
 
         creds = load_okx_credentials(password)
         self.ledger = ledger or LedgerDB(db_name=self.name)
+        self.alerts = alerts or AlertDispatcher(bot_name=self.name)
+        self._order_failure_ts: deque[float] = deque()
 
         def _on_order(order: TrackedOrder) -> None:
+            if order.state == OrderState.FAILED:
+                now_ts = time.time()
+                self._order_failure_ts.append(now_ts)
+                self._prune_order_failures(now_ts)
+                if len(self._order_failure_ts) >= 3:
+                    self.alerts.notify(
+                        "ERROR",
+                        f"Repeated order failures ({len(self._order_failure_ts)} in 1h)",
+                        f"Latest: {order.trading_pair} {order.client_order_id} err={order.last_error}",
+                        dedup_key="order_failures",
+                        cooldown_s=300.0,
+                    )
             try:
                 self.ledger.record_order(
                     order,
@@ -122,7 +161,13 @@ class TradingEngine:
         )
         candles_cfgs = required_candles_configs(bot_config.pairs)
         self.market_data = MarketDataStore(self.okx, candles_cfgs)
-        self.position_manager = OKXPositionManager(self.okx, self.market_data, ledger=self.ledger)
+        self.position_manager = OKXPositionManager(
+            self.okx,
+            self.market_data,
+            ledger=self.ledger,
+            disaster_stop_multiplier=Decimal(str(bot_config.disaster_stop_multiplier)),
+            disaster_stop_fallback_pct=Decimal(str(bot_config.disaster_stop_fallback_pct)),
+        )
         self.coordinator = StrategyCoordinator(
             bot_config.pairs,
             self.okx,
@@ -134,24 +179,99 @@ class TradingEngine:
         self._stop_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
         self._running = False
+        self._exit_code: int = 0
+        self._drawdown_halted: bool = False
         self._max_global_pnl = Decimal("0")
         self._last_reconcile = 0.0
         self._last_funding_sync = 0.0
+        self._reconcile_task: Optional[asyncio.Task[None]] = None
+        self._funding_task: Optional[asyncio.Task[None]] = None
+        self._last_reconcile_ok: bool = True
+        self._last_reconcile_at: float = 0.0
+        self._last_reconcile_error: Optional[str] = None
+        self._last_tick_ms: float = 0.0
+        self._max_tick_ms: float = 0.0
+        self._ws_disconnected_since: Dict[str, Optional[float]] = {}
+
+    def _prune_order_failures(self, now: float) -> None:
+        cutoff = now - 3600.0
+        while self._order_failure_ts and self._order_failure_ts[0] < cutoff:
+            self._order_failure_ts.popleft()
+
+    def _load_drawdown_state(self) -> None:
+        saved = self.ledger.get_runtime_state(DRAWDOWN_STATE_KEY)
+        if not saved:
+            return
+        try:
+            if saved.get("max_global_pnl") is not None:
+                self._max_global_pnl = Decimal(str(saved["max_global_pnl"]))
+            self._drawdown_halted = bool(saved.get("global_halted", False))
+            ctrl_map = saved.get("controllers") or {}
+            for ctrl in self.coordinator.controllers.values():
+                entry = ctrl_map.get(ctrl.config.id)
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("max_pnl_quote") is not None:
+                    ctrl.max_pnl_quote = Decimal(str(entry["max_pnl_quote"]))
+                if entry.get("halted"):
+                    ctrl.halted = True
+            logger.info(
+                "Restored drawdown state from SQLite (max_global_pnl=%s, global_halted=%s)",
+                self._max_global_pnl,
+                self._drawdown_halted,
+            )
+        except Exception:
+            logger.exception("Failed to restore persisted drawdown state")
+
+    def _save_drawdown_state(self) -> None:
+        payload = {
+            "max_global_pnl": str(self._max_global_pnl),
+            "global_halted": self._drawdown_halted,
+            "controllers": {
+                ctrl.config.id: {
+                    "max_pnl_quote": str(ctrl.max_pnl_quote),
+                    "halted": ctrl.halted,
+                }
+                for ctrl in self.coordinator.controllers.values()
+            },
+        }
+        try:
+            self.ledger.set_runtime_state(DRAWDOWN_STATE_KEY, payload)
+        except Exception:
+            logger.exception("Failed to persist drawdown state")
 
     def request_stop(self) -> None:
         self._stop_event.set()
 
     async def start(self) -> None:
         logger.info("Starting Banot TradingEngine (%s, %d pairs, demo=%s)", self.name, len(self.bot_config.pairs), self.demo)
+        bot_state.clear_stop_request()
         await self.okx.start(start_private_ws=True)
         await self._apply_initial_exchange_settings()
         await self.market_data.start()
+        self._load_drawdown_state()
         recovered = self.position_manager.recover_from_db()
         if recovered:
             logger.info("Recovered %d active position(s) from SQLite", recovered)
+            self.alerts.notify(
+                "WARNING",
+                f"Recovered {recovered} active position(s) on startup",
+                f"Pairs: {', '.join(sorted(self.position_manager.active_positions.keys()))}",
+                dedup_key="startup_recovery",
+                cooldown_s=60.0,
+            )
+        await self.position_manager.sync_disaster_stops()
         self._running = True
         self._last_reconcile = time.time()
+        self._last_reconcile_at = self._last_reconcile
         self._last_funding_sync = time.time()
+        self.alerts.notify(
+            "INFO",
+            "Banot engine started",
+            f"name={self.name} pairs={len(self.bot_config.pairs)} demo={self.demo} recovered={recovered}",
+            dedup_key="engine_start",
+            cooldown_s=10.0,
+        )
 
     async def _apply_initial_exchange_settings(self) -> None:
         modes = {cfg.position_mode for cfg in self.bot_config.pairs}
@@ -167,6 +287,15 @@ class TradingEngine:
     async def stop(self) -> None:
         logger.info("Stopping Banot TradingEngine (%s)...", self.name)
         self._running = False
+        for task in (self._reconcile_task, self._funding_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._reconcile_task = None
+        self._funding_task = None
         try:
             cancelled = await self.position_manager.cancel_all_unfilled_entries()
             if cancelled:
@@ -182,11 +311,66 @@ class TradingEngine:
         except Exception:
             logger.exception("Error stopping OKXPerpClient")
         try:
+            self.alerts.notify(
+                "WARNING" if self._exit_code != 0 else "INFO",
+                f"Banot engine stopped (code={self._exit_code})",
+                f"name={self.name} drawdown_halted={self._drawdown_halted}",
+                dedup_key="engine_stop",
+                cooldown_s=5.0,
+            )
+            await self.alerts.flush(timeout=3.0)
+        except Exception:
+            pass
+        try:
             self.ledger.close()
         except Exception:
             logger.exception("Error closing LedgerDB")
+        bot_state.clear_stop_request()
+
+    def _build_health(self, now: float) -> Dict[str, Any]:
+        self._prune_order_failures(now)
+        streams = {
+            "private": getattr(self.okx, "_private_ws", None),
+            "public": getattr(self.market_data, "_public_ws", None),
+            "candles": getattr(getattr(self.market_data, "candles", None), "_ws", None),
+        }
+        ws_health: Dict[str, Any] = {}
+        for name, ws in streams.items():
+            if ws is None:
+                ws_health[name] = {"connected": False, "last_recv_age_s": None, "reconnects": 0}
+                continue
+            age = round(max(0.0, now - ws.last_recv_time), 2) if ws.last_recv_time > 0 else None
+            ws_health[name] = {
+                "connected": ws.is_connected,
+                "last_recv_age_s": age,
+                "reconnects": max(0, ws.connected_count - 1),
+            }
+
+        candles_max_age_s: Optional[float] = None
+        candles_store = getattr(self.market_data, "candles", None)
+        if candles_store is not None and hasattr(candles_store, "series"):
+            for ser in candles_store.series.values():
+                if len(ser) > 0:
+                    last_ts = float(ser._rows[-1][0])
+                    age = max(0.0, now - last_ts - ser.interval_s)
+                    if candles_max_age_s is None or age > candles_max_age_s:
+                        candles_max_age_s = round(age, 1)
+
+        return {
+            "loop_lag_ms": round(self._last_tick_ms, 2),
+            "max_loop_lag_ms": round(self._max_tick_ms, 2),
+            "ws": ws_health,
+            "candles_max_age_s": candles_max_age_s,
+            "reconcile_ok": self._last_reconcile_ok,
+            "last_reconcile_at": self._last_reconcile_at,
+            "last_reconcile_error": self._last_reconcile_error,
+            "order_failures_1h": len(self._order_failure_ts),
+            "server_time_offset_s": round(self.okx.auth.time_offset_s, 3),
+            "drawdown_halted": self._drawdown_halted,
+        }
 
     def build_snapshot(self, *, running: bool) -> Dict[str, Any]:
+        now = time.time()
         balances = {
             self.okx.name: {asset: float(amt) for asset, amt in self.okx.get_all_balances().items() if amt}
         }
@@ -208,7 +392,7 @@ class TradingEngine:
             "name": self.name,
             "pid": os.getpid(),
             "running": running,
-            "updated_at": time.time(),
+            "updated_at": now,
             "engine": {
                 "strategy_running": running and self._running,
                 "clock_running": running and self._running,
@@ -221,6 +405,7 @@ class TradingEngine:
                     }
                 },
             },
+            "health": self._build_health(now),
             "format_status": self.coordinator.format_status(),
         }
         if running:
@@ -238,8 +423,13 @@ class TradingEngine:
         max_glob_dd = self.bot_config.max_global_drawdown_quote
         if not max_ctrl_dd and not max_glob_dd:
             return
+        if self._drawdown_halted:
+            self._exit_code = EXIT_DRAWDOWN_HALT
+            self.request_stop()
+            return
         structured = self.coordinator.get_structured_status()["controllers"]
         global_pnl = Decimal("0")
+        state_dirty = False
         for ctrl in self.coordinator.controllers.values():
             perf = structured.get(ctrl.config.id, {}).get("performance", {})
             pnl = Decimal(str(perf.get("global_pnl_quote", 0.0)))
@@ -247,9 +437,17 @@ class TradingEngine:
             if max_ctrl_dd and not ctrl.halted:
                 if pnl > ctrl.max_pnl_quote:
                     ctrl.max_pnl_quote = pnl
+                    state_dirty = True
                 elif (ctrl.max_pnl_quote - pnl) > Decimal(str(max_ctrl_dd)):
                     logger.warning("Controller %s hit max drawdown (%.2f); halting", ctrl.config.id, max_ctrl_dd)
                     ctrl.halted = True
+                    state_dirty = True
+                    self.alerts.notify(
+                        "ERROR",
+                        f"Controller {ctrl.config.id} halted on drawdown",
+                        f"peak={ctrl.max_pnl_quote} pnl={pnl} limit={max_ctrl_dd}",
+                        dedup_key=f"ctrl_dd_{ctrl.config.id}",
+                    )
                     active = self.position_manager.get_active(ctrl.config.trading_pair)
                     if active is not None and not active.is_trading:
                         await self.position_manager.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
@@ -257,28 +455,94 @@ class TradingEngine:
         if max_glob_dd:
             if global_pnl > self._max_global_pnl:
                 self._max_global_pnl = global_pnl
+                state_dirty = True
             elif (self._max_global_pnl - global_pnl) > Decimal(str(max_glob_dd)):
                 logger.warning("Global max drawdown reached (%.2f); stopping engine", max_glob_dd)
+                self._drawdown_halted = True
+                self._exit_code = EXIT_DRAWDOWN_HALT
+                state_dirty = True
+                self.alerts.notify(
+                    "CRITICAL",
+                    "Global max drawdown reached; halting engine",
+                    f"peak={self._max_global_pnl} pnl={global_pnl} limit={max_glob_dd}",
+                    dedup_key="global_drawdown",
+                    cooldown_s=60.0,
+                )
                 self.request_stop()
 
+        if state_dirty:
+            self._save_drawdown_state()
+
+    def _check_ws_health_alerts(self, now: float) -> None:
+        streams = {
+            "private": getattr(self.okx, "_private_ws", None),
+            "public": getattr(self.market_data, "_public_ws", None),
+            "candles": getattr(getattr(self.market_data, "candles", None), "_ws", None),
+        }
+        for name, ws in streams.items():
+            if ws is None:
+                continue
+            if ws.is_connected:
+                self._ws_disconnected_since[name] = None
+            else:
+                since = self._ws_disconnected_since.get(name)
+                if since is None:
+                    self._ws_disconnected_since[name] = now
+                elif now - since >= WS_DISCONNECT_ALERT_S:
+                    self.alerts.notify(
+                        "ERROR",
+                        f"WebSocket '{name}' disconnected for {int(now - since)}s",
+                        f"url={ws.url} reconnects={max(0, ws.connected_count - 1)}",
+                        dedup_key=f"ws_down_{name}",
+                        cooldown_s=300.0,
+                    )
+
+    async def _run_reconcile_job(self) -> None:
+        try:
+            await self.okx.reconcile_state()
+            # Ensure any leverage that failed initially is retried
+            for cfg in self.bot_config.pairs:
+                if self.okx.get_leverage(cfg.trading_pair) != cfg.leverage:
+                    await self.okx.set_leverage(cfg.trading_pair, cfg.leverage)
+            self._last_reconcile_ok = True
+            self._last_reconcile_at = time.time()
+            self._last_reconcile_error = None
+            # Alert on unmanaged exchange positions
+            for ex_pos in self.okx.account_positions.values():
+                if ex_pos.amount != 0 and self.position_manager.get_active(ex_pos.trading_pair) is None:
+                    self.alerts.notify(
+                        "WARNING",
+                        f"Unmanaged exchange position on {ex_pos.trading_pair}",
+                        f"side={ex_pos.position_side.name} amount={ex_pos.amount} entry={ex_pos.entry_price}",
+                        dedup_key=f"unmanaged_pos_{ex_pos.trading_pair}",
+                        cooldown_s=600.0,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._last_reconcile_ok = False
+            self._last_reconcile_error = str(exc)
+            logger.warning("Periodic REST reconcile warning: %s", exc)
+
+    async def _run_funding_sync_job(self) -> None:
+        try:
+            await self.okx.sync_funding_payments()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Periodic funding sync warning: %s", exc)
+
     async def _maybe_reconcile(self, now: float) -> None:
+        # Run REST reconcile & funding sync in background tasks so slow network calls never stall stop-loss ticks.
         if now - self._last_reconcile >= RECONCILE_INTERVAL_S:
-            self._last_reconcile = now
-            try:
-                await self.okx.reconcile_state()
-                # Ensure any leverage that failed initially is retried
-                for cfg in self.bot_config.pairs:
-                    if self.okx.get_leverage(cfg.trading_pair) != cfg.leverage:
-                        await self.okx.set_leverage(cfg.trading_pair, cfg.leverage)
-            except Exception as exc:
-                logger.warning("Periodic REST reconcile warning: %s", exc)
+            if self._reconcile_task is None or self._reconcile_task.done():
+                self._last_reconcile = now
+                self._reconcile_task = asyncio.create_task(self._run_reconcile_job(), name="banot-reconcile")
 
         if now - self._last_funding_sync >= FUNDING_SYNC_INTERVAL_S:
-            self._last_funding_sync = now
-            try:
-                await self.okx.sync_funding_payments()
-            except Exception as exc:
-                logger.debug("Periodic funding sync warning: %s", exc)
+            if self._funding_task is None or self._funding_task.done():
+                self._last_funding_sync = now
+                self._funding_task = asyncio.create_task(self._run_funding_sync_job(), name="banot-funding-sync")
 
     async def run_forever(self) -> int:
         loop = asyncio.get_running_loop()
@@ -308,6 +572,10 @@ class TradingEngine:
         last_snap = time.monotonic()
         try:
             while not self._stop_event.is_set():
+                if bot_state.has_stop_request():
+                    logger.info("Stop request sentinel detected; shutting down gracefully")
+                    self.request_stop()
+                    break
                 t0 = time.monotonic()
                 now = time.time()
                 try:
@@ -315,10 +583,19 @@ class TradingEngine:
                     await self.coordinator.on_tick(now)
                     await self._check_drawdown_limits()
                     await self._maybe_reconcile(now)
+                    self._check_ws_health_alerts(now)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     logger.exception("Unhandled error in TradingEngine tick")
+
+                elapsed = time.monotonic() - t0
+                elapsed_ms = elapsed * 1000.0
+                self._last_tick_ms = elapsed_ms
+                if elapsed_ms > self._max_tick_ms:
+                    self._max_tick_ms = elapsed_ms
+                if elapsed >= TICK_LAG_WARN_S:
+                    logger.warning("TradingEngine tick lag %.2fs (>= %.1fs)", elapsed, TICK_LAG_WARN_S)
 
                 if time.monotonic() - last_snap >= SNAPSHOT_INTERVAL_S:
                     last_snap = time.monotonic()
@@ -327,7 +604,6 @@ class TradingEngine:
                     except Exception:
                         logger.exception("Status snapshot write failed")
 
-                elapsed = time.monotonic() - t0
                 sleep_s = max(0.05, TICK_INTERVAL_S - elapsed)
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_s)
@@ -337,7 +613,7 @@ class TradingEngine:
             await self.stop()
             await self.write_snapshot(running=False)
             bot_state.clear_pid()
-        return 0
+        return self._exit_code
 
 
 def main() -> None:
@@ -346,16 +622,24 @@ def main() -> None:
     parser.add_argument("--config", required=True)
     parser.add_argument("--demo", action="store_true", default=False)
     parser.add_argument("--log-level", default="INFO")
+    parser.add_argument("--password-stdin", action="store_true", default=False)
+    parser.add_argument("--foreground", action="store_true", default=False)
     args = parser.parse_args()
 
-    password = os.environ.get("HBOT_PASSWORD") or os.environ.get("CONFIG_PASSWORD")
+    password = ""
+    if args.password_stdin:
+        password = sys.stdin.readline().rstrip("\r\n")
+    if not password:
+        password = read_password_from_credential_dir()
+    if not password:
+        password = os.environ.get("HBOT_PASSWORD") or os.environ.get("CONFIG_PASSWORD") or ""
     os.environ.pop("HBOT_PASSWORD", None)
     os.environ.pop("CONFIG_PASSWORD", None)
     if not password:
         sys.stderr.write("HBOT_PASSWORD is not set; the engine cannot unlock the keystore.\n")
         sys.exit(4)
 
-    init_logging(bot_name=args.name, level=args.log_level, silence_console=True)
+    init_logging(bot_name=args.name, level=args.log_level, silence_console=not args.foreground)
     try:
         bot_cfg = load_bot_config(args.config)
         engine = TradingEngine(bot_cfg, password=password, demo=bool(args.demo or os.environ.get("OKX_DEMO") == "1"))

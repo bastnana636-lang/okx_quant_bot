@@ -143,11 +143,16 @@ class ManagedPosition:
     peak_gross_pnl_pct: Optional[Decimal] = None
     trailing_stop_trigger_pct: Optional[Decimal] = None
     effective_sl_floor_pct: Optional[Decimal] = None
+    b3_handed_off: bool = False
     close_retries: int = 0
     max_retries: int = 5
     recovered_entry_price: Optional[Decimal] = None
     recovered_open_amount: Decimal = s_decimal_0
     last_zero_exchange_pos_since: Optional[float] = None
+    # Exchange-side disaster stop (OKX conditional algo order with closeFraction=1)
+    disaster_stop_algo_id: Optional[str] = None
+    disaster_stop_trigger_price: Optional[Decimal] = None
+    disaster_stop_last_attempt: float = 0.0
 
     def __post_init__(self) -> None:
         if self.effective_sl_floor_pct is None and self.spec.exit_plan.stop_loss is not None:
@@ -293,6 +298,11 @@ class ManagedPosition:
             "effective_sl_floor_pct": (
                 str(self.effective_sl_floor_pct) if self.effective_sl_floor_pct is not None else None
             ),
+            "b3_handed_off": self.b3_handed_off,
+            "disaster_stop_algo_id": self.disaster_stop_algo_id,
+            "disaster_stop_trigger_price": (
+                str(self.disaster_stop_trigger_price) if self.disaster_stop_trigger_price is not None else None
+            ),
             "exit_plan": self.spec.exit_plan.model_dump(mode="json"),
         }
 
@@ -353,7 +363,14 @@ class ManagedPosition:
                 if data.get("effective_sl_floor_pct") is not None
                 else (-plan.stop_loss if plan.stop_loss is not None else None)
             ),
+            b3_handed_off=bool(data.get("b3_handed_off", False)),
             recovered_entry_price=entry_px,
             recovered_open_amount=abs(exchange_amount),
+            disaster_stop_algo_id=data.get("disaster_stop_algo_id"),
+            disaster_stop_trigger_price=(
+                Decimal(str(data["disaster_stop_trigger_price"]))
+                if data.get("disaster_stop_trigger_price") is not None
+                else None
+            ),
         )
         return pos

@@ -55,7 +55,7 @@ class OKXAuth:
         body: Optional[str] = None,
     ) -> Dict[str, str]:
         ts = (
-            datetime.datetime.fromtimestamp(self.synced_time(), datetime.UTC)
+            datetime.datetime.fromtimestamp(self.synced_time(), datetime.timezone.utc)
             .isoformat(timespec="milliseconds")
             .replace("+00:00", "Z")
         )

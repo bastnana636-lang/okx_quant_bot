@@ -420,3 +420,70 @@ async def test_c7_core_trend_4h_chandelier_trailing():
     assert pos.status == PositionStatus.CLOSING
     assert pos.close_type == CloseType.TRAILING_STOP
     assert pos.close_order is not None and pos.close_order.amount == Decimal("0.20")
+
+
+@pytest.mark.asyncio
+async def test_c9_update_barriers_cancels_tp2_and_persists_handoff(tmp_path):
+    """Verify OKXPositionManager.update_barriers promotes CHOP_B3 3%/24h -> 8%/48h+trailing and persists across restart."""
+    from banot.storage.db import LedgerDB
+
+    okx = FakeOKXClient()
+    md = FakeMarketData(Decimal("100"))
+    db = LedgerDB(tmp_path / "b3_handoff.db")
+    try:
+        pm = OKXPositionManager(okx, md, ledger=db)
+        spec = PositionSpec(
+            controller_id="okx_pmm_btc",
+            trading_pair="BTC-USDT",
+            side=TradeType.SELL,
+            amount=Decimal("2.0"),
+            entry_price=Decimal("100"),
+            leverage=10,
+            mode="CHOP_B3",
+            level_id="chop_b3_sell",
+            refresh_time_s=300,
+            created_at=1000.0,
+            exit_plan=TripleBarrierConfig(
+                stop_loss=Decimal("0.03"),
+                take_profit=Decimal("0.03"),
+                time_limit=86400,
+                trailing_stop=None,
+                take_profit_order_type=OrderType.LIMIT,
+            ),
+        )
+        pos = await pm.open_position(spec)
+        okx.fill_order(pos.open_order, Decimal("2.0"), Decimal("100"))
+        await pm.on_tick(now=1010.0)
+        assert pos.status == PositionStatus.ACTIVE
+        assert pos.tp2_order is not None
+        old_tp2_id = pos.tp2_order.client_order_id
+        assert pos.tp2_order.price == Decimal("97.0")  # short 3% TP
+
+        changed = await pm.update_barriers(
+            "BTC-USDT",
+            take_profit=Decimal("0.08"),
+            time_limit=172800,
+            trailing_stop=TrailingStop(activation_price=Decimal("0.015"), trailing_delta=Decimal("0.012")),
+            use_gross_pnl_triggers=True,
+        )
+        assert changed is True
+        assert pos.b3_handed_off is True
+        assert old_tp2_id in okx.cancelled
+        assert pos.spec.exit_plan.take_profit == Decimal("0.08")
+        assert pos.spec.exit_plan.time_limit == 172800
+        assert pos.spec.exit_plan.use_gross_pnl_triggers is True
+
+        # Next tick places new 8% TP limit order (100 * (1 - 0.08) = 92.0)
+        await pm.on_tick(now=1020.0)
+        assert pos.tp2_order is not None and pos.tp2_order.client_order_id != old_tp2_id
+        assert pos.tp2_order.price == Decimal("92.0")
+
+        # SQLite recovery preserves b3_handed_off & promoted exit_plan
+        pm2 = OKXPositionManager(okx, md, ledger=db)
+        assert pm2.recover_from_db() == 1
+        rec = pm2.get_active("BTC-USDT")
+        assert rec is not None and rec.b3_handed_off is True
+        assert rec.spec.exit_plan.take_profit == Decimal("0.08")
+        assert rec.spec.exit_plan.time_limit == 172800
+    finally:
+        db.close()

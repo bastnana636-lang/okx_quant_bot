@@ -189,8 +189,15 @@ def test_active_configs_use_champion_c7_policy_and_15x_10x_leverage():
         assert runtime.idio_risk_frac == D("0.0075")
         assert runtime.counter_macro_long_scale == D("0.50")
         assert runtime.counter_macro_short_scale == D("1.0")
-        assert runtime.max_rvol_1h == D("1.60")
-        assert runtime.rvol_climax_scale == D("0.40")
+        assert runtime.max_rvol_1h == D("1.45")
+        assert runtime.rvol_climax_scale == D("0")
+        assert runtime.breadth_contract_scale == D("0.75")
+        assert runtime.breadth_edge_thresh == D("0.75")
+        assert runtime.eu_session_scale == D("0.50")
+        assert runtime.vr_low_thresh == D("0.80")
+        assert runtime.vr_low_scale == D("0.50")
+        assert runtime.b3_handoff_same_dir is True
+        assert runtime.enable_xsec_mom is True
         assert runtime.idio_trigger_mode == "breakout"
         assert runtime.idio_breakout_bars == 144
         assert runtime.idio_max_positions == 2

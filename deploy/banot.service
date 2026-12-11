@@ -1,0 +1,39 @@
+[Unit]
+Description=Banot OKX Perpetual Trading Engine
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=bastnana
+Group=bastnana
+WorkingDirectory=/home/bastnana/quant_okx_trader
+Environment=MALLOC_ARENA_MAX=2
+Environment=PYTHONUNBUFFERED=1
+Environment=OKX_TRADER_ROOT=/home/bastnana/quant_okx_trader
+# Optional: put BANOT_ALERT_WEBHOOK_URL / BANOT_TELEGRAM_BOT_TOKEN / BANOT_TELEGRAM_CHAT_ID / OKX_HTTP_PROXY here
+EnvironmentFile=-/etc/banot/env
+# Store the keystore password in /etc/banot/password (chmod 600, owned by root:root)
+LoadCredential=hbot_password:/etc/banot/password
+
+ExecStart=/home/bastnana/quant_okx_trader/.venv/bin/python -m banot.cli.main run conf_okx_multi.yml
+
+# Auto-restart on unexpected crash, but NEVER auto-restart after global drawdown halt (exit code 10) or auth failure (4)
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=4 10
+
+KillSignal=SIGTERM
+TimeoutStopSec=45
+MemoryMax=1G
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/bastnana/quant_okx_trader/data /home/bastnana/quant_okx_trader/logs
+
+[Install]
+WantedBy=multi-user.target

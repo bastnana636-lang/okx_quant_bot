@@ -17,7 +17,7 @@ from collections import deque
 from decimal import Decimal
 from typing import Callable, Dict, List, Optional, Tuple
 
-from banot.execution.models import ManagedPosition, PositionSpec, s_decimal_0
+from banot.execution.models import ManagedPosition, PositionSpec, TrailingStop, s_decimal_0
 from banot.market.store import MarketDataStore
 from banot.okx.client import OKXPerpClient
 from banot.storage.db import LedgerDB
@@ -45,6 +45,8 @@ class OKXPositionManager:
         ledger: Optional[LedgerDB] = None,
         on_position_closed: Optional[Callable[[ManagedPosition], None]] = None,
         max_history_per_pair: int = 50,
+        disaster_stop_multiplier: Decimal = Decimal("1.5"),
+        disaster_stop_fallback_pct: Decimal = Decimal("0.15"),
     ):
         self.okx = okx_client
         self.market_data = market_data
@@ -53,6 +55,9 @@ class OKXPositionManager:
         self.active_positions: Dict[str, ManagedPosition] = {}
         self.closed_history: Dict[str, deque[ManagedPosition]] = {}
         self._max_history = max_history_per_pair
+        self.disaster_stop_multiplier = Decimal(str(disaster_stop_multiplier))
+        self.disaster_stop_fallback_pct = Decimal(str(disaster_stop_fallback_pct))
+        self.disaster_stop_retry_cooldown_s: float = 30.0
         # Live 1h and 4h ATR updated by the strategy coordinator for Chandelier trailing
         self.live_atr1h: Dict[str, Decimal] = {}
         self.live_atr4h: Dict[str, Decimal] = {}
@@ -204,6 +209,38 @@ class OKXPositionManager:
             return
         await self._initiate_close(pos, close_type)
 
+    async def update_barriers(
+        self,
+        trading_pair: str,
+        *,
+        take_profit: Optional[Decimal] = None,
+        time_limit: Optional[int] = None,
+        trailing_stop: Optional[TrailingStop] = None,
+        use_gross_pnl_triggers: Optional[bool] = None,
+    ) -> bool:
+        """Dynamically update triple-barrier parameters on an active position (e.g., B3 regime handoff)."""
+        pos = self.active_positions.get(trading_pair)
+        if pos is None or pos.is_done:
+            return False
+        tb = pos.spec.exit_plan
+        if take_profit is not None and tb.take_profit != take_profit:
+            tb.take_profit = take_profit
+            if pos.tp2_order is not None and not pos.tp2_order.is_done:
+                try:
+                    await self.okx.cancel_order(pos.trading_pair, pos.tp2_order.client_order_id)
+                    self._settle_finished_orders(pos)
+                except Exception as exc:
+                    logger.warning("[%s] Failed to cancel TP2 order during barrier upgrade: %s", pos.trading_pair, exc)
+        if time_limit is not None:
+            tb.time_limit = max(int(tb.time_limit or 0), int(time_limit))
+        if trailing_stop is not None and tb.trailing_stop is None:
+            tb.trailing_stop = trailing_stop
+        if use_gross_pnl_triggers is not None:
+            tb.use_gross_pnl_triggers = bool(use_gross_pnl_triggers)
+        pos.b3_handed_off = True
+        self._persist(pos)
+        return True
+
     async def cancel_all_unfilled_entries(self) -> int:
         """Used on graceful shutdown: cancel unfilled entry orders without dumping active swings."""
         count = 0
@@ -246,6 +283,106 @@ class OKXPositionManager:
                 logger.exception("[%s] Failed to recover persisted position; clearing stale row", pair)
                 self.ledger.delete_active_position(pair)
         return recovered
+
+    def _disaster_stop_price(self, pos: ManagedPosition) -> Optional[Decimal]:
+        """Compute exchange-side disaster stop price (strictly wider than strategy SL)."""
+        if self.disaster_stop_multiplier <= s_decimal_0 or pos.entry_price <= s_decimal_0:
+            return None
+        base_sl = pos.spec.exit_plan.stop_loss
+        if base_sl is not None and base_sl > s_decimal_0:
+            dist = base_sl * self.disaster_stop_multiplier
+        else:
+            dist = self.disaster_stop_fallback_pct
+        dist = min(dist, Decimal("0.75"))
+        if pos.spec.side == TradeType.BUY:
+            raw = pos.entry_price * (Decimal("1") - dist)
+        else:
+            raw = pos.entry_price * (Decimal("1") + dist)
+        if raw <= s_decimal_0:
+            return None
+        q = self.okx.quantize_order_price(pos.trading_pair, raw)
+        return q if q > s_decimal_0 else raw
+
+    async def _ensure_disaster_stop(self, pos: ManagedPosition, now: float) -> None:
+        if self.disaster_stop_multiplier <= s_decimal_0:
+            return
+        if pos.disaster_stop_algo_id is not None:
+            return
+        if not hasattr(self.okx, "place_disaster_stop"):
+            return
+        if now - pos.disaster_stop_last_attempt < self.disaster_stop_retry_cooldown_s:
+            return
+        trig_px = self._disaster_stop_price(pos)
+        if trig_px is None:
+            return
+        pos.disaster_stop_last_attempt = now
+        try:
+            algo_id = await self.okx.place_disaster_stop(
+                trading_pair=pos.trading_pair,
+                position_side=pos.spec.side,
+                trigger_price=trig_px,
+            )
+            pos.disaster_stop_algo_id = algo_id
+            pos.disaster_stop_trigger_price = trig_px
+            self._persist(pos)
+            logger.info(
+                "[%s] Placed exchange-side disaster stop algo=%s trigger=%s (entry=%s)",
+                pos.trading_pair,
+                algo_id,
+                trig_px,
+                pos.entry_price,
+            )
+        except Exception as exc:
+            logger.warning("[%s] Failed to place exchange-side disaster stop: %s", pos.trading_pair, exc)
+
+    async def _cancel_disaster_stop(self, pos: ManagedPosition) -> None:
+        algo_id = pos.disaster_stop_algo_id
+        if not algo_id:
+            return
+        pos.disaster_stop_algo_id = None
+        pos.disaster_stop_trigger_price = None
+        if not hasattr(self.okx, "cancel_algo_orders"):
+            return
+        try:
+            await self.okx.cancel_algo_orders([(pos.trading_pair, algo_id)])
+            logger.info("[%s] Cancelled exchange-side disaster stop algo=%s", pos.trading_pair, algo_id)
+        except Exception as exc:
+            logger.warning("[%s] Failed to cancel disaster stop algo=%s: %s", pos.trading_pair, algo_id, exc)
+
+    async def sync_disaster_stops(self) -> int:
+        """Reconcile pending exchange-side disaster stops on startup: adopt active ones, cancel orphans."""
+        if not hasattr(self.okx, "fetch_pending_disaster_stops"):
+            return 0
+        try:
+            pending = await self.okx.fetch_pending_disaster_stops()
+        except Exception as exc:
+            logger.warning("Failed to fetch pending disaster stops: %s", exc)
+            return 0
+        orphans: List[Tuple[str, str]] = []
+        adopted = 0
+        for item in pending:
+            pair = item["trading_pair"]
+            algo_id = item["algo_id"]
+            pos = self.active_positions.get(pair)
+            if pos is not None and not pos.is_done:
+                if pos.disaster_stop_algo_id is None:
+                    pos.disaster_stop_algo_id = algo_id
+                    pos.disaster_stop_trigger_price = item["trigger_price"]
+                    self._persist(pos)
+                    adopted += 1
+                elif pos.disaster_stop_algo_id != algo_id:
+                    orphans.append((pair, algo_id))
+            else:
+                ex_pos = self.okx.get_position(pair)
+                if ex_pos is None or ex_pos.amount == s_decimal_0:
+                    orphans.append((pair, algo_id))
+        if orphans and hasattr(self.okx, "cancel_algo_orders"):
+            try:
+                await self.okx.cancel_algo_orders(orphans)
+                logger.info("Cancelled %d orphan disaster stop(s) on startup", len(orphans))
+            except Exception as exc:
+                logger.warning("Failed to cancel orphan disaster stops: %s", exc)
+        return adopted
 
     # --- Main 1s Tick Driver ---
 
@@ -375,6 +512,7 @@ class OKXPositionManager:
         rem = pos.remaining_amount
         if rem <= s_decimal_0 or (min_sz > s_decimal_0 and self._quantized_amount(pos.trading_pair, rem) < min_sz):
             await self._cancel_resting_orders(pos, include_open=True)
+            await self._cancel_disaster_stop(pos)
             self._finish_position(pos, pos.close_type or CloseType.TAKE_PROFIT)
             return
 
@@ -386,10 +524,14 @@ class OKXPositionManager:
             elif now - pos.last_zero_exchange_pos_since >= 15.0 and (pos.opened_at is None or now - pos.opened_at >= 15.0):
                 logger.warning("[%s] Exchange position is flat for >15s; closing ManagedPosition as COMPLETED", pos.trading_pair)
                 await self._cancel_resting_orders(pos, include_open=True)
+                await self._cancel_disaster_stop(pos)
                 self._finish_position(pos, CloseType.COMPLETED)
                 return
         else:
             pos.last_zero_exchange_pos_since = None
+
+        # 0. Ensure an exchange-side disaster stop protects this position even if the bot crashes
+        await self._ensure_disaster_stop(pos, now)
 
         # 1. Time limit, Stop Loss, SoftBE, TP1, Trailing/Chandelier, TP2
         if await self._check_risk_barriers(pos, now):
@@ -670,13 +812,15 @@ class OKXPositionManager:
         if target_qty <= s_decimal_0 or target_qty < min_sz or (min_notional > s_decimal_0 and target_qty * tp2_px < min_notional):
             return
 
-        # If a TP2 limit order is already resting, verify its remaining size matches target_qty
+        # If a TP2 limit order is already resting, verify its remaining size and price match target
         if pos.tp2_order is not None and not pos.tp2_order.is_done:
             resting_rem = max(s_decimal_0, pos.tp2_order.amount - pos.tp2_order.executed_amount_base)
             step = self.okx.trading_rules[pos.trading_pair].min_base_amount_increment if pos.trading_pair in self.okx.trading_rules else Decimal("1e-8")
-            if abs(resting_rem - target_qty) < step:
+            px_step = self.okx.trading_rules[pos.trading_pair].min_price_increment if pos.trading_pair in self.okx.trading_rules else Decimal("1e-8")
+            px_mismatch = pos.tp2_order.price is not None and abs(pos.tp2_order.price - tp2_px) >= px_step
+            if abs(resting_rem - target_qty) < step and not px_mismatch:
                 return
-            # Quantity mismatch (e.g. after TP1 filled or partial fill): cancel & re-place
+            # Quantity or price mismatch (e.g. after TP1 filled or B3 barrier upgrade): cancel & re-place
             try:
                 await self.okx.cancel_order(pos.trading_pair, pos.tp2_order.client_order_id)
                 self._settle_finished_orders(pos)
@@ -728,6 +872,7 @@ class OKXPositionManager:
         min_sz, _ = self._min_size_and_notional(pos.trading_pair)
         rem_q = self._quantized_amount(pos.trading_pair, pos.remaining_amount)
         if rem_q <= s_decimal_0 or rem_q < min_sz:
+            await self._cancel_disaster_stop(pos)
             self._finish_position(pos, pos.close_type or CloseType.COMPLETED)
             return
 

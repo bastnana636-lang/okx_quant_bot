@@ -48,8 +48,15 @@ def test_load_real_multi_pair_bot_config():
     assert btc.tp2_lock_pct == Decimal("0.015")
     assert btc.swing_tp_pct == Decimal("0.15")
     assert btc.counter_macro_long_scale == Decimal("0.50")
-    assert btc.max_rvol_1h == Decimal("1.60")
-    assert btc.rvol_climax_scale == Decimal("0.40")
+    assert btc.max_rvol_1h == Decimal("1.45")
+    assert btc.rvol_climax_scale == Decimal("0")
+    assert btc.breadth_contract_scale == Decimal("0.75")
+    assert btc.breadth_edge_thresh == Decimal("0.75")
+    assert btc.eu_session_scale == Decimal("0.50")
+    assert btc.vr_low_thresh == Decimal("0.80")
+    assert btc.vr_low_scale == Decimal("0.50")
+    assert btc.b3_handoff_same_dir is True
+    assert btc.enable_xsec_mom is True
     assert btc.idio_trigger_mode == "breakout"
     assert btc.enable_core_trend is True
 

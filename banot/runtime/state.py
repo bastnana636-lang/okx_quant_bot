@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from banot import data_path, logs_path
 
-ENGINE_MODULE_MARKERS = ("banot.runtime.engine", "banot.cli.engine", "hummingbot.cli.engine")
+ENGINE_MODULE_MARKERS = ("banot.runtime.engine", "banot.cli.main", "banot.cli.engine")
 
 
 def bot_dir() -> Path:
@@ -35,6 +35,26 @@ def _status_file() -> Path:
 
 def _loaded_file() -> Path:
     return bot_dir() / "loaded.json"
+
+
+def stop_request_file() -> Path:
+    """Cross-platform graceful stop sentinel (especially for Windows where SIGTERM hard-kills)."""
+    return bot_dir() / "stop.req"
+
+
+def request_stop_file(pid: Optional[int] = None) -> None:
+    _atomic_write(stop_request_file(), str(pid or ""))
+
+
+def has_stop_request() -> bool:
+    return stop_request_file().exists()
+
+
+def clear_stop_request() -> None:
+    try:
+        stop_request_file().unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def log_file() -> Path:
@@ -61,6 +81,18 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+
+        if not psutil.pid_exists(pid):
+            return False
+        proc = psutil.Process(pid)
+        return proc.status() != psutil.STATUS_ZOMBIE
+    except Exception:
+        if os.name == "nt":
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

@@ -56,6 +56,8 @@ class BotConfig(BaseModel):
     controllers_config: List[str] = Field(default_factory=list)
     max_global_drawdown_quote: Optional[float] = None
     max_controller_drawdown_quote: Optional[float] = None
+    disaster_stop_multiplier: float = Field(default=1.5, ge=0.0, le=5.0)
+    disaster_stop_fallback_pct: float = Field(default=0.15, gt=0.0, lt=0.8)
     pairs: List[PairConfig] = Field(default_factory=list)
     config_file_name: str = "conf_okx_multi.yml"
 
@@ -115,6 +117,8 @@ def load_bot_config(config_name: str = "conf_okx_multi.yml", conf_dir: Optional[
         controllers_config=list(controllers_list),
         max_global_drawdown_quote=raw.get("max_global_drawdown_quote"),
         max_controller_drawdown_quote=raw.get("max_controller_drawdown_quote"),
+        disaster_stop_multiplier=float(raw.get("disaster_stop_multiplier", 1.5)),
+        disaster_stop_fallback_pct=float(raw.get("disaster_stop_fallback_pct", 0.15)),
         pairs=pairs,
         config_file_name=script_path.name,
     )

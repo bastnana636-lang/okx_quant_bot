@@ -366,3 +366,112 @@ async def test_c7_coordinator_core_trend_slot_isolation():
     assert sol_pos.spec.exit_plan.tp2_take_profit == Decimal("0.045")
     assert sol_pos.spec.exit_plan.tp2_close_pct == Decimal("0.30")
     assert sol_pos.spec.exit_plan.tp2_be_stop_loss_pct == Decimal("0.015")
+
+
+@pytest.mark.asyncio
+async def test_c9_coordinator_b3_handoff_xsec_and_vr_candles():
+    """Verify Banot StrategyCoordinator C8+C9: CHOP_B3 handoff, XSEC_MOM lifecycle, and 4h candle depth."""
+    from types import SimpleNamespace
+    from controllers.market_making.human_swing import HumanSwingSnapshot
+    from banot.strategy.coordinator import required_candles_configs
+
+    cfg_xrp = PairConfig(
+        id="c9_xrp", trading_pair="XRP-USDT", leverage=10, total_amount_quote=Decimal("200000"),
+        signal_mode="human_swing", long_only=False, chop_funding_enabled=True, b3_handoff_same_dir=True,
+        enable_xsec_mom=True, xsec_top_k=2, xsec_rebal_hours=48, xsec_leg_margin_ratio=Decimal("0.04"),
+        xsec_leverage=Decimal("1.5"), xsec_sl_pct=Decimal("0.35"), vr_low_thresh=Decimal("0.80"),
+        breadth_contract_scale=Decimal("0.75"), breadth_edge_thresh=Decimal("0.75"),
+    )
+    req_cfgs = required_candles_configs([cfg_xrp])
+    c4_req = next(c for c in req_cfgs if c.trading_pair == "XRP-USDT" and c.interval == "4h")
+    assert c4_req.max_records == 210
+
+    okx = OKXPerpClient(api_key="k", secret_key="s", passphrase="p", trading_pairs=["XRP-USDT"])
+    okx.trading_rules["XRP-USDT"] = TradingRule(
+        trading_pair="XRP-USDT", inst_id="XRP-USDT-SWAP",
+        contract_size=Decimal("0.01"), min_order_size=Decimal("0.01"),
+        min_price_increment=Decimal("0.01"), min_base_amount_increment=Decimal("0.01"),
+    )
+    okx._contract_sizes["XRP-USDT"] = Decimal("0.01")
+    okx._leverage_by_pair["XRP-USDT"] = 10
+    okx._account_balances["USDT"] = Decimal("10000")
+    okx._account_available_balances["USDT"] = Decimal("10000")
+    okx._ready_flags.update({"trading_rules": True, "balances": True, "positions": True})
+
+    md = MarketDataStore(okx, req_cfgs)
+    md.tickers["XRP-USDT"] = BookTicker("XRP-USDT", Decimal("99.95"), Decimal("100.05"), updated_at=1710000000.0)
+    placed = []
+
+    async def fake_place(**kwargs):
+        ord_ = TrackedOrder(
+            client_order_id=f"bnt_c9_{len(placed)+1}",
+            trading_pair=kwargs["trading_pair"],
+            trade_type=kwargs["side"],
+            order_type=kwargs["order_type"],
+            amount=kwargs["amount"],
+            price=kwargs.get("price") or Decimal("100"),
+            position_action=kwargs.get("position_action", PositionAction.OPEN),
+            state=OrderState.OPEN,
+        )
+        placed.append(kwargs)
+        return ord_
+
+    okx.place_order = fake_place  # type: ignore[assignment]
+    pm = OKXPositionManager(okx, md)
+    coord = StrategyCoordinator([cfg_xrp], okx, md, pm)
+    ctrl = coord.controllers["XRP-USDT"]
+
+    # 1. CHOP_B3 enters at 3%/24h; on regime_dir == -1 promotes once via pm.update_barriers; on +1 stops
+    ctrl.snapshot = HumanSwingSnapshot(
+        candle_timestamp=1709999700, signal=0, stop_pct=Decimal("0.015"), trail_trig=Decimal("0.015"),
+        trail_pb=Decimal("0.005"), atr15=Decimal("0.5"), rsi9=Decimal("50"), er4h=Decimal("0.2"),
+        eff_risk_frac=Decimal("0.015"), regime_dir=0, reason="regime_neutral",
+    )
+    ctrl.chop_funding_snapshot = SimpleNamespace(
+        candle_timestamp=1709999700, signal=-1, stop_pct=Decimal("0.030"),
+        take_profit_pct=Decimal("0.030"), funding_rate=0.0005, funding_z=2.0, reason="chop_b3_short",
+    )
+    await coord._human_swing_entry(ctrl, now=1710000000.0)
+    pos = pm.get_active("XRP-USDT")
+    assert pos is not None and pos.spec.mode == "CHOP_B3"
+    assert pos.spec.exit_plan.take_profit == Decimal("0.030")
+    assert pos.spec.exit_plan.time_limit == 86400
+    assert pos.spec.exit_plan.trailing_stop is None
+
+    pos.cum_open_filled = pos.spec.amount
+    pos.open_order = None
+    pos.status = PositionStatus.ACTIVE
+    ctrl.processed_data["regime_dir"] = -1
+    stopped = await coord._evaluate_stops(ctrl, now=1710000300.0)
+    assert stopped is False
+    assert ctrl.processed_data.get("b3_handed_off") is True
+    assert pos.b3_handed_off is True
+    assert pos.spec.exit_plan.take_profit == Decimal("0.08")
+    assert pos.spec.exit_plan.time_limit == 172800
+
+    ctrl.processed_data["regime_dir"] = 1
+    stopped_bull = await coord._evaluate_stops(ctrl, now=1710000600.0)
+    assert stopped_bull is True
+    pm.active_positions.pop("XRP-USDT", None)
+
+    # 2. XSEC_MOM lifecycle: entry -> retained on same signal at next 48h bucket -> yields immediately to SWING
+    ctrl.chop_funding_snapshot = None
+    rebal_s = 48 * 3600
+    t_xsec = float(1000 * rebal_s + 600)
+    ctrl.xsec_signal = 1
+    ctrl.xsec_ir = 2.1
+    ctrl.xsec_bucket = 1000
+    ctrl.last_entry_candle = None
+    await coord._human_swing_entry(ctrl, now=t_xsec)
+    xpos = pm.get_active("XRP-USDT")
+    assert xpos is not None and xpos.spec.mode == "XSEC_MOM"
+    assert xpos.spec.exit_plan.stop_loss == Decimal("0.35")
+    xpos.cum_open_filled = xpos.spec.amount
+    xpos.open_order = None
+    xpos.status = PositionStatus.ACTIVE
+    ctrl.processed_data["xsec_mom_signal"] = 1
+    ctrl.processed_data["signal"] = 0
+    assert await coord._evaluate_stops(ctrl, now=t_xsec + rebal_s) is False
+
+    ctrl.processed_data["signal"] = -1
+    assert await coord._evaluate_stops(ctrl, now=t_xsec + rebal_s + 60) is True

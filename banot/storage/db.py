@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import JSON, BigInteger, Column, Float, ForeignKey, Index, Integer, Text, TypeDecorator, create_engine, event
+from sqlalchemy import JSON, BigInteger, Column, Float, ForeignKey, Index, Integer, Text, TypeDecorator, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, relationship, sessionmaker
 
 from banot import data_path
@@ -118,9 +118,9 @@ class FundingPaymentRow(Base):
 
     timestamp = Column(BigInteger, primary_key=True, nullable=False)
     config_file_path = Column(Text, nullable=False)
-    market = Column(Text, nullable=False)
+    market = Column(Text, primary_key=True, nullable=False)
     rate = Column(Float, nullable=False)
-    symbol = Column(Text, nullable=False)
+    symbol = Column(Text, primary_key=True, nullable=False)
     amount = Column(Float, nullable=False)
 
 
@@ -133,6 +133,16 @@ class ActivePositionRow(Base):
     position_id = Column(Text, nullable=False)
     updated_at = Column(BigInteger, nullable=False)
     state_json = Column(Text, nullable=False)
+
+
+class RuntimeStateRow(Base):
+    """Key-value JSON store for persistent runtime state (drawdown high-water marks, halt flags, etc.)."""
+
+    __tablename__ = "RuntimeState"
+
+    key = Column(Text, primary_key=True, nullable=False)
+    updated_at = Column(BigInteger, nullable=False)
+    value_json = Column(Text, nullable=False)
 
 
 def _split_pair(pair: str) -> tuple[str, str]:
@@ -163,7 +173,49 @@ class LedgerDB:
                 cursor.close()
 
         Base.metadata.create_all(self.engine)
+        self._migrate_funding_payment_pk()
         self._session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
+
+    def _migrate_funding_payment_pk(self) -> None:
+        """Upgrade legacy single-column FundingPayment PK (timestamp) to (timestamp, market, symbol)."""
+        with self.engine.begin() as conn:
+            cols = conn.execute(text('PRAGMA table_info("FundingPayment")')).fetchall()
+            pk_cols = [row[1] for row in cols if row[5] > 0]
+            if pk_cols != ["timestamp"]:
+                return
+            conn.execute(
+                text(
+                    'CREATE TABLE "FundingPayment_new" ('
+                    "timestamp BIGINT NOT NULL, "
+                    "config_file_path TEXT NOT NULL, "
+                    "market TEXT NOT NULL, "
+                    "rate FLOAT NOT NULL, "
+                    "symbol TEXT NOT NULL, "
+                    "amount FLOAT NOT NULL, "
+                    "PRIMARY KEY (timestamp, market, symbol))"
+                )
+            )
+            conn.execute(
+                text(
+                    'INSERT OR IGNORE INTO "FundingPayment_new" '
+                    "(timestamp, config_file_path, market, rate, symbol, amount) "
+                    'SELECT timestamp, config_file_path, market, rate, symbol, amount FROM "FundingPayment"'
+                )
+            )
+            conn.execute(text('DROP TABLE "FundingPayment"'))
+            conn.execute(text('ALTER TABLE "FundingPayment_new" RENAME TO "FundingPayment"'))
+            conn.execute(
+                text(
+                    'CREATE INDEX IF NOT EXISTS fp_config_timestamp_index '
+                    'ON "FundingPayment" (config_file_path, timestamp)'
+                )
+            )
+            conn.execute(
+                text(
+                    'CREATE INDEX IF NOT EXISTS fp_market_trading_pair_timestamp_index '
+                    'ON "FundingPayment" (market, symbol, timestamp)'
+                )
+            )
 
     def session(self) -> Session:
         return self._session_factory()
@@ -261,7 +313,7 @@ class LedgerDB:
     ) -> None:
         ts_ms = int(timestamp_s * 1000)
         with self.session() as sess:
-            if sess.get(FundingPaymentRow, ts_ms) is not None:
+            if sess.get(FundingPaymentRow, (ts_ms, market, trading_pair)) is not None:
                 return
             sess.add(
                 FundingPaymentRow(
@@ -326,6 +378,35 @@ class LedgerDB:
     def delete_active_position(self, trading_pair: str) -> None:
         with self.session() as sess:
             row = sess.get(ActivePositionRow, trading_pair)
+            if row is not None:
+                sess.delete(row)
+                sess.commit()
+
+    def set_runtime_state(self, key: str, value: Dict[str, Any]) -> None:
+        now_ms = int(time.time() * 1000)
+        payload = json.dumps(value, default=str)
+        with self.session() as sess:
+            row = sess.get(RuntimeStateRow, key)
+            if row is None:
+                sess.add(RuntimeStateRow(key=key, updated_at=now_ms, value_json=payload))
+            else:
+                row.updated_at = now_ms
+                row.value_json = payload
+            sess.commit()
+
+    def get_runtime_state(self, key: str) -> Optional[Dict[str, Any]]:
+        with self.session() as sess:
+            row = sess.get(RuntimeStateRow, key)
+            if row is None:
+                return None
+            try:
+                return json.loads(row.value_json)
+            except json.JSONDecodeError:
+                return None
+
+    def delete_runtime_state(self, key: str) -> None:
+        with self.session() as sess:
+            row = sess.get(RuntimeStateRow, key)
             if row is not None:
                 sess.delete(row)
                 sess.commit()

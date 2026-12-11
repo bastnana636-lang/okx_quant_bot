@@ -30,6 +30,9 @@ from banot.config.settings import load_bot_config
 from banot.okx import constants as C
 from banot.okx.client import OKXPerpClient
 from banot.runtime import state as bot
+from banot.runtime.alerts import AlertDispatcher
+from banot.runtime.engine import DRAWDOWN_STATE_KEY, TradingEngine, read_password_from_credential_dir
+from banot.runtime.logging_setup import init_logging, rotate_child_log_if_needed
 from banot.storage.db import LedgerDB
 
 
@@ -39,6 +42,11 @@ class ExitCode(IntEnum):
     NOT_FOUND = 2
     NOT_RUNNING = 3
     AUTH_ERROR = 4
+    DEGRADED = 5
+
+
+SNAPSHOT_STALE_S = 15.0
+WS_STALE_S = 60.0
 
 
 app = typer.Typer(
@@ -51,6 +59,9 @@ app = typer.Typer(
 
 
 def _resolve_password() -> str:
+    pw = read_password_from_credential_dir()
+    if pw:
+        return pw
     pw = os.environ.get("HBOT_PASSWORD") or os.environ.get("CONFIG_PASSWORD") or ""
     if pw:
         return pw
@@ -61,6 +72,32 @@ def _resolve_password() -> str:
             if s.startswith("HBOT_PASSWORD="):
                 return s.split("=", 1)[1].strip()
     return ""
+
+
+def _snapshot_health_issues(snap: Optional[Dict[str, Any]], now: Optional[float] = None) -> List[str]:
+    """Return human-readable health issues for a running engine snapshot."""
+    if not snap:
+        return ["missing status snapshot"]
+    ts_now = time.time() if now is None else now
+    issues: List[str] = []
+    updated_at = float(snap.get("updated_at") or 0.0)
+    age = max(0.0, ts_now - updated_at) if updated_at > 0 else float("inf")
+    if age > SNAPSHOT_STALE_S:
+        issues.append(f"snapshot stale ({age:.1f}s > {SNAPSHOT_STALE_S:.0f}s)")
+    health = snap.get("health") or {}
+    ws_map = health.get("ws") or {}
+    for ws_name, info in ws_map.items():
+        if not isinstance(info, dict):
+            continue
+        if not info.get("connected"):
+            issues.append(f"ws:{ws_name} disconnected")
+        elif info.get("last_recv_age_s") is not None and float(info["last_recv_age_s"]) > WS_STALE_S:
+            issues.append(f"ws:{ws_name} silent {info['last_recv_age_s']}s")
+    if health.get("reconcile_ok") is False:
+        issues.append(f"reconcile failing ({health.get('last_reconcile_error') or 'unknown'})")
+    if health.get("drawdown_halted"):
+        issues.append("drawdown halted")
+    return issues
 
 
 def _request_fresh_snapshot(timeout: float = 5.0) -> Optional[Dict[str, Any]]:
@@ -83,32 +120,58 @@ def _request_fresh_snapshot(timeout: float = 5.0) -> Optional[Dict[str, Any]]:
     return bot.read_status()
 
 
+def _force_kill_pid(pid: int) -> None:
+    """Cross-platform hard kill (avoids AttributeError on Windows where SIGKILL does not exist)."""
+    try:
+        import psutil
+
+        psutil.Process(pid).kill()
+        return
+    except Exception:
+        pass
+    sigkill = getattr(signal, "SIGKILL", None)
+    if sigkill is not None:
+        try:
+            os.kill(pid, sigkill)
+        except OSError:
+            pass
+
+
 def _stop_running_engine(timeout: float = 30.0) -> int:
     pid = bot.read_pid()
     if pid is None:
+        bot.clear_stop_request()
         return ExitCode.NOT_RUNNING
     if not bot.is_engine_pid(pid):
         bot.clear_pid()
+        bot.clear_stop_request()
         return ExitCode.NOT_RUNNING
+
+    # Write cross-platform stop sentinel first so Windows engines shut down gracefully.
     try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        bot.clear_pid()
-        return ExitCode.NOT_RUNNING
+        bot.request_stop_file(pid)
+    except OSError:
+        pass
+    if os.name != "nt":
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            bot.clear_pid()
+            bot.clear_stop_request()
+            return ExitCode.NOT_RUNNING
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not bot.is_engine_pid(pid):
             bot.clear_pid()
+            bot.clear_stop_request()
             return ExitCode.OK
         time.sleep(0.2)
 
     # Escalate if stuck
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
+    _force_kill_pid(pid)
     bot.clear_pid()
+    bot.clear_stop_request()
     return ExitCode.OK
 
 
@@ -153,6 +216,7 @@ def start(
 
     bot.bot_dir().mkdir(parents=True, exist_ok=True)
     log_path = bot.log_file()
+    rotate_child_log_if_needed(log_path)
     started_at = time.time()
     bot.write_meta(
         {
@@ -173,12 +237,14 @@ def start(
         bot_cfg.name,
         "--config",
         bot_cfg.config_file_name,
+        "--password-stdin",
     ]
     if demo:
         cmd.append("--demo")
 
     env = dict(os.environ)
-    env["HBOT_PASSWORD"] = password
+    env.pop("HBOT_PASSWORD", None)
+    env.pop("CONFIG_PASSWORD", None)
     env["OKX_TRADER_ROOT"] = str(root_path())
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{root_path()}{os.pathsep}{existing_pp}" if existing_pp else str(root_path())
@@ -186,7 +252,7 @@ def start(
     popen_kwargs: Dict[str, Any] = {
         "cwd": str(root_path()),
         "env": env,
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.PIPE,
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
@@ -197,6 +263,12 @@ def start(
 
     with open(log_path, "ab") as log_fh:
         proc = subprocess.Popen(cmd, stdout=log_fh, stderr=log_fh, **popen_kwargs)
+    if proc.stdin is not None:
+        try:
+            proc.stdin.write((password + "\n").encode("utf-8"))
+            proc.stdin.flush()
+        finally:
+            proc.stdin.close()
 
     bot.write_pid(proc.pid)
 
@@ -216,6 +288,67 @@ def start(
     typer.echo(f"Started banot (pid={proc.pid}); still initializing (check `banot status` / `banot logs`).")
 
 
+@app.command("run")
+def run_foreground(
+    config: str = typer.Argument("conf_okx_multi.yml", help="Bot config YAML in conf/scripts/."),
+    demo: bool = typer.Option(False, "--demo", help="Run against OKX simulated trading (x-simulated-trading: 1)."),
+    replace: bool = typer.Option(False, "--replace", help="Stop any running bot before starting."),
+    log_level: str = typer.Option("INFO", "--log-level", help="Logging level (DEBUG, INFO, WARNING, ERROR)."),
+) -> None:
+    """Run the trading engine in the foreground (designed for systemd / supervisord)."""
+    try:
+        bot_cfg = load_bot_config(config)
+    except Exception as exc:
+        typer.echo(f"Invalid configuration: {exc}", err=True)
+        raise typer.Exit(ExitCode.ERROR)
+
+    password = _resolve_password()
+    if not password:
+        typer.echo(
+            "Keystore password not found (set CREDENTIALS_DIRECTORY/hbot_password, HBOT_PASSWORD, or run `banot setup`).",
+            err=True,
+        )
+        raise typer.Exit(ExitCode.AUTH_ERROR)
+    if password_verification_path().is_file() and not validate_password(ETHKeyFileSecretManger(password)):
+        typer.echo("Invalid keystore password.", err=True)
+        raise typer.Exit(ExitCode.AUTH_ERROR)
+
+    if bot.running():
+        if not replace:
+            typer.echo(f"Bot is already running (pid={bot.read_pid()}). Use --replace to restart.", err=True)
+            raise typer.Exit(ExitCode.ERROR)
+        _stop_running_engine()
+
+    bot.bot_dir().mkdir(parents=True, exist_ok=True)
+    started_at = time.time()
+    bot.write_meta(
+        {
+            "name": bot_cfg.name,
+            "file": bot_cfg.config_file_name,
+            "type": "banot",
+            "started_at": started_at,
+            "demo": demo,
+        }
+    )
+    bot.write_loaded(bot_cfg.config_file_name, "banot")
+    bot.write_pid(os.getpid())
+
+    init_logging(bot_name=bot_cfg.name, level=log_level, silence_console=False)
+    try:
+        engine = TradingEngine(bot_cfg, password=password, demo=bool(demo or os.environ.get("OKX_DEMO") == "1"))
+        rc = asyncio.run(engine.run_forever())
+    except ValueError as exc:
+        bot.clear_pid()
+        if "Invalid keystore password" in str(exc):
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(ExitCode.AUTH_ERROR)
+        raise typer.Exit(ExitCode.ERROR)
+    except Exception:
+        bot.clear_pid()
+        raise typer.Exit(ExitCode.ERROR)
+    raise typer.Exit(rc)
+
+
 @app.command("stop")
 def stop(
     timeout: float = typer.Option(30.0, "--timeout", help="Graceful stop timeout in seconds."),
@@ -232,12 +365,18 @@ def stop(
 def status(
     as_json: bool = typer.Option(False, "--json", help="Emit raw JSON snapshot."),
 ) -> None:
-    """Show current bot status, balances, open positions, and controller matrix."""
+    """Show current bot status, health, balances, open positions, and controller matrix."""
     running = bot.running()
     snap = _request_fresh_snapshot(timeout=3.0) if running else bot.read_status()
+    issues = _snapshot_health_issues(snap) if running else []
     if as_json:
-        typer.echo(json.dumps(snap or {"running": running}, indent=2, default=str))
-        raise typer.Exit(ExitCode.OK if running else ExitCode.NOT_RUNNING)
+        out = dict(snap or {"running": running})
+        if running:
+            out["health_issues"] = issues
+        typer.echo(json.dumps(out, indent=2, default=str))
+        if not running:
+            raise typer.Exit(ExitCode.NOT_RUNNING)
+        raise typer.Exit(ExitCode.DEGRADED if issues else ExitCode.OK)
 
     if not running:
         typer.echo("banot status: STOPPED")
@@ -246,7 +385,22 @@ def status(
         raise typer.Exit(ExitCode.NOT_RUNNING)
 
     assert snap is not None
-    typer.echo(f"banot status: RUNNING (name={snap.get('name')}, pid={snap.get('pid')})")
+    state_label = "DEGRADED" if issues else "RUNNING"
+    typer.echo(f"banot status: {state_label} (name={snap.get('name')}, pid={snap.get('pid')})")
+    if issues:
+        typer.echo(f"Health issues: {'; '.join(issues)}")
+    health = snap.get("health") or {}
+    if health:
+        ws_summary = ", ".join(
+            f"{k}={'up' if v.get('connected') else 'DOWN'}(re={v.get('reconnects', 0)})"
+            for k, v in (health.get("ws") or {}).items()
+            if isinstance(v, dict)
+        )
+        typer.echo(
+            f"Health: tick={health.get('loop_lag_ms', 0):.0f}ms (max {health.get('max_loop_lag_ms', 0):.0f}ms) | "
+            f"clock_offset={health.get('server_time_offset_s', 0):+.2f}s | "
+            f"ord_fail_1h={health.get('order_failures_1h', 0)} | {ws_summary}"
+        )
     balances = snap.get("balances") or {}
     for conn, bals in balances.items():
         bal_str = ", ".join(f"{k}: {v:.2f}" for k, v in bals.items())
@@ -288,6 +442,8 @@ def status(
             )
         typer.echo("\nControllers:")
         typer.echo(tabulate(rows, headers=["Pair", "State", "RSI9", "ER4H", "Realized", "Unrealized", "Reason"], tablefmt="github"))
+    if issues:
+        raise typer.Exit(ExitCode.DEGRADED)
 
 
 @app.command("logs")
@@ -413,28 +569,92 @@ def validate(
 def doctor(
     config: str = typer.Option("conf_okx_multi.yml", "--config"),
 ) -> None:
-    """Diagnose local configuration, keystore, proxy, and bot runtime state."""
-    checks = []
+    """Diagnose local configuration, keystore, permissions, risk guards, alerts, and bot runtime state."""
+    checks: List[List[str]] = []
+    cfg = None
     try:
         cfg = load_bot_config(config)
         checks.append(["Config", "OK", f"{cfg.config_file_name} ({len(cfg.pairs)} pairs)"])
     except Exception as exc:
         checks.append(["Config", "FAIL", str(exc)])
 
+    if cfg is not None:
+        if cfg.max_global_drawdown_quote or cfg.max_controller_drawdown_quote:
+            checks.append(
+                [
+                    "Drawdown limits",
+                    "OK",
+                    f"global={cfg.max_global_drawdown_quote} ctrl={cfg.max_controller_drawdown_quote}",
+                ]
+            )
+        else:
+            checks.append(["Drawdown limits", "WARN", "max_global_drawdown_quote / max_controller_drawdown_quote not set"])
+        if cfg.disaster_stop_multiplier > 0:
+            checks.append(["Disaster stop", "OK", f"exchange algo SL @ {cfg.disaster_stop_multiplier}x strategy SL"])
+        else:
+            checks.append(["Disaster stop", "WARN", "disabled (disaster_stop_multiplier=0)"])
+
     pv = password_verification_path()
     conn = okx_connector_config_path()
     checks.append(["Keystore verification", "OK" if pv.is_file() else "MISSING", str(pv)])
     checks.append(["Encrypted OKX keys", "OK" if conn.is_file() else "MISSING", str(conn)])
 
+    if os.name != "nt":
+        loose = []
+        for p in (pv, conn, root_path() / ".compose.env"):
+            if p.is_file():
+                mode = p.stat().st_mode & 0o777
+                if mode & 0o077:
+                    loose.append(f"{p.name}({oct(mode)})")
+        if loose:
+            checks.append(["Secret permissions", "WARN", f"too permissive: {', '.join(loose)} (run chmod 600)"])
+        else:
+            checks.append(["Secret permissions", "OK", "600 (owner-only)"])
+
     pw = _resolve_password()
     if pw and pv.is_file():
         ok = validate_password(ETHKeyFileSecretManger(pw))
-        checks.append(["Keystore unlock", "OK" if ok else "FAIL", "HBOT_PASSWORD verified" if ok else "wrong password"])
+        checks.append(["Keystore unlock", "OK" if ok else "FAIL", "password verified" if ok else "wrong password"])
     else:
-        checks.append(["Keystore unlock", "WARN", "HBOT_PASSWORD not loaded in env"])
+        checks.append(["Keystore unlock", "WARN", "password not loaded in env/credentials"])
 
-    checks.append(["Engine process", "RUNNING" if bot.running() else "STOPPED", f"pid={bot.read_pid()}"])
+    alerter = AlertDispatcher(bot_name=cfg.name if cfg else "banot")
+    checks.append(["Alerts", "OK" if alerter.enabled else "INFO", "configured" if alerter.enabled else "no webhook/telegram set"])
+
+    is_running = bot.running()
+    if is_running:
+        snap = bot.read_status()
+        issues = _snapshot_health_issues(snap)
+        checks.append(
+            [
+                "Engine process",
+                "FAIL" if issues else "RUNNING",
+                f"pid={bot.read_pid()}" + (f" ({'; '.join(issues)})" if issues else ""),
+            ]
+        )
+    else:
+        checks.append(["Engine process", "STOPPED", f"pid={bot.read_pid()}"])
+
     typer.echo(tabulate(checks, headers=["Check", "Status", "Detail"], tablefmt="github"))
+    if any(row[1] == "FAIL" for row in checks):
+        raise typer.Exit(ExitCode.ERROR)
+
+
+@app.command("reset-drawdown")
+def reset_drawdown(
+    name: Optional[str] = typer.Argument(None, help="Bot DB name (default: current bot)."),
+) -> None:
+    """Clear persisted drawdown high-water marks and halt flags in SQLite after manual review."""
+    db_file = bot.db_path_for(name) if name else bot.resolve_db_path()
+    if not db_file or not Path(db_file).is_file():
+        typer.echo("No trade database found.", err=True)
+        raise typer.Exit(ExitCode.NOT_FOUND)
+    db = LedgerDB(db_path=db_file)
+    try:
+        db.delete_runtime_state(DRAWDOWN_STATE_KEY)
+    finally:
+        db.close()
+    typer.echo(f"Cleared persisted drawdown state in {db_file}.")
 
 
 @app.command("setup")

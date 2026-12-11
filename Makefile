@@ -34,6 +34,18 @@ install:
 	fi
 	@echo "Done (pure Python, 0 Cython). Run: $(VENV_PY) -m banot.cli.main --help  (or make link-cli && banot --help)"
 
+install-prod:
+	@mkdir -p logs
+	@if command -v uv >/dev/null 2>&1; then \
+		uv venv $(VENV_DIR) --python 3.12; \
+		uv pip install --python $(VENV_PY) --no-build-isolation . || uv pip install --python $(VENV_PY) .; \
+	else \
+		python3 -m venv $(VENV_DIR); \
+		$(VENV_PY) -m pip install --upgrade pip; \
+		$(VENV_PY) -m pip install .; \
+	fi
+	@echo "Done (minimal runtime dependencies only)."
+
 link-cli:
 	@src="$(CURDIR)/bin/hbot-host"; dir="$${HBOT_BIN:-}"; \
 	if [ -z "$$dir" ]; then \

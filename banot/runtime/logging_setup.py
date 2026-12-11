@@ -3,11 +3,38 @@
 from __future__ import annotations
 
 import logging
+import os
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Optional
 
 from banot import logs_path
+
+DEFAULT_LOG_RETENTION_DAYS = 30
+MAX_CHILD_LOG_BYTES = 10 * 1024 * 1024
+CHILD_LOG_BACKUPS = 3
+
+
+def rotate_child_log_if_needed(
+    path: Path,
+    *,
+    max_bytes: int = MAX_CHILD_LOG_BYTES,
+    backups: int = CHILD_LOG_BACKUPS,
+) -> None:
+    """Keep detached child stdout/stderr capture (data/bot/bot.log) bounded in size."""
+    try:
+        if not path.is_file() or path.stat().st_size < max_bytes:
+            return
+    except OSError:
+        return
+    for idx in range(backups, 0, -1):
+        src = path if idx == 1 else path.with_name(f"{path.name}.{idx - 1}")
+        dst = path.with_name(f"{path.name}.{idx}")
+        if src.exists():
+            try:
+                os.replace(src, dst)
+            except OSError:
+                pass
 
 
 def init_logging(
@@ -15,6 +42,7 @@ def init_logging(
     level: str = "INFO",
     silence_console: bool = False,
     log_dir: Optional[Path] = None,
+    backup_count: Optional[int] = None,
 ) -> Path:
     """Configure root logging with daily-rotating log file logs/logs_<bot_name>.log."""
     target_dir = log_dir or logs_path()
@@ -37,11 +65,16 @@ def init_logging(
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
+    retention = (
+        backup_count
+        if backup_count is not None
+        else max(1, int(os.environ.get("BANOT_LOG_RETENTION_DAYS", str(DEFAULT_LOG_RETENTION_DAYS))))
+    )
     file_handler = TimedRotatingFileHandler(
         filename=str(log_file),
         when="D",
         interval=1,
-        backupCount=7,
+        backupCount=retention,
         encoding="utf-8",
     )
     file_handler.setFormatter(fmt)

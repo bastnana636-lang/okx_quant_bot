@@ -18,6 +18,7 @@ import aiohttp
 
 from banot.okx import constants as C
 from banot.okx.auth import OKXAuth
+from banot.okx.errors import OKXAmbiguousError, OKXRequestError
 from banot.okx.order_tracker import OrderTracker, make_client_order_id
 from banot.okx.rate_limiter import AsyncRateLimiter
 from banot.okx.ws import OKXWebSocketStream, resolve_http_proxy
@@ -37,6 +38,14 @@ from banot.types import (
 logger = logging.getLogger(__name__)
 
 s_decimal_0 = Decimal("0")
+
+DEFAULT_READ_RETRIES = 2
+DEFAULT_WRITE_RETRIES = 0
+# Rejected-before-processing errors (429 / 50011 / 50102) are always safe to retry this many times
+DEFAULT_REJECTED_RETRIES = 2
+TIME_SYNC_INTERVAL_S = 600.0
+AMBIGUOUS_QUERY_ATTEMPTS = 3
+PENDING_CREATE_GRACE_S = 10.0
 
 
 def pair_to_inst_id(trading_pair: str) -> str:
@@ -125,18 +134,24 @@ class OKXPerpClient:
         self.position_mode: PositionMode = position_mode
 
         self.auth = OKXAuth(api_key, secret_key, passphrase, is_demo=self.is_demo)
+        # Buckets are keyed by "METHOD path": OKX limits place-order (POST) and order-info (GET) on the
+        # same path independently, so they must not share one budget.
         self.rate_limiter = AsyncRateLimiter(
             limits={
-                C.EP_PLACE_ORDER: (50, 2.0),
-                C.EP_CANCEL_ORDER: (50, 2.0),
-                C.EP_ORDER_INFO: (50, 2.0),
-                C.EP_POSITIONS: (8, 2.0),
-                C.EP_ACCOUNT_BALANCE: (8, 2.0),
-                C.EP_FILLS: (50, 2.0),
-                C.EP_BILLS: (5, 1.0),
-                C.EP_CANDLES: (30, 2.0),
-                C.EP_TICKERS: (18, 2.0),
-                C.EP_INSTRUMENTS: (18, 2.0),
+                f"POST {C.EP_PLACE_ORDER}": (50, 2.0),
+                f"POST {C.EP_CANCEL_ORDER}": (50, 2.0),
+                f"GET {C.EP_ORDER_INFO}": (50, 2.0),
+                f"GET {C.EP_POSITIONS}": (8, 2.0),
+                f"GET {C.EP_ACCOUNT_BALANCE}": (8, 2.0),
+                f"GET {C.EP_FILLS}": (50, 2.0),
+                f"GET {C.EP_BILLS}": (5, 1.0),
+                f"GET {C.EP_CANDLES}": (30, 2.0),
+                f"GET {C.EP_TICKERS}": (18, 2.0),
+                f"GET {C.EP_INSTRUMENTS}": (18, 2.0),
+                f"POST {C.EP_PLACE_ALGO}": (16, 2.0),
+                f"POST {C.EP_CANCEL_ALGOS}": (16, 2.0),
+                f"GET {C.EP_ALGO_PENDING}": (16, 2.0),
+                f"GET {C.EP_SERVER_TIME}": (8, 2.0),
             }
         )
         self.order_tracker = OrderTracker(
@@ -159,6 +174,10 @@ class OKXPerpClient:
         self._last_fills_ts_ms: Optional[int] = None
         self._seen_funding_ts: Dict[str, int] = {}
         self._tickers_inflight: Optional[asyncio.Task[Dict[str, Decimal]]] = None
+        self._last_time_sync: float = 0.0
+        self.time_sync_interval_s: float = TIME_SYNC_INTERVAL_S
+        self.ambiguous_retry_delay_s: float = 1.0
+        self.rest_retry_base_delay_s: float = 0.5
         self._ready_flags: Dict[str, bool] = {
             "trading_rules": False,
             "balances": False,
@@ -296,10 +315,52 @@ class OKXPerpClient:
         endpoint: str,
         *,
         params: Optional[Dict[str, Any]] = None,
-        data: Optional[Dict[str, Any]] = None,
+        data: Optional[Any] = None,
+        auth_required: bool = False,
+        retries: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Send one OKX REST request with classified retries.
+
+        * Rejected-before-processing errors (HTTP 429, codes 50011/50061, 50102 timestamp expired) are
+          retried for every method because OKX did not act on the request.
+        * Unknown-outcome errors (timeouts, dropped connections, HTTP 5xx, system busy) are retried only
+          for GET; for writes they surface as :class:`OKXAmbiguousError` so the caller can query first.
+        """
+        method_u = method.upper()
+        is_read = method_u == "GET"
+        max_retries = retries if retries is not None else (DEFAULT_READ_RETRIES if is_read else DEFAULT_WRITE_RETRIES)
+        attempt = 0
+        while True:
+            try:
+                return await self._rest_request_once(method_u, endpoint, params=params, data=data, auth_required=auth_required)
+            except OKXAmbiguousError as exc:
+                if not is_read or attempt >= max_retries:
+                    raise
+                reason = exc
+            except OKXRequestError as exc:
+                if exc.code == C.RET_CODE_TIMESTAMP_EXPIRED and endpoint != C.EP_SERVER_TIME:
+                    logger.warning("OKX rejected request timestamp (50102); resyncing server time")
+                    await self.sync_server_time(force=True)
+                elif not (exc.http_status == 429 or exc.code in C.RET_CODES_RATE_LIMITED):
+                    raise
+                if attempt >= max(max_retries, DEFAULT_REJECTED_RETRIES):
+                    raise
+                reason = exc
+            attempt += 1
+            delay = self.rest_retry_base_delay_s * (2 ** (attempt - 1))
+            logger.info("Retrying OKX %s %s in %.2fs (attempt %d): %s", method_u, endpoint, delay, attempt, reason)
+            await asyncio.sleep(delay)
+
+    async def _rest_request_once(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        data: Optional[Any] = None,
         auth_required: bool = False,
     ) -> Dict[str, Any]:
-        await self.rate_limiter.acquire(endpoint)
+        await self.rate_limiter.acquire(f"{method} {endpoint}")
         session = await self._ensure_session()
         url = f"{self.rest_base_url}{endpoint}"
         body_str = json.dumps(data, separators=(",", ":")) if data is not None else None
@@ -310,35 +371,82 @@ class OKXPerpClient:
             headers["x-simulated-trading"] = "1"
 
         proxy = resolve_http_proxy()
-        async with session.request(
-            method=method.upper(),
-            url=url,
-            params=params,
-            data=body_str,
-            headers=headers,
-            proxy=proxy,
-        ) as resp:
-            text = await resp.text()
-            if resp.status >= 400:
-                raise IOError(f"OKX REST {method} {endpoint} HTTP {resp.status}: {text[:300]}")
+        try:
+            async with session.request(
+                method=method,
+                url=url,
+                params=params,
+                data=body_str,
+                headers=headers,
+                proxy=proxy,
+            ) as resp:
+                text = await resp.text()
+                status = resp.status
+        except asyncio.CancelledError:
+            raise
+        except (asyncio.TimeoutError, aiohttp.ClientError, ConnectionError) as exc:
+            raise OKXAmbiguousError(f"OKX REST {method} {endpoint} transport error: {exc!r}") from exc
+
+        if status == 429:
+            raise OKXRequestError(f"OKX REST {method} {endpoint} HTTP 429: {text[:300]}", code="HTTP 429", http_status=429)
+        if status >= 500:
+            raise OKXAmbiguousError(f"OKX REST {method} {endpoint} HTTP {status}: {text[:300]}", code=f"HTTP {status}", http_status=status)
+        try:
             payload = json.loads(text)
-            if isinstance(payload, dict) and payload.get("code") not in (None, C.RET_CODE_OK):
-                # Return payload for callers that inspect sCode/code (e.g. place/cancel/leverage),
-                # unless it's a top-level auth/system error without data.
-                if not payload.get("data"):
-                    raise IOError(f"OKX REST {method} {endpoint} code={payload.get('code')} msg={payload.get('msg')}")
-            return payload
+        except json.JSONDecodeError as exc:
+            if status >= 400:
+                raise OKXRequestError(f"OKX REST {method} {endpoint} HTTP {status}: {text[:300]}", http_status=status) from exc
+            raise OKXAmbiguousError(f"OKX REST {method} {endpoint} returned non-JSON body: {text[:200]}") from exc
+
+        code = str(payload.get("code")) if isinstance(payload, dict) and payload.get("code") is not None else None
+        if status >= 400:
+            raise OKXRequestError(
+                f"OKX REST {method} {endpoint} HTTP {status} code={code} msg={payload.get('msg') if isinstance(payload, dict) else ''}",
+                code=code,
+                http_status=status,
+            )
+        if code is not None and code != C.RET_CODE_OK:
+            msg = f"OKX REST {method} {endpoint} code={code} msg={payload.get('msg')}"
+            if code in C.RET_CODES_RATE_LIMITED or code == C.RET_CODE_TIMESTAMP_EXPIRED:
+                raise OKXRequestError(msg, code=code)
+            if code in C.RET_CODES_SYSTEM_BUSY and not payload.get("data"):
+                raise OKXAmbiguousError(msg, code=code)
+            # Return payload for callers that inspect sCode/code (e.g. place/cancel/leverage),
+            # unless it's a top-level auth/system error without data.
+            if not payload.get("data"):
+                raise OKXRequestError(msg, code=code)
+        return payload
 
     # --- Public & Account REST Operations ---
 
-    async def sync_server_time(self) -> None:
+    async def sync_server_time(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and self._last_time_sync and now - self._last_time_sync < 5.0:
+            return
         try:
-            resp = await self.rest_request("GET", C.EP_SERVER_TIME)
+            t0 = time.time()
+            resp = await self._rest_request_once("GET", C.EP_SERVER_TIME)
+            t1 = time.time()
             rows = resp.get("data") or []
             if rows and rows[0].get("ts"):
-                self.auth.update_server_time(int(rows[0]["ts"]))
+                # Compensate for half the round trip so the offset reflects the server clock at t1.
+                server_ms = int(rows[0]["ts"]) + int((t1 - t0) * 500)
+                prev = self.auth.time_offset_s
+                self.auth.update_server_time(server_ms)
+                self._last_time_sync = now
+                if abs(self.auth.time_offset_s) > 1.0:
+                    logger.warning(
+                        "Local clock differs from OKX by %.3fs (prev offset %.3fs); check NTP/chrony on this host",
+                        self.auth.time_offset_s,
+                        prev,
+                    )
         except Exception as exc:
             logger.warning("Failed to sync OKX server time: %s", exc)
+
+    async def maybe_resync_server_time(self) -> None:
+        """Periodic clock resync so long-running sessions never drift into 50102 timestamp errors."""
+        if time.monotonic() - self._last_time_sync >= self.time_sync_interval_s:
+            await self.sync_server_time(force=True)
 
     async def load_trading_rules(self) -> Dict[str, TradingRule]:
         resp = await self.rest_request("GET", C.EP_INSTRUMENTS, params={"instType": "SWAP"})
@@ -584,14 +692,58 @@ class OKXPerpClient:
             if not rows or rows[0].get("sCode") != C.RET_CODE_OK:
                 err_msg = rows[0].get("sMsg") if rows else resp.get("msg", "unknown order error")
                 self.order_tracker.update_state(cid, OrderState.FAILED, error=str(err_msg))
-                raise IOError(f"Error submitting order {cid} ({trading_pair}): {err_msg}")
+                raise OKXRequestError(
+                    f"Error submitting order {cid} ({trading_pair}): {err_msg}",
+                    code=str(rows[0].get("sCode")) if rows else resp.get("code"),
+                )
             ex_ord_id = str(rows[0]["ordId"])
             self.order_tracker.update_state(cid, OrderState.OPEN, exchange_order_id=ex_ord_id)
             return tracked
+        except OKXAmbiguousError as exc:
+            # The order may already be live on OKX. Never report FAILED without asking the exchange,
+            # otherwise the strategy can re-enter and double the position.
+            logger.warning("Order %s (%s) outcome unknown (%s); querying OKX by clOrdId", cid, trading_pair, exc)
+            return await self._resolve_ambiguous_order(tracked, exc)
         except Exception as exc:
             if not tracked.is_done:
                 self.order_tracker.update_state(cid, OrderState.FAILED, error=str(exc))
             raise
+
+    async def _resolve_ambiguous_order(self, tracked: TrackedOrder, cause: Exception) -> TrackedOrder:
+        """Resolve an order whose submission outcome is unknown by querying it via clOrdId.
+
+        Returns the tracked order when it exists on OKX (state synced) or when its state cannot be
+        determined yet (left PENDING_CREATE so periodic reconcile keeps polling it). Raises only when
+        OKX positively confirms that the order does not exist.
+        """
+        cid = tracked.client_order_id
+        params = {"instId": pair_to_inst_id(tracked.trading_pair), "clOrdId": cid}
+        for attempt in range(AMBIGUOUS_QUERY_ATTEMPTS):
+            await asyncio.sleep(self.ambiguous_retry_delay_s * (attempt + 1))
+            try:
+                resp = await self.rest_request("GET", C.EP_ORDER_INFO, params=params, auth_required=True)
+            except OKXRequestError as exc:
+                if exc.code == C.RET_CODE_ORDER_NOT_EXIST_QUERY:
+                    if attempt + 1 < AMBIGUOUS_QUERY_ATTEMPTS:
+                        continue  # OKX can lag briefly before a new order is queryable
+                    self.order_tracker.update_state(cid, OrderState.FAILED, error=f"not found after ambiguous submit: {cause}")
+                    raise OKXRequestError(f"Order {cid} ({tracked.trading_pair}) was not accepted by OKX: {cause}", code=exc.code) from cause
+                logger.warning("Query for ambiguous order %s failed (attempt %d): %s", cid, attempt + 1, exc)
+                continue
+            rows = resp.get("data") or []
+            if rows:
+                self._process_order_message(rows[0])
+                if tracked.state == OrderState.PENDING_CREATE:
+                    self.order_tracker.update_state(cid, OrderState.OPEN, exchange_order_id=str(rows[0].get("ordId") or ""))
+                logger.warning("Order %s (%s) exists on OKX after ambiguous submit (state=%s)", cid, tracked.trading_pair, tracked.state.name)
+                return tracked
+        logger.error(
+            "Order %s (%s) state still unknown after ambiguous submit; leaving PENDING_CREATE for reconcile",
+            cid,
+            tracked.trading_pair,
+        )
+        tracked.last_error = f"ambiguous submit: {cause}"
+        return tracked
 
     async def cancel_order(self, trading_pair: str, client_order_id: str) -> bool:
         tracked = self.order_tracker.get(client_order_id)
@@ -605,7 +757,12 @@ class OKXPerpClient:
         if tracked and not tracked.is_done:
             self.order_tracker.update_state(client_order_id, OrderState.PENDING_CANCEL)
 
-        resp = await self.rest_request("POST", C.EP_CANCEL_ORDER, data=data, auth_required=True)
+        # Cancels are idempotent (51400/51401 on repeat), so unknown-outcome errors are safe to retry.
+        try:
+            resp = await self.rest_request("POST", C.EP_CANCEL_ORDER, data=data, auth_required=True)
+        except OKXAmbiguousError:
+            await asyncio.sleep(self.ambiguous_retry_delay_s)
+            resp = await self.rest_request("POST", C.EP_CANCEL_ORDER, data=data, auth_required=True)
         rows = resp.get("data") or []
         if not rows:
             raise IOError(f"Empty cancel response for {client_order_id}: {resp}")
@@ -644,8 +801,11 @@ class OKXPerpClient:
             params["ordId"] = order.exchange_order_id
         try:
             resp = await self.rest_request("GET", C.EP_ORDER_INFO, params=params, auth_required=True)
-        except IOError as exc:
-            if C.RET_CODE_ORDER_NOT_EXIST_QUERY in str(exc):
+        except OKXRequestError as exc:
+            if exc.code == C.RET_CODE_ORDER_NOT_EXIST_QUERY:
+                # Give freshly-submitted orders a grace window before declaring them non-existent.
+                if order.state == OrderState.PENDING_CREATE and time.time() - order.created_at < PENDING_CREATE_GRACE_S:
+                    return order
                 self.order_tracker.update_state(order.client_order_id, OrderState.CANCELED)
                 return order
             raise
@@ -700,8 +860,81 @@ class OKXPerpClient:
             recorded += 1
         return recorded
 
+    # --- Exchange-side protective (algo) orders ---
+
+    async def place_disaster_stop(
+        self,
+        *,
+        trading_pair: str,
+        position_side: TradeType,
+        trigger_price: Decimal,
+        algo_client_id: Optional[str] = None,
+    ) -> str:
+        """Place a full-position, mark-price-triggered market stop on OKX; returns the algoId.
+
+        ``closeFraction=1`` makes OKX close whatever size the position has when triggered, so the
+        order never needs resizing after partial take-profits.
+        """
+        close_side = "sell" if position_side == TradeType.BUY else "buy"
+        px = self.quantize_order_price(trading_pair, trigger_price)
+        if px <= s_decimal_0:
+            raise ValueError(f"Invalid disaster stop trigger price {trigger_price} for {trading_pair}")
+        payload: Dict[str, Any] = {
+            "instId": pair_to_inst_id(trading_pair),
+            "tdMode": "cross",
+            "side": close_side,
+            "ordType": "conditional",
+            "slTriggerPx": str(px),
+            "slOrdPx": "-1",
+            "slTriggerPxType": "mark",
+            "closeFraction": "1",
+            "algoClOrdId": algo_client_id or make_client_order_id(C.DISASTER_ALGO_PREFIX),
+        }
+        if self.position_mode == PositionMode.HEDGE:
+            payload["posSide"] = "long" if position_side == TradeType.BUY else "short"
+        else:
+            payload["posSide"] = "net"
+            payload["reduceOnly"] = True
+        resp = await self.rest_request("POST", C.EP_PLACE_ALGO, data=payload, auth_required=True)
+        rows = resp.get("data") or []
+        if not rows or str(rows[0].get("sCode", C.RET_CODE_OK)) != C.RET_CODE_OK or not rows[0].get("algoId"):
+            err = rows[0].get("sMsg") if rows else resp.get("msg")
+            raise OKXRequestError(
+                f"Disaster stop rejected for {trading_pair}: {err}",
+                code=str(rows[0].get("sCode")) if rows else resp.get("code"),
+            )
+        return str(rows[0]["algoId"])
+
+    async def cancel_algo_orders(self, orders: Sequence[Tuple[str, str]]) -> None:
+        """Cancel algo orders given ``(trading_pair, algo_id)`` tuples (max 10 per OKX request)."""
+        items = [{"algoId": algo_id, "instId": pair_to_inst_id(pair)} for pair, algo_id in orders]
+        for idx in range(0, len(items), 10):
+            await self.rest_request("POST", C.EP_CANCEL_ALGOS, data=items[idx : idx + 10], auth_required=True)
+
+    async def fetch_pending_disaster_stops(self) -> List[Dict[str, Any]]:
+        """Return pending conditional algo orders created by banot (``algoClOrdId`` prefix)."""
+        resp = await self.rest_request(
+            "GET",
+            C.EP_ALGO_PENDING,
+            params={"ordType": "conditional", "instType": "SWAP"},
+            auth_required=True,
+        )
+        out = []
+        for row in resp.get("data") or []:
+            if str(row.get("algoClOrdId") or "").startswith(C.DISASTER_ALGO_PREFIX):
+                out.append(
+                    {
+                        "algo_id": str(row.get("algoId")),
+                        "trading_pair": inst_id_to_pair(str(row.get("instId") or "")),
+                        "trigger_price": Decimal(str(row.get("slTriggerPx") or "0")),
+                        "algo_client_id": str(row.get("algoClOrdId")),
+                    }
+                )
+        return out
+
     async def reconcile_state(self) -> None:
-        """Full REST reconciliation (balances, positions, active orders, recent fills)."""
+        """Full REST reconciliation (clock, balances, positions, active orders, recent fills)."""
+        await self.maybe_resync_server_time()
         await self.fetch_balances()
         await self.fetch_positions()
         await self.sync_recent_fills()

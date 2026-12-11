@@ -85,6 +85,12 @@ EP_CANCEL_ORDER = "/api/v5/trade/cancel-order"
 EP_ORDER_INFO = "/api/v5/trade/order"
 EP_OPEN_ORDERS = "/api/v5/trade/orders-pending"
 EP_FILLS = "/api/v5/trade/fills"
+EP_PLACE_ALGO = "/api/v5/trade/order-algo"
+EP_CANCEL_ALGOS = "/api/v5/trade/cancel-algos"
+EP_ALGO_PENDING = "/api/v5/trade/orders-algo-pending"
+
+# Client id prefix for exchange-side disaster stop (algo) orders
+DISASTER_ALGO_PREFIX = "bnds"
 
 # Return / sub-error codes
 RET_CODE_OK = "0"
@@ -92,6 +98,12 @@ RET_CODE_ORDER_NOT_EXISTS = "51400"
 RET_CODE_ORDER_ALREADY_CANCELED = "51401"
 RET_CODE_ORDER_NOT_EXIST_QUERY = "51603"
 RET_CODE_POSITION_SIDE_ERROR = "51000"
+
+# Top-level codes where OKX rejected the request before processing it (safe to retry, even for POST)
+RET_CODES_RATE_LIMITED = frozenset({"50011", "50061"})
+RET_CODE_TIMESTAMP_EXPIRED = "50102"
+# Transient system errors: the request outcome is unknown for writes, retryable for reads
+RET_CODES_SYSTEM_BUSY = frozenset({"50001", "50004", "50013", "50026"})
 
 FUNDING_PAYMENT_TYPE = "8"
 

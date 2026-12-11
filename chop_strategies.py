@@ -40,6 +40,7 @@ class ChopStrategyConfig:
     b3_cooldown_bars: int = 36
     max_total_chop_positions: int = 5
     smart_regime_exit: bool = True
+    handoff_same_dir_regime: bool = False
     use_real_funding: bool = True
     chop_risk_pct: Optional[float] = None
 
@@ -109,7 +110,9 @@ def precompute_chop_b3_features(
     atr15_mat = np.vstack([precomputed_regime[s]["atr15m"] for s in symbols])
     atr15_pct = atr15_mat / np.maximum(close_mat, 1e-9)
     er4h_mat = np.vstack([precomputed_regime[s]["er4h_18"] for s in symbols])
-    btc_non_trend = (~precomputed_regime[btc_sym]["btc_bull_4h"]) & (~precomputed_regime[btc_sym]["btc_bear_4h"])
+    btc_bull_4h = precomputed_regime[btc_sym]["btc_bull_4h"]
+    btc_bear_4h = precomputed_regime[btc_sym]["btc_bear_4h"]
+    btc_non_trend = (~btc_bull_4h) & (~btc_bear_4h)
 
     funding_bundle = (
         load_causal_funding_arrays(common_ts, symbols)
@@ -127,6 +130,8 @@ def precompute_chop_b3_features(
         "rsi9": rsi9_mat,
         "atr15_pct": atr15_pct,
         "er4h": er4h_mat,
+        "btc_bull_4h": btc_bull_4h,
+        "btc_bear_4h": btc_bear_4h,
         "btc_non_trend": btc_non_trend,
         "funding": funding_bundle,
     }
@@ -166,9 +171,14 @@ class ChopPortfolioManager:
         n_sym = len(symbols)
         n_bars = len(bundle["btc_non_trend"])
         self.sym_swing = np.zeros((n_sym, n_bars), dtype=bool)
+        self.sym_swing_long = np.zeros((n_sym, n_bars), dtype=bool)
+        self.sym_swing_short = np.zeros((n_sym, n_bars), dtype=bool)
         if regime_masks is not None:
             for s, (lo, sh) in regime_masks.items():
-                self.sym_swing[self.sym_to_idx[s]] = lo | sh
+                sidx = self.sym_to_idx[s]
+                self.sym_swing[sidx] = lo | sh
+                self.sym_swing_long[sidx] = lo
+                self.sym_swing_short[sidx] = sh
 
         self.positions: Dict[str, object] = {}
         self.last_exit: Dict[str, Tuple[int, bool]] = {}
@@ -287,13 +297,35 @@ class ChopPortfolioManager:
                 elif hold_bars >= max_hold:
                     exit_px, reason = c * (1.0 - self.exit_slippage), "CHOP_B3_TIME"
             else:
+                same_dir_bear = (
+                    self.cfg.handoff_same_dir_regime
+                    and (sym not in active_positions)
+                    and (not bool(self.b.get("btc_bull_4h", np.zeros(1))[i]))
+                    and (not bool(self.sym_swing_long[idx, i]))
+                    and (bool(self.b.get("btc_bear_4h", np.zeros(1))[i]) or bool(self.sym_swing_short[idx, i]))
+                )
+                if same_dir_bear and not pos.be_done:
+                    # Seamless handoff into bearish trend rider: lift TP to 8% and arm trailing once >= +1.5%
+                    pos.take_profit = min(pos.take_profit, pos.entry_price * 0.92)
+                    pos.tp_pct = 0.08
+                    pos.be_done = True
+                if pos.be_done and self.cfg.handoff_same_dir_regime:
+                    # Causal trailing stop on trough prior to current bar
+                    prior_gain = (pos.entry_price - pos.trough) / pos.entry_price
+                    if prior_gain >= 0.015:
+                        tr_s = min(pos.entry_price * 0.997, pos.trough * 1.012)
+                        pos.stop_loss = min(pos.stop_loss, tr_s)
+                    max_hold = max(max_hold, 576)  # 48h rider horizon
+                    reg_ex_eff = (sym in active_positions) or bool(self.b.get("btc_bull_4h", np.zeros(1))[i]) or bool(self.sym_swing_long[idx, i])
+                else:
+                    reg_ex_eff = reg_ex
                 if h >= pos.liq_price:
                     liq, exit_px, reason = True, pos.liq_price, "CHOP_B3_LIQ"
                 elif h >= pos.stop_loss:
-                    exit_px, reason = pos.stop_loss * (1.0 + self.exit_slippage), "CHOP_B3_SL"
+                    exit_px, reason = pos.stop_loss * (1.0 + self.exit_slippage), ("CHOP_B3_HANDOFF_TRAIL" if (pos.be_done and pos.stop_loss < pos.entry_price) else "CHOP_B3_SL")
                 elif l < pos.take_profit and i > pos.entry_bar:
                     is_tp, exit_px, reason = True, pos.take_profit, "CHOP_B3_TP"
-                elif reg_ex:
+                elif reg_ex_eff:
                     exit_px, reason = c * (1.0 + self.exit_slippage), "CHOP_B3_REGIME_EXIT"
                 elif hold_bars >= max_hold:
                     exit_px, reason = c * (1.0 + self.exit_slippage), "CHOP_B3_TIME"
