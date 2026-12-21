@@ -355,3 +355,16 @@ class OkxStabilityFixesTest(IsolatedAsyncioTestCase):
             provider.candles_feeds["okx_perpetual_ETH-USDT_1h"]._candles[-1][0] += 3600
             _ = c2._get_shared_human_swing_regime(now)
             self.assertEqual(2, spy_breadth.call_count)
+
+    async def test_fetch_all_swap_last_traded_prices_skips_empty_last(self):
+        connector = self._build_connector(["BTC-USDT", "ETH-USDT"])
+        connector._api_get = AsyncMock(return_value={
+            "data": [
+                {"instId": "BTC-USDT-SWAP", "last": "46500.5"},
+                {"instId": "NEWCOIN-USDT-SWAP", "last": ""},
+                {"instId": "NONECOIN-USDT-SWAP", "last": None},
+                {"instId": "ETH-USDT-SWAP", "last": "1540.25"},
+            ]
+        })
+        prices = await connector._fetch_all_swap_last_traded_prices()
+        self.assertEqual({"BTC-USDT": 46500.5, "ETH-USDT": 1540.25}, prices)

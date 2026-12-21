@@ -554,6 +554,15 @@ class PMMSimpleController(ControllerBase):
                         "xsec_ir72": round(self._xsec_ir, 3),
                         "xsec_bucket": self._xsec_bucket,
                     })
+                try:
+                    last_eq_ts = getattr(self.market_data_provider, "_human_swing_equity_refresh_ts", None)
+                    if not isinstance(last_eq_ts, (int, float)) or (now - last_eq_ts) >= 60.0:
+                        connector = self.market_data_provider.get_connector(self.config.connector_name)
+                        if connector is not None:
+                            self._get_live_dd_risk_mult(connector, now)
+                            self.market_data_provider._human_swing_equity_refresh_ts = float(now)
+                except Exception:
+                    pass
                 return
             candles = self.market_data_provider.get_candles_df(
                 connector_name=self.config.connector_name, trading_pair=self.config.trading_pair,
@@ -653,8 +662,8 @@ class PMMSimpleController(ControllerBase):
                 continue
             side = 1 if executor.config.side == TradeType.BUY else -1
             if is_xsec_mom and (executor.is_trading or executor.filled_amount_quote > 0):
-                # Yield cleanly to primary SWING/IDIO_SWING on ONEWAY accounts
-                if signal != 0:
+                # Yield cleanly to primary SWING/IDIO_SWING on ONEWAY accounts only if SWING can actually enter
+                if signal != 0 and self._can_swing_preempt_xsec(now, signal):
                     stops.append(StopExecutorAction(
                         controller_id=self.config.id,
                         executor_id=executor.id,
@@ -1028,6 +1037,155 @@ class PMMSimpleController(ControllerBase):
                 return None
         return None
 
+    def _classify_open_pairs(self, connector):
+        """Partition live exchange positions & in-flight orders into SWING/CHOP vs isolated CORE_TREND / XSEC_MOM pools."""
+        open_pairs = {
+            getattr(p, "trading_pair", "")
+            for p in getattr(connector, "account_positions", {}).values()
+            if getattr(p, "amount", Decimal("0")) != 0
+        }
+        for order in getattr(connector, "in_flight_orders", {}).values():
+            if not getattr(order, "is_done", True):
+                open_pairs.add(getattr(order, "trading_pair", ""))
+        raw_meta = getattr(self.market_data_provider, "_human_swing_open_risk_meta", None)
+        meta_map = raw_meta if isinstance(raw_meta, dict) else {}
+        core_open_pairs = {
+            p
+            for p in open_pairs
+            if p != self.config.trading_pair
+            and isinstance(meta_map.get(p), dict)
+            and meta_map[p].get("mode") == "CORE_TREND"
+        }
+        xsec_open_pairs = {
+            p
+            for p in open_pairs
+            if p != self.config.trading_pair
+            and isinstance(meta_map.get(p), dict)
+            and meta_map[p].get("mode") == "XSEC_MOM"
+        }
+        # Also honor pending CORE_TREND / XSEC_MOM entries registered in shared meta before order ack
+        for p, m in meta_map.items():
+            if p != self.config.trading_pair and isinstance(m, dict):
+                if m.get("mode") == "CORE_TREND":
+                    core_open_pairs.add(p)
+                elif m.get("mode") == "XSEC_MOM":
+                    xsec_open_pairs.add(p)
+        other_open = (open_pairs - {self.config.trading_pair}) - core_open_pairs - xsec_open_pairs
+        return open_pairs, other_open, core_open_pairs, xsec_open_pairs, meta_map
+
+    def _swing_slot_block_reason(
+        self,
+        open_pairs,
+        other_open,
+        meta_map,
+        is_swing_signal: bool,
+    ) -> Optional[str]:
+        """Return blocking reason string if SWING/CHOP concurrent slot or BTC-deprioritization gate rejects entry."""
+        config = self.config
+        if is_swing_signal and self._snapshot is not None and getattr(self._snapshot, "mode", "SWING") == "IDIO_SWING":
+            idio_open = sum(
+                1
+                for p in other_open
+                if isinstance(meta_map.get(p), dict) and meta_map[p].get("mode") == "IDIO_SWING"
+            )
+            if idio_open >= int(getattr(config, "idio_max_positions", 2)):
+                return "max_idio_positions"
+        if bool(getattr(config, "recycle_tp1_slots", False)):
+            max_tot = int(getattr(config, "max_total_swing_positions", 6))
+            if len(other_open) >= max_tot:
+                return "max_total_swing_positions"
+            unprot_other = set()
+            for op_pair in other_open:
+                m = meta_map.get(op_pair)
+                is_tp1_prot = False
+                if isinstance(m, dict) and m.get("mode", "SWING") in ("SWING", "IDIO_SWING"):
+                    ep = float(m.get("entry_price") or 0)
+                    slp = float(m.get("stop_loss") or 0)
+                    sd_i = int(m.get("side") or 0)
+                    if ep > 0 and slp > 0 and ((sd_i > 0 and slp > ep) or (sd_i < 0 and slp < ep)):
+                        is_tp1_prot = True
+                if not is_tp1_prot:
+                    unprot_other.add(op_pair)
+            if len(unprot_other) >= config.max_positions:
+                return "max_concurrent_positions"
+        else:
+            if len(other_open) >= config.max_positions:
+                return "max_concurrent_positions"
+
+        # P1c: In broad market resonance, deprioritize BTC when altcoin candidates compete for final slots
+        if (
+            is_swing_signal
+            and self._snapshot is not None
+            and bool(getattr(config, "deprioritize_btc_broad", False))
+            and config.trading_pair == "BTC-USDT"
+            and not getattr(self._snapshot, "is_solo", False)
+            and len(other_open) >= max(0, config.max_positions - 1)
+        ):
+            raw_xsec = getattr(self.market_data_provider, "_human_swing_xsec_scores", None)
+            xsec = raw_xsec if isinstance(raw_xsec, dict) else {}
+            cur_ts = float(self._snapshot.candle_timestamp)
+            has_alt_cand = any(
+                p != "BTC-USDT" and p not in open_pairs and vals[0] == cur_ts
+                for p, vals in xsec.items()
+            )
+            if has_alt_cand:
+                return "btc_deprioritized_for_alt_leader"
+        return None
+
+    def _can_swing_preempt_xsec(self, now: float, signal: int) -> bool:
+        """Return True only when a SWING/IDIO_SWING signal can pass entry gates so XSEC_MOM does not churn."""
+        if self.config.manual_kill_switch or not signal:
+            return False
+        is_buy = signal == 1
+        if not is_buy and self.config.long_only:
+            return False
+        if any(position.amount != 0 for position in self.positions_held):
+            return False
+        if now < self._cooldown_until:
+            return False
+        if self._snapshot is not None and self._snapshot.candle_timestamp == self._last_entry_candle:
+            return False
+        connector = self.market_data_provider.get_connector(self.config.connector_name)
+        if connector is None:
+            return False
+        if connector.get_leverage(self.config.trading_pair) != self.config.leverage:
+            return False
+        open_pairs, other_open, _, _, meta_map = self._classify_open_pairs(connector)
+        if self._swing_slot_block_reason(open_pairs, other_open, meta_map, is_swing_signal=True) is not None:
+            return False
+        try:
+            from controllers.market_making.human_swing import cap_swing_risk_fraction
+
+            usable_equity, _ = self._resolve_equity_and_margin_cap(connector, self.config.leverage)
+            effective_equity = usable_equity if usable_equity is not None else self.config.total_amount_quote
+            total_eq_ref = self._resolve_total_account_equity(connector) or effective_equity
+            dd_mult = self._get_live_dd_risk_mult(connector, now)
+            base_risk = self._snapshot.eff_risk_frac if self._snapshot is not None else self.config.risk_frac
+            regime_cache = getattr(self.market_data_provider, "_human_swing_regime_cache", None)
+            pair_corrs = regime_cache.get("pair_corrs", {}) if isinstance(regime_cache, dict) else {}
+            capped_risk = cap_swing_risk_fraction(
+                base_eff_risk=base_risk * dd_mult,
+                candidate_sign=1.0 if is_buy else -1.0,
+                candidate_corr=float(
+                    pair_corrs.get(
+                        self.config.trading_pair,
+                        1.0 if self.config.trading_pair == "BTC-USDT" else 0.75,
+                    )
+                ),
+                account_positions=getattr(connector, "account_positions", {}) or {},
+                in_flight_orders=getattr(connector, "in_flight_orders", {}) or {},
+                open_risk_meta=meta_map,
+                pair_corrs=pair_corrs,
+                equity=float(total_eq_ref),
+                settings=self.config,
+                exclude_pair=self.config.trading_pair,
+            )
+            if capped_risk is None:
+                return False
+        except (ValueError, ArithmeticError):
+            return False
+        return True
+
     def _resolve_equity_and_margin_cap(self, connector, leverage: int) -> Tuple[Optional[Decimal], Optional[Decimal]]:
         """Return (usable_equity, max_available_notional) accounting for occupied margin."""
         total = self._read_decimal_balance(connector, "get_balance")
@@ -1228,37 +1386,7 @@ class PMMSimpleController(ControllerBase):
             return []
 
         # Enforce global concurrent position limits (CORE_TREND & XSEC_MOM run in isolated slot pools)
-        open_pairs = {
-            getattr(p, "trading_pair", "")
-            for p in getattr(connector, "account_positions", {}).values()
-            if getattr(p, "amount", Decimal("0")) != 0
-        }
-        for order in getattr(connector, "in_flight_orders", {}).values():
-            if not getattr(order, "is_done", True):
-                open_pairs.add(getattr(order, "trading_pair", ""))
-        meta_map = getattr(provider, "_human_swing_open_risk_meta", None) or {}
-        core_open_pairs = {
-            p
-            for p in open_pairs
-            if p != config.trading_pair
-            and isinstance(meta_map.get(p), dict)
-            and meta_map[p].get("mode") == "CORE_TREND"
-        }
-        xsec_open_pairs = {
-            p
-            for p in open_pairs
-            if p != config.trading_pair
-            and isinstance(meta_map.get(p), dict)
-            and meta_map[p].get("mode") == "XSEC_MOM"
-        }
-        # Also honor pending CORE_TREND / XSEC_MOM entries registered in shared meta before order ack
-        for p, m in meta_map.items():
-            if p != config.trading_pair and isinstance(m, dict):
-                if m.get("mode") == "CORE_TREND":
-                    core_open_pairs.add(p)
-                elif m.get("mode") == "XSEC_MOM":
-                    xsec_open_pairs.add(p)
-        other_open = (open_pairs - {config.trading_pair}) - core_open_pairs - xsec_open_pairs
+        open_pairs, other_open, core_open_pairs, xsec_open_pairs, meta_map = self._classify_open_pairs(connector)
 
         if use_core_trend:
             if len(core_open_pairs) >= int(getattr(config, "core_trend_max_pos", 2)):
@@ -1270,56 +1398,14 @@ class PMMSimpleController(ControllerBase):
                 self.processed_data["reason"] = "max_xsec_mom_positions"
                 return []
         else:
-            if swing_sig and getattr(self._snapshot, "mode", "SWING") == "IDIO_SWING":
-                idio_open = sum(
-                    1
-                    for p in other_open
-                    if isinstance(meta_map.get(p), dict) and meta_map[p].get("mode") == "IDIO_SWING"
-                )
-                if idio_open >= int(getattr(config, "idio_max_positions", 2)):
-                    self.processed_data["reason"] = "max_idio_positions"
-                    return []
-            if bool(getattr(config, "recycle_tp1_slots", False)):
-                max_tot = int(getattr(config, "max_total_swing_positions", 6))
-                if len(other_open) >= max_tot:
-                    self.processed_data["reason"] = "max_total_swing_positions"
-                    return []
-                unprot_other = set()
-                for op_pair in other_open:
-                    m = meta_map.get(op_pair)
-                    is_tp1_prot = False
-                    if isinstance(m, dict) and m.get("mode", "SWING") in ("SWING", "IDIO_SWING"):
-                        ep = float(m.get("entry_price") or 0)
-                        slp = float(m.get("stop_loss") or 0)
-                        sd_i = int(m.get("side") or 0)
-                        if ep > 0 and slp > 0 and ((sd_i > 0 and slp > ep) or (sd_i < 0 and slp < ep)):
-                            is_tp1_prot = True
-                    if not is_tp1_prot:
-                        unprot_other.add(op_pair)
-                if len(unprot_other) >= config.max_positions:
-                    self.processed_data["reason"] = "max_concurrent_positions"
-                    return []
-            else:
-                if len(other_open) >= config.max_positions:
-                    self.processed_data["reason"] = "max_concurrent_positions"
-                    return []
-
-        # P1c: In broad market resonance, deprioritize BTC when altcoin candidates compete for final slots
-        if (
-            swing_sig
-            and bool(getattr(config, "deprioritize_btc_broad", False))
-            and config.trading_pair == "BTC-USDT"
-            and not getattr(self._snapshot, "is_solo", False)
-            and len(other_open) >= max(0, config.max_positions - 1)
-        ):
-            xsec = getattr(provider, "_human_swing_xsec_scores", None) or {}
-            cur_ts = float(self._snapshot.candle_timestamp)
-            has_alt_cand = any(
-                p != "BTC-USDT" and p not in open_pairs and vals[0] == cur_ts
-                for p, vals in xsec.items()
+            block_reason = self._swing_slot_block_reason(
+                open_pairs=open_pairs,
+                other_open=other_open,
+                meta_map=meta_map,
+                is_swing_signal=bool(swing_sig),
             )
-            if has_alt_cand:
-                self.processed_data["reason"] = "btc_deprioritized_for_alt_leader"
+            if block_reason is not None:
+                self.processed_data["reason"] = block_reason
                 return []
 
         try:

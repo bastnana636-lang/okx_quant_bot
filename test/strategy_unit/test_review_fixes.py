@@ -227,3 +227,36 @@ def test_strategy_v2_base_has_get_structured_status():
     assert "positions_held" in src
     assert "signals" in src
     assert "executors" in src
+
+
+def test_okx_fetch_all_swap_last_traded_prices_skips_empty_last():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    tree = ast.parse((ROOT / "hummingbot/connector/derivative/okx_perpetual/okx_perpetual_derivative.py").read_text())
+    fn_node = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == "_fetch_all_swap_last_traded_prices"
+    )
+    const_ns = SimpleNamespace(
+        REST_LATEST_SYMBOL_INFORMATION={"endpoint": "/market/tickers"},
+        ENDPOINT="endpoint",
+    )
+    scope = {"Dict": Dict, "CONSTANTS": const_ns}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "okx_perpetual_derivative.py", "exec"), scope)
+    fetch_fn = scope["_fetch_all_swap_last_traded_prices"]
+
+    connector = SimpleNamespace(
+        _api_get=AsyncMock(return_value={
+            "data": [
+                {"instId": "BTC-USDT-SWAP", "last": "46500.5"},
+                {"instId": "NEWCOIN-USDT-SWAP", "last": ""},
+                {"instId": "NONECOIN-USDT-SWAP", "last": None},
+                {"instId": "BADCOIN-USDT-SWAP", "last": "n/a"},
+                {"instId": "ETH-USDT-SWAP", "last": "1540.25"},
+            ]
+        })
+    )
+    prices = asyncio.run(fetch_fn(connector))
+    assert prices == {"BTC-USDT": 46500.5, "ETH-USDT": 1540.25}

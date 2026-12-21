@@ -328,7 +328,16 @@ class OkxPerpetualDerivative(PerpetualDerivativePyBase):
             params=params,
         )
 
-        last_traded_prices = {ticker["instId"].replace("-SWAP", ""): float(ticker["last"]) for ticker in resp_json["data"]}
+        last_traded_prices: Dict[str, float] = {}
+        for ticker in resp_json.get("data") or []:
+            inst_id = ticker.get("instId")
+            raw_last = ticker.get("last")
+            if not inst_id or raw_last in (None, ""):
+                continue
+            try:
+                last_traded_prices[inst_id.replace("-SWAP", "")] = float(raw_last)
+            except (TypeError, ValueError):
+                continue
         return last_traded_prices
 
     async def _get_last_traded_price(self, trading_pair: str) -> float:

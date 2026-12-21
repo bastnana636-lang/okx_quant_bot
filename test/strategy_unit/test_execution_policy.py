@@ -1334,6 +1334,110 @@ def test_position_executor_update_barriers_cancels_tp_and_extends_limit(policy):
     assert pe._b3_handed_off is True
 
 
+def test_xsec_mom_does_not_yield_when_swing_blocked_by_slots(policy):
+    from controllers.market_making.human_swing import HumanSwingSnapshot
+
+    provider = MagicMock()
+    rebal_s = 48 * 3600
+    t0 = float(1000 * rebal_s + 600)
+    provider.time.return_value = t0 + 1800
+    provider.ready = True
+    connector = provider.get_connector.return_value
+    connector.in_flight_orders = {}
+    connector.get_leverage.return_value = 10
+    connector.get_balance.return_value = D("10000")
+    connector.get_available_balance.return_value = D("9000")
+    # 3 unprotected positions on other pairs saturate max_positions=3
+    connector.account_positions = {
+        "DOGE-USDT": SimpleNamespace(trading_pair="DOGE-USDT", amount=D("100"), unrealized_pnl=D("0")),
+        "AVAX-USDT": SimpleNamespace(trading_pair="AVAX-USDT", amount=D("-10"), unrealized_pnl=D("0")),
+        "ZEC-USDT": SimpleNamespace(trading_pair="ZEC-USDT", amount=D("1"), unrealized_pnl=D("0")),
+    }
+    provider._human_swing_open_risk_meta = {}
+    provider._human_swing_regime_cache = {}
+
+    config = policy.PMMSimpleConfig(
+        id="test_xsec_guard", trading_pair="SUI-USDT", total_amount_quote="300000", leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac="0.015", swing_tp_pct="0.15",
+        max_positions=3, recycle_tp1_slots=True, max_total_swing_positions=6,
+        enable_xsec_mom=True, xsec_top_k=2, xsec_rebal_hours=48,
+    )
+    controller = policy.PMMSimpleController(config, provider)
+    controller._snapshot = HumanSwingSnapshot(
+        candle_timestamp=t0 + 1500, signal=1, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("0.01"),
+        rsi9=D("45.0"), er4h=D("0.30"), eff_risk_frac=D("0.015"),
+        regime_dir=1, reason="entry_candidate",
+    )
+    xsec_exec = SimpleNamespace(
+        id="ex_xsec_sui", is_active=True, is_trading=True, filled_amount_quote=D("400"),
+        timestamp=t0, config=SimpleNamespace(level_id="xsec_mom_buy", side=TradeType.BUY),
+    )
+    controller.executors_info = [xsec_exec]
+    controller.processed_data = {
+        "signal": 1, "chop_mr_signal": 0, "chop_funding_signal": 0,
+        "core_trend_signal": 0, "xsec_mom_signal": 1, "regime_dir": 1,
+    }
+
+    # Blocked by 3 open unprotected positions -> must NOT churn XSEC_MOM
+    assert controller.stop_actions_proposal() == []
+
+    # Free one slot (only 2 open positions < max_positions=3) -> now SWING can enter and XSEC yields
+    del connector.account_positions["ZEC-USDT"]
+    stops = controller.stop_actions_proposal()
+    assert len(stops) == 1 and stops[0].executor_id == "ex_xsec_sui"
+
+
+def test_equity_curve_state_refreshes_periodically_in_update_processed_data(policy, tmp_path):
+    import json
+    import numpy as np
+    from unittest.mock import patch
+    from controllers.market_making import human_swing as hs_mod
+    from controllers.market_making.human_swing import HumanSwingSnapshot
+
+    eq_file = tmp_path / "equity_curve_state.json"
+    t0 = 1797785400.0
+    provider = MagicMock()
+    provider.ready = True
+    provider.time.return_value = t0
+    provider.get_price_by_type.return_value = D("100.0")
+    provider._human_swing_equity_refresh_ts = None
+    provider._human_swing_equity_state = None
+    connector = provider.get_connector.return_value
+    connector.get_balance.return_value = D("450.25")
+    connector.account_positions = {
+        "BTC-USDT": SimpleNamespace(trading_pair="BTC-USDT", amount=D("0.01"), unrealized_pnl=D("-2.25")),
+    }
+
+    config = policy.PMMSimpleConfig(
+        id="test_eq_refresh", trading_pair="BTC-USDT", total_amount_quote="300000", leverage=10,
+        signal_mode="human_swing", equity_state_file=str(eq_file),
+        chop_mr_enabled=False, chop_funding_enabled=False,
+        enable_core_trend=False, enable_xsec_mom=False,
+    )
+    controller = policy.PMMSimpleController(config, provider)
+    dummy_candles = np.zeros((2, 5), dtype=np.float64)
+    neutral_snap = HumanSwingSnapshot(
+        candle_timestamp=t0 - 300, signal=0, stop_pct=D("0.015"),
+        trail_trig=D("0.015"), trail_pb=D("0.0056"), atr15=D("1.0"),
+        rsi9=D("50.0"), er4h=D("0.15"), eff_risk_frac=D("0.015"),
+        regime_dir=0, reason="regime_neutral",
+    )
+
+    with patch.object(controller, "_get_candle_source", return_value=dummy_candles), \
+         patch.object(controller, "_get_shared_human_swing_regime", return_value=(None, None)), \
+         patch.object(hs_mod, "human_swing_snapshot", return_value=neutral_snap):
+        import asyncio
+        asyncio.run(controller.update_processed_data())
+
+    assert eq_file.exists()
+    saved = json.loads(eq_file.read_text(encoding="utf-8"))
+    assert saved["peak_equity"] == 448.0
+    assert saved["last_day"] in saved["daily_close"]
+    assert saved["daily_close"][saved["last_day"]] == 448.0
+
+
+
 
 
 
