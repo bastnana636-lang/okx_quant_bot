@@ -530,7 +530,7 @@ class PositionExecutor(ExecutorBase):
         else:
             price = Decimal("NaN")
             quote_target = self.config.triple_barrier_config.take_profit_quote
-            if self.close_type in (CloseType.TAKE_PROFIT, CloseType.EARLY_STOP) and self.open_filled_amount > 0:
+            if self.close_type == CloseType.TAKE_PROFIT and self.open_filled_amount > 0:
                 target = quote_target
                 if target is None and self.config.triple_barrier_config.take_profit:
                     target = self.config.triple_barrier_config.take_profit * self.open_filled_amount_quote
@@ -852,7 +852,12 @@ class PositionExecutor(ExecutorBase):
         tp1_reserved = Decimal("0")
         tp1_ord = getattr(self, "_tp1_limit_order", None)
         if tp1_ord is not None and not tp1_ord.is_done:
-            tp1_reserved = max(Decimal("0"), tp1_ord.amount - tp1_ord.executed_amount_base)
+            tp1_inflight = getattr(tp1_ord, "order", None)
+            tp1_total = getattr(tp1_inflight, "amount", None) if tp1_inflight is not None else getattr(tp1_ord, "amount", None)
+            if tp1_total is None and getattr(tb, "tp1_close_pct", None) is not None:
+                tp1_total, _ = self._quantized_tp1_amounts(tb.tp1_close_pct)
+            if tp1_total is not None:
+                tp1_reserved = max(Decimal("0"), Decimal(str(tp1_total)) - tp1_ord.executed_amount_base)
         avail_rem = max(Decimal("0"), self.amount_to_close - tp1_reserved)
         base_qty = self.open_filled_amount if self.open_filled_amount > Decimal("0") else self.amount_to_close
         raw_tp2 = min(avail_rem, base_qty * tp2_close)

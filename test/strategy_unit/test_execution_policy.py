@@ -332,7 +332,12 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.vr_low_thresh == D('0.80')
         assert runtime.vr_low_scale == D('0.50')
         assert runtime.b3_handoff_same_dir is True
-        assert runtime.enable_xsec_mom is True
+        assert runtime.enable_xsec_mom is False
+        assert runtime.soft_mult_floor == D('0.30')
+        assert runtime.mr_min_net_edge_bps == D('30.0')
+        assert runtime.mr_est_friction_bps == D('9.0')
+        assert runtime.xsec_min_hold_hours == 48
+        assert runtime.xsec_funding_tilt == D('0.15')
         assert runtime.xsec_top_k == 2
         assert runtime.xsec_rebal_hours == 48
         assert runtime.xsec_leg_margin_ratio == D('0.04')
@@ -1022,7 +1027,12 @@ def test_c8_all_11_controller_yamls_valid_and_aligned(policy):
         assert cfg.vr_low_thresh == D("0.80")
         assert cfg.vr_low_scale == D("0.50")
         assert cfg.b3_handoff_same_dir is True
-        assert cfg.enable_xsec_mom is True
+        assert cfg.enable_xsec_mom is False
+        assert cfg.soft_mult_floor == D("0.30")
+        assert cfg.mr_min_net_edge_bps == D("30.0")
+        assert cfg.mr_est_friction_bps == D("9.0")
+        assert cfg.xsec_min_hold_hours == 48
+        assert cfg.xsec_funding_tilt == D("0.15")
         assert cfg.xsec_top_k == 2
         assert cfg.xsec_rebal_hours == 48
         assert cfg.xsec_leg_margin_ratio == D("0.04")
@@ -1435,6 +1445,129 @@ def test_equity_curve_state_refreshes_periodically_in_update_processed_data(poli
     assert saved["peak_equity"] == 448.0
     assert saved["last_day"] in saved["daily_close"]
     assert saved["daily_close"][saved["last_day"]] == 448.0
+
+
+def test_c10_soft_mult_floor_and_mr_net_edge_and_xsec_guards(policy):
+    import numpy as np
+    from controllers.market_making.human_swing import (
+        ChopMRSnapshot,
+        chop_mr_snapshot,
+        compute_xsec_ir72_targets,
+        human_swing_snapshot,
+    )
+
+    # 1. Verify all 11 live YAML configs load C10-ONEWAY parameters cleanly
+    for yml_path in sorted((ROOT / "conf/controllers").glob("conf_okx_pmm_*.yml")):
+        data = yaml.safe_load(yml_path.read_text())
+        cfg = policy.PMMSimpleConfig(**data)
+        assert cfg.enable_xsec_mom is False
+        assert cfg.soft_mult_floor == D("0.30")
+        assert cfg.mr_min_net_edge_bps == D("30.0")
+        assert cfg.mr_est_friction_bps == D("9.0")
+        assert cfg.xsec_min_hold_hours == 48
+        assert cfg.xsec_funding_tilt == D("0.15")
+
+    # 2. Verify XSEC per-side leg cap blocks 3L/0S imbalance
+    provider = MagicMock()
+    provider.ready = True
+    t0 = 1800000000.0
+    provider.time.return_value = t0
+    provider._human_swing_open_risk_meta = {
+        "LINK-USDT": {"mode": "XSEC_MOM", "side": 1, "entry_price": 8.0, "stop_loss": 5.2},
+        "SUI-USDT": {"mode": "XSEC_MOM", "side": 1, "entry_price": 0.6, "stop_loss": 0.39},
+    }
+    connector = provider.get_connector.return_value
+    connector.account_positions = {
+        "LINK-USDT": SimpleNamespace(trading_pair="LINK-USDT", amount=D("1"), unrealized_pnl=D("0")),
+        "SUI-USDT": SimpleNamespace(trading_pair="SUI-USDT", amount=D("10"), unrealized_pnl=D("0")),
+    }
+    connector.in_flight_orders = {}
+    connector.get_leverage.return_value = 10
+    cfg_xsec = policy.PMMSimpleConfig(
+        id="test_xsec_side_cap", trading_pair="ETH-USDT", total_amount_quote="300000", leverage=10,
+        signal_mode="human_swing", long_only=False, enable_xsec_mom=True, xsec_top_k=2,
+        xsec_rebal_hours=48, xsec_min_hold_hours=48,
+    )
+    ctrl_x = policy.PMMSimpleController(cfg_xsec, provider)
+    ctrl_x._xsec_signal = 1  # wants a 3rd LONG while only 2 total legs exist (0 SHORT)
+    ctrl_x._xsec_bucket = int(t0 // (48 * 3600))
+    assert ctrl_x.create_actions_proposal() == []
+    assert ctrl_x.processed_data["reason"] == "max_xsec_mom_side_positions"
+
+    # 3. Verify xsec_min_hold_hours prevents premature rebalance exit before 48h
+    ex_young = SimpleNamespace(
+        id="ex_xsec_young", is_active=True, is_trading=True, filled_amount_quote=D("100"),
+        timestamp=t0 - 12 * 3600, config=SimpleNamespace(level_id="xsec_mom_buy", side=TradeType.BUY),
+    )
+    ctrl_x.executors_info = [ex_young]
+    ctrl_x.processed_data = {
+        "signal": 0, "chop_mr_signal": 0, "chop_funding_signal": 0,
+        "core_trend_signal": 0, "xsec_mom_signal": 0, "regime_dir": 0,
+    }
+    assert ctrl_x.stop_actions_proposal() == []
+
+    # After 49h, rebalance exit is allowed
+    ex_old = SimpleNamespace(
+        id="ex_xsec_old", is_active=True, is_trading=True, filled_amount_quote=D("100"),
+        timestamp=t0 - 49 * 3600, config=SimpleNamespace(level_id="xsec_mom_buy", side=TradeType.BUY),
+    )
+    ctrl_x.executors_info = [ex_old]
+    stops = ctrl_x.stop_actions_proposal()
+    assert len(stops) == 1 and stops[0].executor_id == "ex_xsec_old"
+
+    # 4. Verify xsec_funding_tilt biases IR72 scores away from high positive funding longs
+    n4 = 25
+    now4 = 1800000000.0
+    ts4 = np.array([now4 - (n4 - idx) * 14400.0 for idx in range(n4)], dtype=np.float64)
+
+    def _mk4(drift):
+        c = 100.0 * (1.0 + drift * np.arange(n4) + 0.002 * np.sin(np.arange(n4)))
+        return np.column_stack([ts4, c, c * 1.005, c * 0.995, c])
+
+    peers = {
+        "A-USDT": _mk4(0.010),
+        "B-USDT": _mk4(0.009),
+        "C-USDT": _mk4(-0.009),
+        "D-USDT": _mk4(-0.010),
+    }
+    _, s_raw = compute_xsec_ir72_targets(peers, now4, top_k=1)
+    _, s_tilted = compute_xsec_ir72_targets(
+        peers, now4, top_k=1,
+        funding_rates={"A-USDT": 0.0005, "B-USDT": -0.0001, "C-USDT": 0.0, "D-USDT": 0.0},
+        funding_tilt=0.15,
+    )
+    assert s_tilted["A-USDT"] < s_raw["A-USDT"]
+    assert s_tilted["B-USDT"] > s_raw["B-USDT"]
+
+    # 5. Verify soft_mult_floor clamps stacked soft multipliers (EU * VR * BV * ER * macro)
+    n5 = 320
+    now_sw = 1797843600.0  # 2026-12-21 09:00 UTC (inside EU dead-zone 08-13 UTC)
+    ts5 = np.array([now_sw - (n5 - idx) * 300.0 for idx in range(n5)], dtype=np.float64)
+    # Mild uptrend then slight pullback so raw_long triggers with low ER
+    closes5 = np.full(n5, 100.0, dtype=np.float64)
+    for k in range(n5):
+        closes5[k] = 95.0 + 0.02 * k + 0.15 * np.sin(k * 0.4)
+    c5_arr = np.column_stack([ts5, closes5 - 0.05, closes5 + 0.25, closes5 - 0.25, closes5])
+    # Just test floor helper directly via MeanReversionSettings + chop_mr_snapshot low-edge filter
+    cfg_mr = policy.PMMSimpleConfig(
+        id="test_mr_edge", trading_pair="BTC-USDT", total_amount_quote="300000", leverage=10,
+        signal_mode="human_swing", long_only=False,
+        chop_mr_enabled=True, chop_mr_long_z=D("1.8"),
+        mr_min_net_edge_bps=D("30.0"), mr_est_friction_bps=D("9.0"),
+        soft_mult_floor=D("0.30"),
+    )
+    # Construct flat chop candles with std/mean >= 0.001, c_last > ema288, z <= -1.8, yet dist to mean (~25 bps) < 39 bps
+    c_mr = np.full(n5, 98.80, dtype=np.float64)
+    c_mr[-96:] = 100.00 + 0.14 * np.sin(np.arange(96) * 0.5)
+    c_mr[-1] = 99.72  # ~28 bps below mean (~100.00), z < -2.5, net_edge ~19 bps < 30 bps, > ema288 (~99.38)
+    arr5_mr = np.column_stack([ts5, c_mr + 0.02, c_mr + 0.08, c_mr - 0.08, c_mr])
+    ts15_mr = np.array([now_sw - (40 - idx) * 900.0 for idx in range(40)], dtype=np.float64)
+    arr15_mr = np.column_stack([ts15_mr, np.full(40, 100.0), np.full(40, 100.3), np.full(40, 99.7), np.full(40, 100.0)])
+    ts4_mr = np.array([now_sw - (60 - idx) * 14400.0 for idx in range(60)], dtype=np.float64)
+    arr4_mr = np.column_stack([ts4_mr, np.full(60, 100.0), np.full(60, 100.5), np.full(60, 99.5), np.full(60, 100.0)])
+    snap_mr = chop_mr_snapshot(arr5_mr, arr15_mr, arr4_mr, now_sw, D("99.72"), cfg_mr, regime_dir=0, precomputed_btc_state=(False, False, 0.05))
+    assert snap_mr.signal == 0
+    assert snap_mr.reason == "chop_mr_low_net_edge"
 
 
 

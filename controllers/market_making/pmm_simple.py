@@ -542,8 +542,14 @@ class PMMSimpleController(ControllerBase):
                     if not isinstance(xsec_targets, dict):
                         p_feeds = peer_feeds if peer_feeds is not None else self._collect_peer_regime_feeds()
                         peer_4h_only = {p: tup[1] for p, tup in (p_feeds or {}).items()}
+                        xsec_ft = float(getattr(self.config, "xsec_funding_tilt", Decimal("0")))
+                        xsec_frs = self._collect_peer_funding_rates(peer_4h_only.keys()) if xsec_ft > 0.0 else None
                         xsec_targets, xsec_ir = compute_xsec_ir72_targets(
-                            peer_4h_only, now, top_k=int(getattr(self.config, "xsec_top_k", 2))
+                            peer_4h_only,
+                            now,
+                            top_k=int(getattr(self.config, "xsec_top_k", 2)),
+                            funding_rates=xsec_frs,
+                            funding_tilt=xsec_ft,
                         )
                     rebal_s = max(14400, int(getattr(self.config, "xsec_rebal_hours", 48)) * 3600)
                     self._xsec_bucket = int(now // rebal_s)
@@ -672,6 +678,9 @@ class PMMSimpleController(ControllerBase):
                     continue
                 # 48h cross-sectional rebalance with zero-turnover retention for continuing Top/Bottom-k pairs
                 entry_bucket = int(float(executor.timestamp) // rebal_s)
+                min_hold_s = int(getattr(self.config, "xsec_min_hold_hours", 0)) * 3600
+                if min_hold_s > 0 and (now - float(executor.timestamp)) < min_hold_s:
+                    continue
                 if cur_xsec_bucket != entry_bucket and xsec_mom_signal != side:
                     stops.append(StopExecutorAction(
                         controller_id=self.config.id,
@@ -878,8 +887,14 @@ class PMMSimpleController(ControllerBase):
         xsec_targets, xsec_ir = {}, {}
         if bool(getattr(self.config, "enable_xsec_mom", False)):
             peer_4h_only = {p: pm["4h"] for p, pm in by_pair.items() if "4h" in pm}
+            xsec_ft = float(getattr(self.config, "xsec_funding_tilt", Decimal("0")))
+            xsec_frs = self._collect_peer_funding_rates(peer_4h_only.keys()) if xsec_ft > 0.0 else None
             xsec_targets, xsec_ir = compute_xsec_ir72_targets(
-                peer_4h_only, now, top_k=int(getattr(self.config, "xsec_top_k", 2))
+                peer_4h_only,
+                now,
+                top_k=int(getattr(self.config, "xsec_top_k", 2)),
+                funding_rates=xsec_frs,
+                funding_tilt=xsec_ft,
             )
         try:
             self.market_data_provider._human_swing_regime_cache = {
@@ -993,6 +1008,18 @@ class PMMSimpleController(ControllerBase):
         except Exception:
             pass
         return Decimal(f"{mult:.4f}")
+
+    def _collect_peer_funding_rates(self, pairs):
+        """Collect latest live funding rates per pair from MarketDataProvider for XSEC funding tilt."""
+        rates = {}
+        for pair in pairs:
+            try:
+                finfo = self.market_data_provider.get_funding_info(self.config.connector_name, pair)
+                if finfo is not None and getattr(finfo, "rate", None) is not None:
+                    rates[pair] = float(finfo.rate)
+            except Exception:
+                continue
+        return rates
 
     def _collect_peer_regime_feeds(self):
         """Collect 1h/4h candle frames across all initialized feeds for cross-sectional breadth."""
@@ -1393,9 +1420,19 @@ class PMMSimpleController(ControllerBase):
                 self.processed_data["reason"] = "max_core_trend_positions"
                 return []
         elif use_xsec_mom:
-            max_xsec_legs = 2 * max(1, int(getattr(config, "xsec_top_k", 2)))
+            top_k = max(1, int(getattr(config, "xsec_top_k", 2)))
+            max_xsec_legs = 2 * top_k
             if len(xsec_open_pairs) >= max_xsec_legs:
                 self.processed_data["reason"] = "max_xsec_mom_positions"
+                return []
+            cand_side_i = 1 if is_buy else -1
+            same_side_xsec = sum(
+                1
+                for p in xsec_open_pairs
+                if isinstance(meta_map.get(p), dict) and int(meta_map[p].get("side") or 0) == cand_side_i
+            )
+            if same_side_xsec >= top_k:
+                self.processed_data["reason"] = "max_xsec_mom_side_positions"
                 return []
         else:
             block_reason = self._swing_slot_block_reason(

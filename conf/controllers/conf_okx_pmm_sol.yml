@@ -102,7 +102,7 @@ eu_session_scale: 0.50
 vr_low_thresh: 0.80
 vr_low_scale: 0.50
 b3_handoff_same_dir: true
-enable_xsec_mom: true
+enable_xsec_mom: false
 xsec_top_k: 2
 xsec_rebal_hours: 48
 xsec_leg_margin_ratio: 0.04
@@ -110,3 +110,8 @@ xsec_leverage: 1.5
 xsec_sl_pct: 0.35
 breadth_contract_scale: 0.75
 breadth_edge_thresh: 0.75
+soft_mult_floor: 0.30
+mr_min_net_edge_bps: 30.0
+mr_est_friction_bps: 9.0
+xsec_min_hold_hours: 48
+xsec_funding_tilt: 0.15

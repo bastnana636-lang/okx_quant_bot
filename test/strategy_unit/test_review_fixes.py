@@ -52,7 +52,8 @@ def test_position_executor_close_order_price_methods():
 
     close_order_src = ast.unparse(methods["control_close_order"])
     assert "or quote_target is not None" not in close_order_src
-    assert "if self.close_type in (CloseType.TAKE_PROFIT, CloseType.EARLY_STOP) and self.open_filled_amount > 0:" in close_order_src
+    assert "if self.close_type == CloseType.TAKE_PROFIT and self.open_filled_amount > 0:" in close_order_src
+    assert "CloseType.EARLY_STOP" not in close_order_src
 
     canceled_src = ast.unparse(methods["process_order_canceled_event"])
     assert "self._cum_close_filled_amount += self._close_order.executed_amount_base" in canceled_src
@@ -260,3 +261,176 @@ def test_okx_fetch_all_swap_last_traded_prices_skips_empty_last():
     )
     prices = asyncio.run(fetch_fn(connector))
     assert prices == {"BTC-USDT": 46500.5, "ETH-USDT": 1540.25}
+
+
+def test_position_executor_early_stop_uses_market_and_tp2_tracked_order_safe():
+    """Verify both P0 fixes:
+    1. EARLY_STOP never posts a distant take_profit LIMIT order (uses NaN -> MARKET close).
+    2. control_tp2 safely reads TrackedOrder.order.amount (and falls back when order is None).
+    """
+    import asyncio
+    from enum import Enum
+    from types import SimpleNamespace
+    from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+
+    tree = ast.parse((ROOT / "hummingbot/strategy_v2/executors/position_executor/position_executor.py").read_text())
+    executor_cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PositionExecutor")
+    wanted = {
+        "control_close_order",
+        "control_tp2",
+        "_quantized_tp1_amounts",
+    }
+    fns = [
+        n for n in executor_cls.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted
+    ]
+
+    exec_tree = ast.parse((ROOT / "hummingbot/strategy_v2/models/executors.py").read_text())
+    exec_classes = [n for n in exec_tree.body if isinstance(n, ast.ClassDef)]
+    exec_ns = {"Decimal": Decimal, "Enum": Enum, "Optional": Optional, "InFlightOrder": object}
+    exec(compile(ast.Module(body=exec_classes, type_ignores=[]), "executors.py", "exec"), exec_ns)
+
+    TrackedOrder = exec_ns["TrackedOrder"]
+    CloseType = exec_ns["CloseType"]
+
+    ns = {
+        "Decimal": Decimal,
+        "OrderType": OrderType,
+        "PositionAction": PositionAction,
+        "TradeType": TradeType,
+        "CloseType": CloseType,
+        "TrackedOrder": TrackedOrder,
+        "Tuple": __import__("typing").Tuple,
+    }
+    exec(compile(ast.Module(body=fns, type_ignores=[]), "position_executor.py", "exec"), ns)
+
+    class StubEarlyStop:
+        control_close_order = ns["control_close_order"]
+
+        def __init__(self):
+            self._close_order = None
+            self.close_type = CloseType.EARLY_STOP
+            self.open_filled_amount = Decimal("10")
+            self.open_filled_amount_quote = Decimal("100")
+            self.entry_price = Decimal("10")
+            self.config = SimpleNamespace(
+                connector_name="okx_perpetual",
+                trading_pair="AVAX-USDT",
+                side=TradeType.BUY,
+                triple_barrier_config=SimpleNamespace(
+                    take_profit=Decimal("0.50"),
+                    take_profit_quote=None,
+                ),
+            )
+            self.connectors = {
+                "okx_perpetual": SimpleNamespace(quantize_order_price=lambda pair, px: px)
+            }
+            self.called_with = []
+
+        def place_close_order_and_cancel_open_orders(self, close_type, price=Decimal("NaN")):
+            self.called_with.append((close_type, price))
+
+    # 1a. EARLY_STOP with take_profit=0.50 must pass NaN (MARKET), NOT 15.0 (distant LIMIT)
+    ex_es = StubEarlyStop()
+    asyncio.run(ex_es.control_close_order())
+    assert len(ex_es.called_with) == 1
+    assert ex_es.called_with[0][0] == CloseType.EARLY_STOP
+    assert ex_es.called_with[0][1].is_nan()
+
+    # 1b. TAKE_PROFIT still computes the quantized limit target price
+    ex_tp = StubEarlyStop()
+    ex_tp.close_type = CloseType.TAKE_PROFIT
+    asyncio.run(ex_tp.control_close_order())
+    assert ex_tp.called_with[0][0] == CloseType.TAKE_PROFIT
+    assert ex_tp.called_with[0][1] == Decimal("15.0")
+
+    # 2. control_tp2 with real TrackedOrder (no .amount attr) must NOT crash
+    class StubTP2:
+        control_tp2 = ns["control_tp2"]
+        _quantized_tp1_amounts = ns["_quantized_tp1_amounts"]
+
+        def __init__(self, tp1_order):
+            self.config = SimpleNamespace(
+                id="ex-tp2",
+                connector_name="okx_perpetual",
+                trading_pair="BTC-USDT",
+                side=TradeType.SELL,
+                triple_barrier_config=SimpleNamespace(
+                    tp1_take_profit=Decimal("0.02"),
+                    tp1_close_pct=Decimal("0.40"),
+                    tp2_take_profit=Decimal("0.045"),
+                    tp2_close_pct=Decimal("0.30"),
+                    tp2_order_type=OrderType.LIMIT,
+                ),
+            )
+            self._open_order = None
+            self._tp1_limit_order = tp1_order
+            self._tp2_limit_order = None
+            self._tp2_done = False
+            self._tp2_skipped_small = False
+            self.tp2_price = Decimal("43000")
+            self.open_filled_amount = Decimal("0.0010")
+            self.amount_to_close = Decimal("0.0010")
+            self.current_gross_pnl_pct = Decimal("0.01")
+            self.trading_rules = SimpleNamespace(min_order_size=Decimal("0.0001"), min_notional_size=Decimal("1"))
+            self.connectors = {
+                "okx_perpetual": SimpleNamespace(quantize_order_amount=lambda trading_pair, amount: amount.quantize(Decimal("0.0001")))
+            }
+            self.close_position_action = PositionAction.OPEN
+            self.close_order_side = TradeType.BUY
+            self.placed = []
+
+        def place_order(self, **kwargs):
+            self.placed.append(kwargs)
+            return "tp2-ord-1"
+
+        @staticmethod
+        def logger():
+            return MagicMock()
+
+    # 2a. Attached InFlightOrder on TrackedOrder -> reserves 0.0004, places TP2 for 0.0003
+    tp1_tracked = TrackedOrder("tp1-1")
+    tp1_tracked.order = SimpleNamespace(
+        amount=Decimal("0.0004"),
+        executed_amount_base=Decimal("0"),
+        is_done=False,
+    )
+    ex_a = StubTP2(tp1_tracked)
+    ex_a.control_tp2()
+    assert len(ex_a.placed) == 1
+    assert ex_a.placed[0]["amount"] == Decimal("0.0003")
+
+    # 2b. TrackedOrder with order=None -> falls back to _quantized_tp1_amounts without crashing
+    tp1_pending = TrackedOrder("tp1-2")
+    ex_b = StubTP2(tp1_pending)
+    ex_b.control_tp2()
+    assert len(ex_b.placed) == 1
+    assert ex_b.placed[0]["amount"] == Decimal("0.0003")
+
+    # 2c. Small BTC position (0.0004 total, 0.0001 reserved -> 0.0003 avail) places TP2 0.0001 cleanly
+    tp1_small = TrackedOrder("tp1-3")
+    tp1_small.order = SimpleNamespace(
+        amount=Decimal("0.0001"),
+        executed_amount_base=Decimal("0"),
+        is_done=False,
+    )
+    ex_c = StubTP2(tp1_small)
+    ex_c.open_filled_amount = Decimal("0.0004")
+    ex_c.amount_to_close = Decimal("0.0004")
+    ex_c.control_tp2()
+    assert len(ex_c.placed) == 1
+    assert ex_c.placed[0]["amount"] == Decimal("0.0001")
+
+    # 2d. Tiny BTC position (0.0002 total, 0.0001 reserved -> 0.0001 avail) skips TP2 cleanly without crashing
+    tp1_tiny = TrackedOrder("tp1-4")
+    tp1_tiny.order = SimpleNamespace(
+        amount=Decimal("0.0001"),
+        executed_amount_base=Decimal("0"),
+        is_done=False,
+    )
+    ex_d = StubTP2(tp1_tiny)
+    ex_d.open_filled_amount = Decimal("0.0002")
+    ex_d.amount_to_close = Decimal("0.0002")
+    ex_d.control_tp2()
+    assert ex_d._tp2_skipped_small is True
+    assert ex_d.placed == []

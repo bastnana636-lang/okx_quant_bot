@@ -911,6 +911,12 @@ def run_human_trading_simulation(
     # Champion C9: Breadth velocity edge contraction de-risk (past 2 completed 1h bars)
     breadth_contract_scale: float = 1.0,
     breadth_edge_thresh: float = 0.75,
+    # Champion C10 extensions (default-OFF for backward compatibility)
+    soft_mult_floor: float = 0.0,
+    mr_min_net_edge_bps: float = 0.0,
+    mr_est_friction_bps: float = 9.0,
+    xsec_min_hold_hours: int = 0,
+    xsec_funding_tilt: float = 0.0,
     chop_cfg: Optional[object] = None,
     precomputed_chop_bundle: Optional[Dict[str, object]] = None,
     preloaded_data: Optional[Tuple[List[pd.Timestamp], Dict[str, Dict[str, np.ndarray]]]] = None,
@@ -2210,12 +2216,13 @@ def run_human_trading_simulation(
                     if (not bool(rf_s["btc_bull_4h"][i])) and (not bool(rf_s["btc_bear_4h"][i])):
                         extra_mult *= alt_basket_risk_scale
                 # Dir 4D-4: Session soft risk scaling (EU dead-zone / US late trend continuation)
+                eu_sc_m = 1.0
                 if eu_session_scale < 1.0 and 8 <= bar_hours[i] < 13:
                     if eu_session_scale <= 0.0:
                         continue
-                    extra_mult *= eu_session_scale
+                    eu_sc_m = eu_session_scale
                 elif us_late_scale != 1.0 and 18 <= bar_hours[i] < 24:
-                    extra_mult *= us_late_scale
+                    eu_sc_m = us_late_scale
                 # Dir 5A: Internal ALT/BTC macro gate
                 if alt_btc_gate_scale < 1.0 and sym != "BTC-USDT-SWAP" and side == "LONG" and precomputed_regime is not None:
                     if bool(precomputed_regime[sym].get("alt_btc_bear_4h", np.zeros(1))[i]):
@@ -2223,26 +2230,32 @@ def run_human_trading_simulation(
                             continue
                         extra_mult *= alt_btc_gate_scale
                 # Dir 5B: Causal 30d Variance Ratio trendability filter
+                vr_sc_m = 1.0
                 if vr_low_thresh > 0.0 and vr_low_scale < 1.0 and precomputed_regime is not None:
                     vr_now = float(precomputed_regime[sym].get("vr_30d", np.ones(1))[i])
                     if np.isfinite(vr_now) and vr_now < vr_low_thresh:
                         if vr_low_scale <= 0.0:
                             continue
-                        extra_mult *= vr_low_scale
+                        vr_sc_m = vr_low_scale
                 # Champion C9: Breadth velocity edge contraction de-risk
+                bv_sc_m = 1.0
                 if breadth_contract_scale < 1.0 and precomputed_regime is not None:
                     b_arr_v = precomputed_regime[sym]["univ_bull_frac"] if side == "LONG" else precomputed_regime[sym]["univ_bear_frac"]
                     b_vel_2h = float(b_arr_v[i]) - float(b_arr_v[max(0, i - 24)])
                     if b_cur_all < breadth_edge_thresh and b_vel_2h < -1e-9:
                         if breadth_contract_scale <= 0.0:
                             continue
-                        extra_mult *= breadth_contract_scale
-                swing_candidates.append((cand_score, sym, side, stop_atr, whipsaw_hit, fresh_scale_mult, is_solo_entry, extra_mult))
+                        bv_sc_m = breadth_contract_scale
+                if soft_mult_floor > 0.0:
+                    extra_mult = extra_mult / max(macro_scale_mult, 1e-9)
+                else:
+                    extra_mult *= eu_sc_m * vr_sc_m * bv_sc_m
+                swing_candidates.append((cand_score, sym, side, stop_atr, whipsaw_hit, fresh_scale_mult, is_solo_entry, extra_mult, (macro_scale_mult, eu_sc_m, vr_sc_m, bv_sc_m)))
 
             if (signal_ranking != "none" or deprioritize_btc_broad) and len(swing_candidates) > 1:
                 swing_candidates.sort(key=lambda x: x[0], reverse=True)
 
-            for _, sym, side, stop_atr, whipsaw_hit, fresh_scale_mult, is_solo_entry, extra_mult in swing_candidates:
+            for _, sym, side, stop_atr, whipsaw_hit, fresh_scale_mult, is_solo_entry, extra_mult, soft_pack in swing_candidates:
                 cur_unprot = (
                     sum(1 for p in active_positions.values() if p.mode == "SWING" and not p.tp1_done)
                     if recycle_tp1_slots
@@ -2289,10 +2302,11 @@ def run_human_trading_simulation(
 
                 eff_risk_pct = risk_per_trade_pct
                 if eff_risk_pct is not None and eff_risk_pct > 0:
+                    _m_mac, _m_eu, _m_vr, _m_bv = soft_pack
+                    _m_solo = solo_risk_scale if is_solo_entry else 1.0
+                    _m_er = 1.0
                     comb_mult = dd_risk_mult * fresh_scale_mult * extra_mult
                     comb_mult *= (long_risk_mult if side == "LONG" else short_risk_mult)
-                    if is_solo_entry:
-                        comb_mult *= solo_risk_scale
                     if whipsaw_hit and whipsaw_soft_scale > 0.0:
                         comb_mult *= whipsaw_soft_scale
                     if precomputed_regime is not None and "er4h_18" in precomputed_regime[sym]:
@@ -2300,11 +2314,15 @@ def run_human_trading_simulation(
                         if er4h_soft_thresh > 0.0 and er_cur < er4h_soft_thresh:
                             if er4h_soft_scale <= 0.0:
                                 continue
-                            comb_mult *= er4h_soft_scale
+                            _m_er = er4h_soft_scale
                         elif er4h_mid_thresh > 0.0 and er_cur < er4h_mid_thresh:
                             comb_mult *= er4h_mid_scale
                         elif er4h_high_thresh > 0.0 and er_cur >= er4h_high_thresh:
                             comb_mult *= er4h_high_scale
+                    if soft_mult_floor > 0.0:
+                        comb_mult *= max(soft_mult_floor, _m_solo * _m_mac * _m_eu * _m_vr * _m_bv * _m_er)
+                    else:
+                        comb_mult *= _m_solo * _m_er
 
                     same_side_pos = [p for p in active_positions.values() if p.mode == "SWING" and p.side == side and not (recycle_tp1_slots and p.tp1_done)]
                     if len(same_side_pos) > 0 and (unprot_2nd_scale < 1.0 or unprot_3rd_scale < 1.0):
@@ -2736,17 +2754,21 @@ def run_human_trading_simulation(
                             continue
                         if -4.0 <= z_val <= -mr_long_z and sd["c"][i] > sd["ema288"][i]:
                             if mr_min_group_z <= 0 or g_low >= mr_min_group_z:
-                                mr_cands.append((abs(z_val), sym, "LONG", atr15, z_val))
+                                mr_cands.append((abs(z_val), sym, "LONG", atr15, z_val, m_val))
                         elif mr_allow_short and mr_short_z <= z_val <= 4.0 and sd["c"][i] < sd["ema288"][i]:
                             if mr_min_group_z <= 0 or g_high >= mr_min_group_z:
-                                mr_cands.append((abs(z_val), sym, "SHORT", atr15, z_val))
+                                mr_cands.append((abs(z_val), sym, "SHORT", atr15, z_val, m_val))
 
                     mr_cands.sort(key=lambda x: x[0], reverse=True)
-                    for _, sym, side, atr15, z_val in mr_cands:
+                    for _, sym, side, atr15, z_val, m_val in mr_cands:
                         if len(mr_positions) >= mr_max_positions:
                             break
                         next_open = data[sym]["o"][i + 1]
                         fp = next_open * (1.0 + slippage) if side == "LONG" else next_open * (1.0 - slippage)
+                        if mr_min_net_edge_bps > 0.0:
+                            dist_bps = ((m_val - fp) / fp * 1e4) if side == "LONG" else ((fp - m_val) / fp * 1e4)
+                            if (dist_bps - mr_est_friction_bps) < mr_min_net_edge_bps:
+                                continue
                         stop_pct = max(mr_min_stop_pct, (mr_sl_atr_mult * atr15) / max(fp, 1e-9))
                         if stop_pct > mr_max_stop_pct:
                             continue
@@ -2882,14 +2904,22 @@ def run_human_trading_simulation(
                     continue
                 ir_v = float(precomputed_regime[sym].get("ir_72h", np.zeros(1))[i])
                 if np.isfinite(ir_v) and abs(ir_v) > 1e-9:
-                    scored_x.append((ir_v, sym))
+                    score_x = ir_v
+                    if xsec_funding_tilt > 0.0 and funding_arrays is not None and sym in sym_to_idx_map:
+                        fr_x = float(funding_arrays["latest_fr"][sym_to_idx_map[sym], i])
+                        if np.isfinite(fr_x):
+                            score_x = ir_v - xsec_funding_tilt * (fr_x / 0.0001)
+                    scored_x.append((score_x, sym))
             if len(scored_x) >= 2 * xsec_top_k:
                 scored_x.sort(key=lambda x: x[0])
                 tgt_short = {s for _, s in scored_x[:xsec_top_k]}
                 tgt_long = {s for _, s in scored_x[-xsec_top_k:]}
                 # Close positions that dropped out or flipped side (zero-turnover persistence for kept legs!)
+                min_hold_b = int(xsec_min_hold_hours) * 12
                 for sym, pos in list(xsec_positions.items()):
                     keep = (pos.side == "LONG" and sym in tgt_long) or (pos.side == "SHORT" and sym in tgt_short)
+                    if not keep and min_hold_b > 0 and (i - pos.entry_bar) < min_hold_b:
+                        keep = True
                     if not keep:
                         del xsec_positions[sym]
                         nx_o = float(data[sym]["o"][i + 1])
