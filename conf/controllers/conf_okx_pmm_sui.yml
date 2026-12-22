@@ -24,7 +24,7 @@ quote_offset_pct: 0.0001
 max_bid_ask_spread_pct: 0.002
 executor_refresh_time: 300
 cooldown_time: 3600
-stop_loss_cooldown_time: 3600
+stop_loss_cooldown_time: 43200
 time_limit: 259200
 signal_mode: human_swing
 momentum_lookback: 16
@@ -115,3 +115,7 @@ mr_min_net_edge_bps: 30.0
 mr_est_friction_bps: 9.0
 xsec_min_hold_hours: 48
 xsec_funding_tilt: 0.15
+max_nominal_equity_mult: 1.5
+swing_crowd_fr_thresh: 0.0001
+swing_crowd_fr_scale: 0.5
+long_require_er_min: 0.25

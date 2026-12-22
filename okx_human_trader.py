@@ -917,6 +917,11 @@ def run_human_trading_simulation(
     mr_est_friction_bps: float = 9.0,
     xsec_min_hold_hours: int = 0,
     xsec_funding_tilt: float = 0.0,
+    # Champion C11 extensions (F1_Core4; default-OFF for backward compatibility)
+    swing_crowd_fr_thresh: float = 0.0,
+    swing_crowd_fr_scale: float = 1.0,
+    long_require_er_min: float = 0.0,
+    sym_sl_cooldown_bars: int = 0,
     chop_cfg: Optional[object] = None,
     precomputed_chop_bundle: Optional[Dict[str, object]] = None,
     preloaded_data: Optional[Tuple[List[pd.Timestamp], Dict[str, Dict[str, np.ndarray]]]] = None,
@@ -1223,6 +1228,7 @@ def run_human_trading_simulation(
     equity_curve = []
     trade_id_counter = 1
     last_exit_bar: Dict[str, int] = {}
+    last_exit_was_sl: Dict[str, bool] = {}
     mr_last_exit: Dict[str, Tuple[int, bool]] = {}
     sweep_last_exit: Dict[str, Tuple[int, bool]] = {}
     core_last_exit: Dict[str, int] = {}
@@ -1712,6 +1718,7 @@ def run_human_trading_simulation(
                 del active_positions[pkey]
                 if pkey == sym:
                     last_exit_bar[sym] = i
+                    last_exit_was_sl[sym] = exit_reason.startswith("SL_ATR")
                 net_pnl = _finalize_exit(pos, exit_price, i, bar_end_dt, exit_reason, liquidated, is_tp_exit)
                 swing_cum_pnl += net_pnl
                 init_m = pos.init_margin if pos.init_margin > 0 else pos.margin
@@ -2141,12 +2148,15 @@ def run_human_trading_simulation(
                         if b_frac < b_need:
                             is_solo_entry = True
 
-                if cooldown_bars > 0 and (i - last_exit_bar.get(sym, -(10**9))) < cooldown_bars:
+                eff_cd_bars = sym_sl_cooldown_bars if (sym_sl_cooldown_bars > 0 and last_exit_was_sl.get(sym, False)) else cooldown_bars
+                if eff_cd_bars > 0 and (i - last_exit_bar.get(sym, -(10**9))) < eff_cd_bars:
                     continue
                 if daily_loss_limit > 0 and swing_only_equity <= day_start_swing_equity * (1.0 - daily_loss_limit):
                     continue
 
                 er4h_val = float(precomputed_regime[sym]["er4h_18"][i]) if (precomputed_regime is not None and "er4h_18" in precomputed_regime[sym]) else 0.0
+                if side == "LONG" and long_require_er_min > 0.0 and er4h_val < long_require_er_min:
+                    continue
                 b_cur_all = (
                     float(precomputed_regime[sym]["univ_bull_frac"][i]) if side == "LONG" else float(precomputed_regime[sym]["univ_bear_frac"][i])
                 ) if precomputed_regime is not None else 1.0
@@ -2208,6 +2218,15 @@ def run_human_trading_simulation(
                 if deprioritize_btc_broad and sym == "BTC-USDT-SWAP" and not is_solo_entry:
                     cand_score -= 10.0
                 extra_mult = macro_scale_mult * rvol_scale_mult
+                # Champion C11 (F1_Core4): Halve SWING risk when paying crowded funding (outside soft_mult_floor)
+                if swing_crowd_fr_thresh > 0.0 and funding_arrays is not None and sym in sym_to_idx_map:
+                    fr_sw = float(funding_arrays["latest_fr"][sym_to_idx_map[sym], i])
+                    if np.isfinite(fr_sw):
+                        fr_signed_sw = fr_sw * (1.0 if side == "LONG" else -1.0)
+                        if fr_signed_sw >= swing_crowd_fr_thresh:
+                            if swing_crowd_fr_scale <= 0.0:
+                                continue
+                            extra_mult *= swing_crowd_fr_scale
                 if is_hv_relaxed:
                     extra_mult *= hv_rsi_risk_scale
                 # Dir 1C-2: Alt-basket solo risk scaling when BTC 4H is flat
@@ -3192,6 +3211,11 @@ def generate_outputs(
     rvol_climax_scale: float = 0.40,
     breadth_contract_scale: float = 1.0,
     breadth_edge_thresh: float = 0.75,
+    max_nominal_equity_mult: float = 0.0,
+    swing_crowd_fr_thresh: float = 0.0,
+    swing_crowd_fr_scale: float = 1.0,
+    long_require_er_min: float = 0.0,
+    sym_sl_cooldown_bars: int = 0,
     enable_core_trend: bool = True,
     core_trend_risk_pct: float = 0.004,
     core_trend_leverage: float = 3.0,
@@ -3290,6 +3314,11 @@ def generate_outputs(
         rvol_climax_scale=rvol_climax_scale,
         breadth_contract_scale=breadth_contract_scale,
         breadth_edge_thresh=breadth_edge_thresh,
+        max_nominal_equity_mult=max_nominal_equity_mult,
+        swing_crowd_fr_thresh=swing_crowd_fr_thresh,
+        swing_crowd_fr_scale=swing_crowd_fr_scale,
+        long_require_er_min=long_require_er_min,
+        sym_sl_cooldown_bars=sym_sl_cooldown_bars,
         enable_core_trend=enable_core_trend,
         core_trend_risk_pct=core_trend_risk_pct,
         core_trend_leverage=core_trend_leverage,
@@ -3565,6 +3594,14 @@ def generate_outputs(
         enh_parts.append(f"天量高潮过滤（`RVOL_1h > {max_rvol_1h:.2f}x` 降仓 `{rvol_climax_scale:.2f}x`）")
     if breadth_contract_scale < 1.0:
         enh_parts.append(f"广度边缘收缩降仓（`breadth<{breadth_edge_thresh*100:.0f}%` 且 2h 收缩时 `{breadth_contract_scale:.2f}x`）")
+    if max_nominal_equity_mult > 0.0:
+        enh_parts.append(f"单笔 `SWING` 名义上限 `{max_nominal_equity_mult:.2f}x` 权益")
+    if swing_crowd_fr_thresh > 0.0:
+        enh_parts.append(f"拥挤费率降仓（付费 `fr*dir >= {swing_crowd_fr_thresh*100:.3f}%` 时 `{swing_crowd_fr_scale:.2f}x`）")
+    if long_require_er_min > 0.0:
+        enh_parts.append(f"做多效率过滤（`SWING LONG` 需 `ER4H >= {long_require_er_min:.2f}`）")
+    if sym_sl_cooldown_bars > 0:
+        enh_parts.append(f"初始止损冷却 `{sym_sl_cooldown_bars*5/60:.0f}h`（止盈/保本维持 `{cooldown_bars*5/60:.0f}h`）")
     if enable_core_trend:
         enh_parts.append(f"慢周期 4H 结构趋势核心仓（`CORE_TREND`, Donchian20 + `{core_trend_atr_mult:.1f}*ATR_4h`, `{core_trend_leverage:.0f}x`, `{core_trend_risk_pct*100:.2f}%` 风险, 最多 `{core_trend_max_pos}` 仓）")
     if signal_ranking != "none":
@@ -3795,10 +3832,17 @@ if __name__ == "__main__":
     parser.add_argument("--rvol-climax-scale", type=float, default=0.40, help="Risk scale when 1h RVOL > max-rvol-1h (default: 0.40, 0=block)")
     parser.add_argument("--breadth-contract-scale", type=float, default=1.0, help="Risk scale when breadth < breadth-edge-thresh and contracting over 2h (default: 1.0=off)")
     parser.add_argument("--breadth-edge-thresh", type=float, default=0.75, help="Breadth edge threshold for contraction scaling (default: 0.75)")
+    parser.add_argument("--max-nominal-equity-mult", type=float, default=0.0, help="Cap single SWING notional at mult * equity (0=off, default: 0.0)")
+    parser.add_argument("--swing-crowd-fr-thresh", type=float, default=0.0, help="Crowded funding threshold per 8h paid by SWING side (0=off, default: 0.0)")
+    parser.add_argument("--swing-crowd-fr-scale", type=float, default=1.0, help="Risk scale when SWING side pays crowded funding (default: 1.0)")
+    parser.add_argument("--long-require-er-min", type=float, default=0.0, help="Minimum 4H ER required for SWING LONG entries (0=off, default: 0.0)")
+    parser.add_argument("--sym-sl-cooldown-bars", type=int, default=0, help="Per-symbol cooldown in 5m bars after initial SL_ATR* stop-out (0=use cooldown_bars)")
     parser.add_argument("--no-core-trend", dest="enable_core_trend", action="store_false", help="Disable slow 4H Donchian20 structural core trend sleeve")
     parser.add_argument("--core-trend-risk-pct", type=float, default=0.004, help="Per-trade risk fraction for CORE_TREND sleeve (default: 0.004)")
     parser.add_argument("--entry-fill-mode", choices=["instant", "passive_only", "hybrid_chase"], default="instant", help="Entry fill realism mode (default: instant)")
     parser.add_argument("--out-prefix", type=str, default=None, help="Output file path prefix (default: data/okx_human)")
+    parser.add_argument("--c11-champion", action="store_true", help="Run Champion C11-ONEWAY (F1_Core4: C10-ONEWAY + nom 1.5x cap + crowd FR 0.5x + long ER>=0.25 + 12h SL cooldown)")
+    parser.add_argument("--c10-champion", action="store_true", help="Run Champion C10-ONEWAY (C9 core + soft_mult_floor 0.30 + MR net edge 30bps, no XSEC_MOM)")
     parser.add_argument("--c9-champion", action="store_true", help="Run Champion C9 (C8 + BV75_0.75 breadth contraction de-risk + RVOL 1.45x climax guard) configuration")
     parser.add_argument("--c8-champion", action="store_true", help="Run Champion C8 (CORE3 + VR80 + Dollar-Neutral 48h XSEC_MOM) configuration")
     parser.add_argument("--c8-lite", action="store_true", help="Run C8-Lite (CORE3 + VR80 pure directional core, no XSEC_MOM) configuration")
@@ -3816,7 +3860,44 @@ if __name__ == "__main__":
     args = parser.parse_args()
     champ_lbl = "Champion C7"
     extra_c8_kwargs: dict = {}
-    if args.c9_champion:
+    if args.c11_champion:
+        champ_lbl = "Champion C11-ONEWAY (F1_Core4)"
+        args.max_rvol_1h = 1.45
+        args.rvol_climax_scale = 0.0
+        args.breadth_contract_scale = 0.75
+        args.breadth_edge_thresh = 0.75
+        args.max_nominal_equity_mult = 1.5
+        args.swing_crowd_fr_thresh = 0.00010
+        args.swing_crowd_fr_scale = 0.50
+        args.long_require_er_min = 0.25
+        args.sym_sl_cooldown_bars = 144
+        extra_c8_kwargs = dict(
+            eu_session_scale=0.50,
+            b3_handoff_same_dir=True,
+            vr_low_thresh=0.80,
+            vr_low_scale=0.50,
+            enable_xsec_mom=False,
+            soft_mult_floor=0.30,
+            mr_min_net_edge_bps=30.0,
+            mr_est_friction_bps=9.0,
+        )
+    elif args.c10_champion:
+        champ_lbl = "Champion C10-ONEWAY"
+        args.max_rvol_1h = 1.45
+        args.rvol_climax_scale = 0.0
+        args.breadth_contract_scale = 0.75
+        args.breadth_edge_thresh = 0.75
+        extra_c8_kwargs = dict(
+            eu_session_scale=0.50,
+            b3_handoff_same_dir=True,
+            vr_low_thresh=0.80,
+            vr_low_scale=0.50,
+            enable_xsec_mom=False,
+            soft_mult_floor=0.30,
+            mr_min_net_edge_bps=30.0,
+            mr_est_friction_bps=9.0,
+        )
+    elif args.c9_champion:
         champ_lbl = "Champion C9 (Multi-Engine)"
         args.max_rvol_1h = 1.45
         args.rvol_climax_scale = 0.0
@@ -3960,6 +4041,11 @@ if __name__ == "__main__":
         rvol_climax_scale=args.rvol_climax_scale,
         breadth_contract_scale=args.breadth_contract_scale,
         breadth_edge_thresh=args.breadth_edge_thresh,
+        max_nominal_equity_mult=args.max_nominal_equity_mult,
+        swing_crowd_fr_thresh=args.swing_crowd_fr_thresh,
+        swing_crowd_fr_scale=args.swing_crowd_fr_scale,
+        long_require_er_min=args.long_require_er_min,
+        sym_sl_cooldown_bars=args.sym_sl_cooldown_bars,
         enable_core_trend=args.enable_core_trend,
         core_trend_risk_pct=args.core_trend_risk_pct,
         entry_fill_mode=args.entry_fill_mode,

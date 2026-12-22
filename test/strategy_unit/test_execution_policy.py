@@ -305,6 +305,7 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.require_btc_4h is True
         assert runtime.min_breadth_frac == D('0.60')
         assert runtime.cooldown_time == 3600
+        assert runtime.stop_loss_cooldown_time == 43200
         assert runtime.time_limit == 259200
         assert runtime.fixed_unrealized_tp_quote is None
         assert runtime.chop_mr_enabled is True
@@ -338,6 +339,10 @@ def test_active_configs_use_scaled_notional_and_cash_take_profit(policy):
         assert runtime.mr_est_friction_bps == D('9.0')
         assert runtime.xsec_min_hold_hours == 48
         assert runtime.xsec_funding_tilt == D('0.15')
+        assert runtime.max_nominal_equity_mult == D('1.5')
+        assert runtime.swing_crowd_fr_thresh == D('0.0001')
+        assert runtime.swing_crowd_fr_scale == D('0.5')
+        assert runtime.long_require_er_min == D('0.25')
         assert runtime.xsec_top_k == 2
         assert runtime.xsec_rebal_hours == 48
         assert runtime.xsec_leg_margin_ratio == D('0.04')
@@ -1456,7 +1461,7 @@ def test_c10_soft_mult_floor_and_mr_net_edge_and_xsec_guards(policy):
         human_swing_snapshot,
     )
 
-    # 1. Verify all 11 live YAML configs load C10-ONEWAY parameters cleanly
+    # 1. Verify all 11 live YAML configs load C11-ONEWAY (F1_Core4) parameters cleanly
     for yml_path in sorted((ROOT / "conf/controllers").glob("conf_okx_pmm_*.yml")):
         data = yaml.safe_load(yml_path.read_text())
         cfg = policy.PMMSimpleConfig(**data)
@@ -1466,6 +1471,11 @@ def test_c10_soft_mult_floor_and_mr_net_edge_and_xsec_guards(policy):
         assert cfg.mr_est_friction_bps == D("9.0")
         assert cfg.xsec_min_hold_hours == 48
         assert cfg.xsec_funding_tilt == D("0.15")
+        assert cfg.stop_loss_cooldown_time == 43200
+        assert cfg.max_nominal_equity_mult == D("1.5")
+        assert cfg.swing_crowd_fr_thresh == D("0.0001")
+        assert cfg.swing_crowd_fr_scale == D("0.5")
+        assert cfg.long_require_er_min == D("0.25")
 
     # 2. Verify XSEC per-side leg cap blocks 3L/0S imbalance
     provider = MagicMock()
@@ -1568,6 +1578,177 @@ def test_c10_soft_mult_floor_and_mr_net_edge_and_xsec_guards(policy):
     snap_mr = chop_mr_snapshot(arr5_mr, arr15_mr, arr4_mr, now_sw, D("99.72"), cfg_mr, regime_dir=0, precomputed_btc_state=(False, False, 0.05))
     assert snap_mr.signal == 0
     assert snap_mr.reason == "chop_mr_low_net_edge"
+
+
+def test_c11_f1_core4_anti_luck_rules(policy):
+    import numpy as np
+    from unittest.mock import patch
+    from controllers.market_making import human_swing as hs_mod
+    from controllers.market_making.human_swing import human_swing_notional, human_swing_snapshot
+
+    # 1. human_swing_notional caps SWING notional at max_nominal_equity_mult * equity
+    # On 10,000 equity, 1.5% risk at 0.8% stop = 18,750 raw notional -> capped to 15,000 (1.5x)
+    assert human_swing_notional(
+        cap=D("300000"), equity=D("10000"), leverage=10, eff_risk_frac=D("0.015"),
+        stop_pct=D("0.008"), margin_ratio=D("0.20"), max_margin_cap=None,
+        max_nominal_equity_mult=D("1.5"),
+    ) == D("15000")
+    # Smaller risk-sized order (1.5% at 1.5% stop = 10,000) is untouched
+    assert human_swing_notional(
+        cap=D("300000"), equity=D("10000"), leverage=10, eff_risk_frac=D("0.015"),
+        stop_pct=D("0.015"), margin_ratio=D("0.20"), max_margin_cap=None,
+        max_nominal_equity_mult=D("1.5"),
+    ) == D("10000")
+    # Disabled (None) leaves raw 18,750 untouched
+    assert human_swing_notional(
+        cap=D("300000"), equity=D("10000"), leverage=10, eff_risk_frac=D("0.015"),
+        stop_pct=D("0.008"), margin_ratio=D("0.20"), max_margin_cap=None,
+        max_nominal_equity_mult=None,
+    ) == D("18750")
+
+    # Helper synthetic candle arrays for human_swing_snapshot rule tests
+    now = 1797843600.0  # 2026-12-21 09:00 UTC (inside EU dead-zone 08-13 UTC)
+    def _mk_ohlcv(n, step, closes, spread=0.002):
+        ts = np.array([now - (n - idx) * step for idx in range(n)], dtype=np.float64)
+        o = closes.copy()
+        h = closes * (1.0 + spread)
+        l = closes * (1.0 - spread)
+        return np.column_stack([ts, o, h, l, closes])
+
+    n5 = 300
+    c5_arr = _mk_ohlcv(n5, 300.0, np.linspace(95.0, 105.0, n5), spread=0.003)
+    c15_arr = _mk_ohlcv(30, 900.0, np.linspace(98.0, 105.0, 30), spread=0.004)
+    c1h_arr = _mk_ohlcv(30, 3600.0, np.linspace(98.0, 105.0, 30), spread=0.005)
+    c4h_arr = _mk_ohlcv(60, 14400.0, np.linspace(90.0, 105.0, 60), spread=0.005)
+
+    # 2. Crowded funding penalty halves eff_risk_frac OUTSIDE soft_mult_floor
+    cfg_c11 = policy.PMMSimpleConfig(
+        id="test_c11_fr", trading_pair="SOL-USDT", total_amount_quote="300000", leverage=10,
+        signal_mode="human_swing", long_only=False, risk_frac=D("0.015"),
+        soft_mult_floor=D("0.30"), eu_session_scale=D("0.50"), vr_low_thresh=D("0.80"), vr_low_scale=D("0.50"),
+        counter_macro_long_scale=D("0.50"), er4h_soft_thresh=D("0.22"), er4h_soft_scale=D("0.50"),
+        swing_crowd_fr_thresh=D("0.0001"), swing_crowd_fr_scale=D("0.5"),
+        long_require_er_min=D("0.25"), min_regime_age_hours=D("0"),
+        max_nominal_equity_mult=D("1.5"), stop_loss_cooldown_time=43200,
+    )
+    # Patch raw_long setup check by mocking _wilder_rsi_last_arr -> 40.0 and checking c5 last bar pullback
+    c5_pull = c5_arr.copy()
+    c5_pull[-1, 1] = 104.7  # open
+    c5_pull[-1, 3] = 103.5  # low dips below ema12/ema36
+    c5_pull[-1, 4] = 105.2  # close > open and > ema12
+    c5_pull[-1, 2] = 105.4  # high
+    with patch.object(hs_mod, "_wilder_rsi_last_arr", return_value=40.0), \
+         patch.object(hs_mod, "_four_hour_structure_arr", return_value=(True, False, 1.0, 0.30)):
+        snap_none = human_swing_snapshot(
+            c5_pull, c15_arr, c1h_arr, c4h_arr, now, D("105.2"), cfg_c11,
+            precomputed_btc_4h=(True, False), precomputed_btc_1d_bull=False,
+            precomputed_breadth=(0.80, 0.10, 0.02), precomputed_vr_30d=0.50,
+            funding_rate=None,
+        )
+        snap_recv = human_swing_snapshot(
+            c5_pull, c15_arr, c1h_arr, c4h_arr, now, D("105.2"), cfg_c11,
+            precomputed_btc_4h=(True, False), precomputed_btc_1d_bull=False,
+            precomputed_breadth=(0.80, 0.10, 0.02), precomputed_vr_30d=0.50,
+            funding_rate=-0.0002,
+        )
+        snap_crowd = human_swing_snapshot(
+            c5_pull, c15_arr, c1h_arr, c4h_arr, now, D("105.2"), cfg_c11,
+            precomputed_btc_4h=(True, False), precomputed_btc_1d_bull=False,
+            precomputed_breadth=(0.80, 0.10, 0.02), precomputed_vr_30d=0.50,
+            funding_rate=0.00015,
+        )
+    assert snap_none.signal == 1 and snap_none.mode == "SWING"
+    # macro(0.5)*eu(0.5)*vr(0.5)=0.125 clamped by soft_mult_floor(0.30) -> 0.015*0.30 = 0.0045
+    assert snap_none.eff_risk_frac == D("0.004500")
+    # Receiving funding (-0.0002) is NOT penalized
+    assert snap_recv.eff_risk_frac == D("0.004500")
+    # Paying crowded funding (+0.00015 >= 0.0001) halves OUTSIDE soft_mult_floor -> 0.0045 * 0.5 = 0.00225
+    assert snap_crowd.eff_risk_frac == D("0.002250")
+
+    # 3. long_require_er_min blocks SWING LONG when er4h < 0.25, does NOT block SWING SHORT
+    with patch.object(hs_mod, "_wilder_rsi_last_arr", return_value=40.0), \
+         patch.object(hs_mod, "_four_hour_structure_arr", return_value=(True, False, 1.0, 0.20)):
+        snap_low_er_long = human_swing_snapshot(
+            c5_pull, c15_arr, c1h_arr, c4h_arr, now, D("105.2"), cfg_c11,
+            precomputed_btc_4h=(True, False), precomputed_btc_1d_bull=True,
+            precomputed_breadth=(0.80, 0.10, 0.02), precomputed_vr_30d=1.0,
+        )
+    assert snap_low_er_long.signal == 0
+    assert snap_low_er_long.reason == "long_low_er4h_blocked"
+
+    c5_dn = _mk_ohlcv(n5, 300.0, np.linspace(105.0, 95.0, n5), spread=0.003)
+    c5_dn[-1, 1] = 95.3  # open
+    c5_dn[-1, 2] = 96.5  # high pokes above ema12/ema36
+    c5_dn[-1, 4] = 94.8  # close < open and < ema12
+    c5_dn[-1, 3] = 94.6  # low
+    with patch.object(hs_mod, "_wilder_rsi_last_arr", return_value=60.0), \
+         patch.object(hs_mod, "_four_hour_structure_arr", return_value=(False, True, -1.0, 0.20)):
+        snap_low_er_short = human_swing_snapshot(
+            c5_dn, c15_arr, c1h_arr, c4h_arr, now, D("94.8"), cfg_c11,
+            precomputed_btc_4h=(False, True), precomputed_btc_1d_bull=False,
+            precomputed_breadth=(0.10, 0.80, -0.02), precomputed_vr_30d=1.0,
+        )
+    assert snap_low_er_short.signal == -1
+    assert snap_low_er_short.mode == "SWING"
+
+    # 4. _can_enter() applies 43200s cooldown ONLY to true initial SWING stop-losses
+    def _check_cooldown(level_id, close_type, custom_info=None, net_pnl_quote="0", elapsed=10000):
+        prov = MagicMock()
+        prov.ready = True
+        prov.time.return_value = now
+        conn = prov.get_connector.return_value
+        conn.account_positions = {}
+        conn.get_leverage.return_value = 10
+        cfg = policy.PMMSimpleConfig(
+            id="test_cd", trading_pair="SOL-USDT", total_amount_quote="300000", leverage=10,
+            signal_mode="human_swing", long_only=False, cooldown_time=3600, stop_loss_cooldown_time=43200,
+            time_limit=259200, executor_refresh_time=300,
+        )
+        ctrl = policy.PMMSimpleController(cfg, prov)
+        ctrl._last_entry_candle = -1.0
+        ex = SimpleNamespace(
+            is_done=True,
+            close_timestamp=now - elapsed,
+            filled_amount_quote=D("1000"),
+            close_type=close_type,
+            net_pnl_quote=D(net_pnl_quote),
+            custom_info=custom_info or {},
+            config=SimpleNamespace(level_id=level_id),
+        )
+        ctrl.executors_info = [ex]
+        allowed = ctrl._can_enter()
+        return allowed, ctrl._cooldown_until - ex.close_timestamp
+
+    # True initial SWING stop-loss -> 43200s cooldown
+    allowed, cd = _check_cooldown("human_swing_buy", policy.CloseType.STOP_LOSS, {"tp1_done": False, "effective_sl_floor_pct": D("-0.015")}, "-15")
+    assert (allowed, cd) == (False, 43200)
+    # TP1-protected BE stop -> 3600s cooldown
+    allowed, cd = _check_cooldown("human_swing_buy", policy.CloseType.STOP_LOSS, {"tp1_done": True, "effective_sl_floor_pct": D("0.005")}, "8")
+    assert (allowed, cd) == (True, 3600)
+    # Positive net PnL stop (even without custom_info flags) -> 3600s cooldown
+    allowed, cd = _check_cooldown("human_swing_buy", policy.CloseType.STOP_LOSS, {}, "5")
+    assert (allowed, cd) == (True, 3600)
+    # Non-negative SL floor (BE stop) -> 3600s cooldown
+    allowed, cd = _check_cooldown("human_swing_buy", policy.CloseType.STOP_LOSS, {"tp1_done": False, "effective_sl_floor_pct": D("0.001")}, "-0.5")
+    assert (allowed, cd) == (True, 3600)
+    # CHOP_MR SL=7200s, normal=3600s
+    _, cd = _check_cooldown("chop_mr_buy", policy.CloseType.STOP_LOSS, {}, "-10", elapsed=100)
+    assert cd == 7200
+    _, cd = _check_cooldown("chop_mr_buy", policy.CloseType.TAKE_PROFIT, {}, "10", elapsed=100)
+    assert cd == 3600
+    # CHOP_B3 (chop_funding) SL=21600s, normal=10800s
+    _, cd = _check_cooldown("chop_funding_sell", policy.CloseType.STOP_LOSS, {}, "-10", elapsed=100)
+    assert cd == 21600
+    _, cd = _check_cooldown("chop_funding_sell", policy.CloseType.TAKE_PROFIT, {}, "10", elapsed=100)
+    assert cd == 10800
+    # CORE_TREND = 14400s
+    _, cd = _check_cooldown("core_trend_buy", policy.CloseType.STOP_LOSS, {}, "-10", elapsed=100)
+    assert cd == 14400
+    # XSEC_MOM SL=3600s, normal=10s
+    _, cd = _check_cooldown("xsec_mom_buy", policy.CloseType.STOP_LOSS, {}, "-10", elapsed=100)
+    assert cd == 3600
+    _, cd = _check_cooldown("xsec_mom_buy", policy.CloseType.EARLY_STOP, {}, "1", elapsed=100)
+    assert cd == 10
 
 
 

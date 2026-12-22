@@ -155,6 +155,12 @@ class MeanReversionSettings(BaseModel):
     xsec_min_hold_hours: int = Field(default=0, ge=0, le=168)
     xsec_funding_tilt: Decimal = Field(default=Decimal("0"), ge=0, le=2)
 
+    # Champion C11 extensions (F1_Core4; default-OFF for backward compatibility, enabled in conf/controllers/*.yml)
+    max_nominal_equity_mult: Decimal = Field(default=Decimal("0"), ge=0, le=20)
+    swing_crowd_fr_thresh: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
+    swing_crowd_fr_scale: Decimal = Field(default=Decimal("1.0"), ge=0, le=1)
+    long_require_er_min: Decimal = Field(default=Decimal("0"), ge=0, le=1)
+
     @field_validator("chop_mr_max_margin_cap", mode="before")
     @classmethod
     def _validate_chop_max_margin_cap(cls, value):

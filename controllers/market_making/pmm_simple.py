@@ -413,6 +413,17 @@ class PMMSimpleController(ControllerBase):
                     except Exception:
                         btc1d = None
 
+                live_fr = None
+                if float(getattr(self.config, "swing_crowd_fr_thresh", Decimal("0"))) > 0.0:
+                    try:
+                        finfo = self.market_data_provider.get_funding_info(self.config.connector_name, self.config.trading_pair)
+                        if finfo is not None and getattr(finfo, "rate", None) is not None:
+                            fr_v = float(finfo.rate)
+                            if np.isfinite(fr_v):
+                                live_fr = fr_v
+                    except Exception:
+                        live_fr = None
+
                 self._snapshot = human_swing_snapshot(
                     c5, c15, c1h, c4h, now, mid, self.config,
                     btc_candles_4h=btc4h if (self.config.require_btc_4h or self.config.min_regime_age_hours > 0) else None,
@@ -425,6 +436,7 @@ class PMMSimpleController(ControllerBase):
                     precomputed_vr_30d=shared_vr_30d,
                     is_btc=(self.config.trading_pair == "BTC-USDT"),
                     rvol_1h=rvol_1h,
+                    funding_rate=live_fr,
                 )
                 snap = self._snapshot
                 # Record causal cross-sectional candidate strength for slot arbitration
@@ -740,14 +752,37 @@ class PMMSimpleController(ControllerBase):
                 )
                 if is_filled_or_position:
                     ex_level_id = getattr(getattr(executor, "config", None), "level_id", "") or ""
+                    ex_custom = getattr(executor, "custom_info", None)
+                    was_tp1_or_be = (
+                        isinstance(ex_custom, dict)
+                        and (
+                            bool(ex_custom.get("tp1_done"))
+                            or bool(ex_custom.get("tp2_done"))
+                            or (
+                                ex_custom.get("effective_sl_floor_pct") is not None
+                                and float(ex_custom["effective_sl_floor_pct"]) >= 0.0
+                            )
+                        )
+                    )
+                    raw_net_pnl = getattr(executor, "net_pnl_quote", None)
+                    is_profit_stop = False
+                    if raw_net_pnl is not None and not isinstance(raw_net_pnl, bool):
+                        try:
+                            is_profit_stop = Decimal(str(raw_net_pnl)) > Decimal("0")
+                        except (InvalidOperation, ValueError):
+                            is_profit_stop = False
                     if ex_level_id.startswith("core_trend"):
                         cooldown = max(int(self.config.cooldown_time), 14400)
                     elif ex_level_id.startswith("xsec_mom"):
-                        cooldown = self.config.stop_loss_cooldown_time if executor.close_type == CloseType.STOP_LOSS else 10
-                    elif executor.close_type == CloseType.STOP_LOSS:
-                        cooldown = self.config.stop_loss_cooldown_time
+                        cooldown = min(int(self.config.stop_loss_cooldown_time), 3600) if executor.close_type == CloseType.STOP_LOSS else 10
+                    elif ex_level_id.startswith("chop_mr"):
+                        cooldown = 7200 if executor.close_type == CloseType.STOP_LOSS else int(self.config.cooldown_time)
+                    elif ex_level_id.startswith("chop_funding"):
+                        cooldown = 21600 if executor.close_type == CloseType.STOP_LOSS else 10800
+                    elif executor.close_type == CloseType.STOP_LOSS and not was_tp1_or_be and not is_profit_stop:
+                        cooldown = int(self.config.stop_loss_cooldown_time)
                     else:
-                        cooldown = self.config.cooldown_time
+                        cooldown = int(self.config.cooldown_time)
                     self._cooldown_until = max(self._cooldown_until, executor.close_timestamp + cooldown)
                 else:
                     # An unfilled order was stopped/cancelled without filling any volume.
@@ -1587,6 +1622,14 @@ class PMMSimpleController(ControllerBase):
                     stop_pct=stop_pct,
                     margin_ratio=eff_margin_ratio,
                     max_margin_cap=config.max_margin_cap,
+                    max_nominal_equity_mult=(
+                        config.max_nominal_equity_mult
+                        if (
+                            getattr(self._snapshot, "mode", "SWING") == "SWING"
+                            and config.max_nominal_equity_mult > 0
+                        )
+                        else None
+                    ),
                 )
                 soft_be_trig = config.soft_be_trig_pct if config.soft_be_trig_pct > 0 else None
                 soft_be_lock = None

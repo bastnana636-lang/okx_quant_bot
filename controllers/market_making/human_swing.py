@@ -409,6 +409,7 @@ def human_swing_snapshot(
     precomputed_vr_30d: Optional[float] = None,
     is_btc: bool = False,
     rvol_1h: Optional[float] = None,
+    funding_rate: Optional[float] = None,
 ) -> HumanSwingSnapshot:
     """Evaluate causal 5m swing entry + 4H/BTC/Breadth regime + 15m ATR stop & adaptive trail."""
     if not mid.is_finite() or mid <= 0:
@@ -604,6 +605,13 @@ def human_swing_snapshot(
     elif regime_dir == 0:
         reason = "regime_neutral"
 
+    # Champion C11 (F1_Core4): Block SWING LONG in low-ER choppy 4H drift
+    if signal == 1 and snap_mode == "SWING":
+        long_er_min = float(getattr(settings, "long_require_er_min", Decimal("0")))
+        if long_er_min > 0.0 and er4h_18 < long_er_min:
+            signal = 0
+            reason = "long_low_er4h_blocked"
+
     # C7 Pillar 1 & Pillar 2: Macro 1D asymmetric gate + 1H climax volume guard (primary SWING only)
     macro_scale_mult = 1.0
     rvol_scale_mult = 1.0
@@ -669,6 +677,20 @@ def human_swing_snapshot(
                 else:
                     bv_scale_mult = bv_sc
 
+    # Champion C11 (F1_Core4): Halve SWING risk when paying crowded funding (outside soft_mult_floor)
+    fr_crowd_mult = 1.0
+    if signal != 0 and snap_mode == "SWING":
+        fr_thr = float(getattr(settings, "swing_crowd_fr_thresh", Decimal("0")))
+        fr_sc = float(getattr(settings, "swing_crowd_fr_scale", Decimal("1.0")))
+        if fr_thr > 0.0 and funding_rate is not None and np.isfinite(funding_rate):
+            fr_signed = float(funding_rate) * (1.0 if signal == 1 else -1.0)
+            if fr_signed >= fr_thr:
+                if fr_sc <= 0.0:
+                    signal = 0
+                    reason = "crowded_funding_blocked"
+                else:
+                    fr_crowd_mult = fr_sc
+
     # C7 Pillar 4: Idiosyncratic altcoin 12h Donchian volume-confirmed breakout (decoupled from RSI pullback)
     if (
         signal == 0
@@ -718,7 +740,7 @@ def human_swing_snapshot(
         soft_prod = solo_mult * macro_scale_mult * eu_scale_mult * vr_scale_mult * bv_scale_mult * er_mult
         if soft_floor > 0.0:
             soft_prod = max(soft_floor, soft_prod)
-        eff_risk *= rvol_scale_mult * soft_prod
+        eff_risk *= rvol_scale_mult * fr_crowd_mult * soft_prod
         if same_side_unprotected_count == 1:
             eff_risk *= float(settings.unprot_2nd_scale)
         elif same_side_unprotected_count >= 2:
@@ -751,11 +773,14 @@ def human_swing_notional(
     stop_pct: Decimal,
     margin_ratio: Decimal,
     max_margin_cap: Optional[Decimal] = None,
+    max_nominal_equity_mult: Optional[Decimal] = None,
 ) -> Decimal:
     """Compute equal-risk notional bounded by live equity margin cap and controller notional cap."""
     if stop_pct <= 0 or cap <= 0 or eff_risk_frac <= 0 or equity <= 0 or leverage <= 0:
         return Decimal("0")
     risk_notional = (equity * eff_risk_frac) / stop_pct
+    if max_nominal_equity_mult is not None and max_nominal_equity_mult > 0:
+        risk_notional = min(risk_notional, equity * max_nominal_equity_mult)
     if max_margin_cap is not None and max_margin_cap > 0:
         max_margin = min(equity * margin_ratio, max_margin_cap)
     else:
