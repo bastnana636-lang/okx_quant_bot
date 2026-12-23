@@ -127,8 +127,13 @@ fi
 echo "=== Validating Banot configuration ==="
 run "cd '$ROOT' && '$ROOT/.venv/bin/python' -m banot.cli.main validate --config '$CONFIG'"
 
-# 7. Stop Dockerized Hummingbot cleanly (never touch manual exchange positions)
-echo "=== Stopping Dockerized Hummingbot ==="
+# 7. Disable legacy Hummingbot watchdog/service units and stop Dockerized Hummingbot cleanly
+echo "=== Stopping Dockerized Hummingbot and disabling legacy watchdog units ==="
+for legacy_unit in okx-quant-watchdog.timer okx-quant-trader.service; do
+    if systemctl list-unit-files 2>/dev/null | grep -q "^${legacy_unit}"; then
+        run "sudo systemctl disable --now '${legacy_unit}' || true"
+    fi
+done
 if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'hummingbot'; then
     run "docker exec hummingbot hbot stop || true"
     run "cd '$ROOT' && docker compose stop hummingbot || docker stop hummingbot || true"
