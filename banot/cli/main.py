@@ -368,18 +368,33 @@ def stop(
     typer.echo("banot stopped.")
 
 
+from banot.cli.status_render import ERROR_SCAN_LINES, Palette, render_structured_status
+
+
+def _recent_log_errors() -> Dict[str, Any]:
+    """Scan the tail of the structured log for ERROR/CRITICAL events."""
+    lines = bot.tail_lines(bot.structured_log_file(), ERROR_SCAN_LINES)
+    errs = [ln for ln in lines if " - ERROR - " in ln or " - CRITICAL - " in ln]
+    messages = [ln.split(" - ", 4)[-1][:200] for ln in errs[-3:]]
+    return {"count": len(errs), "messages": messages, "window": ERROR_SCAN_LINES}
+
+
 @app.command("status")
 def status(
     as_json: bool = typer.Option(False, "--json", help="Emit raw JSON snapshot."),
+    raw: bool = typer.Option(False, "--raw", help="Print raw strategy format_status text instead of terminal tables."),
+    plain: bool = typer.Option(False, "--plain", help="Disable ANSI colors in terminal output."),
 ) -> None:
     """Show current bot status, health, balances, open positions, and controller matrix."""
     running = bot.running()
     snap = _request_fresh_snapshot(timeout=3.0) if running else bot.read_status()
     issues = _snapshot_health_issues(snap) if running else []
+    errors = _recent_log_errors() if running else {"count": 0, "messages": [], "window": ERROR_SCAN_LINES}
     if as_json:
         out = dict(snap or {"running": running})
         if running:
             out["health_issues"] = issues
+            out["errors"] = errors
         typer.echo(json.dumps(out, indent=2, default=str))
         if not running:
             raise typer.Exit(ExitCode.NOT_RUNNING)
@@ -392,63 +407,22 @@ def status(
         raise typer.Exit(ExitCode.NOT_RUNNING)
 
     assert snap is not None
-    state_label = "DEGRADED" if issues else "RUNNING"
-    typer.echo(f"banot status: {state_label} (name={snap.get('name')}, pid={snap.get('pid')})")
-    if issues:
-        typer.echo(f"Health issues: {'; '.join(issues)}")
-    health = snap.get("health") or {}
-    if health:
-        ws_summary = ", ".join(
-            f"{k}={'up' if v.get('connected') else 'DOWN'}(re={v.get('reconnects', 0)})"
-            for k, v in (health.get("ws") or {}).items()
-            if isinstance(v, dict)
-        )
-        typer.echo(
-            f"Health: tick={health.get('loop_lag_ms', 0):.0f}ms (max {health.get('max_loop_lag_ms', 0):.0f}ms) | "
-            f"clock_offset={health.get('server_time_offset_s', 0):+.2f}s | "
-            f"ord_fail_1h={health.get('order_failures_1h', 0)} | {ws_summary}"
-        )
-    balances = snap.get("balances") or {}
-    for conn, bals in balances.items():
-        bal_str = ", ".join(f"{k}: {v:.2f}" for k, v in bals.items())
-        typer.echo(f"Balances ({conn}): {bal_str or 'none'}")
+    if raw:
+        text = snap.get("format_status") or ""
+        typer.echo(text)
+        if issues:
+            raise typer.Exit(ExitCode.DEGRADED)
+        return
 
-    pos_rows = []
-    for conn, plist in (snap.get("account_positions") or {}).items():
-        for p in plist:
-            pos_rows.append(
-                [
-                    p["trading_pair"],
-                    p["side"],
-                    f"{p['amount']:.4f}",
-                    f"{p['entry_price']:.4f}",
-                    f"{p['leverage']:.0f}x",
-                    f"{p['unrealized_pnl']:+.2f}",
-                ]
-            )
-    if pos_rows:
-        typer.echo("\nOpen Positions:")
-        typer.echo(tabulate(pos_rows, headers=["Pair", "Side", "Amount", "Entry", "Lev", "uPnL (USDT)"], tablefmt="github"))
-
-    ctrls = ((snap.get("strategy_data") or {}).get("controllers") or {})
-    if ctrls:
-        rows = []
-        for cid, info in ctrls.items():
-            ci = info.get("custom_info") or {}
-            perf = info.get("performance") or {}
-            rows.append(
-                [
-                    info.get("trading_pair", cid),
-                    info.get("status", "RUNNING"),
-                    ci.get("rsi9", "-"),
-                    ci.get("er4h", "-"),
-                    f"{perf.get('realized_pnl_quote', 0.0):+.2f}",
-                    f"{perf.get('unrealized_pnl_quote', 0.0):+.2f}",
-                    str(ci.get("reason", "-"))[:48],
-                ]
-            )
-        typer.echo("\nControllers:")
-        typer.echo(tabulate(rows, headers=["Pair", "State", "RSI9", "ER4H", "Realized", "Unrealized", "Reason"], tablefmt="github"))
+    use_color = (not plain) and (os.environ.get("NO_COLOR") is None)
+    rendered = render_structured_status(
+        snapshot=snap,
+        meta=bot.read_meta(),
+        issues=issues,
+        errors=errors,
+        pal=Palette(enabled=use_color),
+    )
+    typer.echo(rendered, color=use_color)
     if issues:
         raise typer.Exit(ExitCode.DEGRADED)
 
