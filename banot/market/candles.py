@@ -72,8 +72,14 @@ class CandleSeries:
         self.last_update_time: float = 0.0
 
     @property
+    def last_timestamp(self) -> Optional[float]:
+        if not self._candles:
+            return None
+        return float(self._candles[-1][0])
+
+    @property
     def ready(self) -> bool:
-        return len(self._candles) >= min(self.max_records, 30)
+        return len(self._candles) >= max(1, self.max_records - 2)
 
     def __len__(self) -> int:
         return len(self._candles)
@@ -195,6 +201,34 @@ class SharedCandleStore:
 
         await asyncio.gather(*(_fill(ser) for ser in self.series.values()))
 
+    async def backfill_stale_or_incomplete(self, now: Optional[float] = None, concurrency: int = 4) -> int:
+        """Re-fetch any candle series that is incomplete or stale beyond interval_s + 120s."""
+        ts_now = time.time() if now is None else now
+        targets: List[Tuple[CandleSeries, int]] = []
+        for ser in self.series.values():
+            if not ser.ready:
+                targets.append((ser, ser.max_records))
+            elif ser.last_timestamp is not None and (ts_now - ser.last_timestamp - ser.interval_s) > (ser.interval_s + 120.0):
+                targets.append((ser, min(20, ser.max_records)))
+        if not targets:
+            return 0
+        sem = asyncio.Semaphore(concurrency)
+        updated = 0
+
+        async def _heal(ser: CandleSeries, limit: int) -> None:
+            nonlocal updated
+            async with sem:
+                try:
+                    rows = await self.fetch_historical_candles(ser.trading_pair, ser.interval, limit)
+                    if rows:
+                        ser.load_bulk(rows)
+                        updated += 1
+                except Exception as exc:
+                    logger.warning("Candle health backfill failed for %s %s: %s", ser.trading_pair, ser.interval, exc)
+
+        await asyncio.gather(*(_heal(ser, limit) for ser, limit in targets))
+        return updated
+
     async def fetch_historical_candles(
         self,
         trading_pair: str,
@@ -209,10 +243,11 @@ class SharedCandleStore:
         max_pages = max(1, (limit // C.MAX_CANDLES_PER_REST) + 2)
 
         for _ in range(max_pages):
+            req_limit = min(C.MAX_CANDLES_PER_REST, max(limit - len(collected) + 2, 10))
             params: Dict[str, Any] = {
                 "instId": inst_id,
                 "bar": bar,
-                "limit": str(min(C.MAX_CANDLES_PER_REST, max(limit - len(collected) + 2, 10))),
+                "limit": str(req_limit),
             }
             if after_ms is not None:
                 params["after"] = str(after_ms)
@@ -227,7 +262,7 @@ class SharedCandleStore:
                 raw_ms = int(float(raw[0]))
                 if oldest_ms is None or raw_ms < oldest_ms:
                     oldest_ms = raw_ms
-            if len(collected) >= limit or oldest_ms is None or len(raw_rows) < C.MAX_CANDLES_PER_REST:
+            if len(collected) >= limit or oldest_ms is None or len(raw_rows) < req_limit:
                 break
             after_ms = oldest_ms
 

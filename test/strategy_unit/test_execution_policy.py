@@ -197,7 +197,15 @@ def test_active_configs_use_champion_c7_policy_and_15x_10x_leverage():
         assert runtime.vr_low_thresh == D("0.80")
         assert runtime.vr_low_scale == D("0.50")
         assert runtime.b3_handoff_same_dir is True
-        assert runtime.enable_xsec_mom is True
+        assert runtime.enable_xsec_mom is False
+        assert runtime.stop_loss_cooldown_time == 43200
+        assert runtime.soft_mult_floor == D("0.30")
+        assert runtime.mr_min_net_edge_bps == D("30.0")
+        assert runtime.mr_est_friction_bps == D("9.0")
+        assert runtime.max_nominal_equity_mult == D("1.5")
+        assert runtime.swing_crowd_fr_thresh == D("0.0001")
+        assert runtime.swing_crowd_fr_scale == D("0.5")
+        assert runtime.long_require_er_min == D("0.25")
         assert runtime.idio_trigger_mode == "breakout"
         assert runtime.idio_breakout_bars == 144
         assert runtime.idio_max_positions == 2

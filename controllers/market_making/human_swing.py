@@ -327,14 +327,17 @@ def compute_xsec_ir72_targets(
     peer_4h_arrays: Dict[str, CandleSource],
     now: float,
     top_k: int = 2,
+    funding_rates: Optional[Dict[str, float]] = None,
+    funding_tilt: float = 0.0,
 ) -> Tuple[Dict[str, int], Dict[str, float]]:
     """Compute strictly causal 72h vol-adjusted Information Ratio (IR_72h) cross-sectional L/S targets.
 
-    Matches okx_human_trader.py Champion C8 `XSEC_MOM`:
+    Matches okx_human_trader.py Champion C8/C10 `XSEC_MOM`:
       - ret_72h = c4[-1] / c4[-19] - 1  (18 completed 4H bars = 72h)
       - vol_4h  = std(pct_change(c4[-19:]), ddof=1)
       - ir_72h  = ret_72h / max(vol_4h * sqrt(18), 1e-9)
-      - Top-k highest IR -> +1 (LONG), Bottom-k lowest IR -> -1 (SHORT), others -> 0.
+      - Optional C10 funding tilt: score = ir_72h - funding_tilt * (fr / 0.0001)
+      - Top-k highest score -> +1 (LONG), Bottom-k lowest score -> -1 (SHORT), others -> 0.
     """
     ir_scores: Dict[str, float] = {}
     for pair, arr in (peer_4h_arrays or {}).items():
@@ -354,7 +357,12 @@ def compute_xsec_ir72_targets(
             continue
         ir = ret_72h / denom
         if np.isfinite(ir):
-            ir_scores[pair] = float(ir)
+            score = float(ir)
+            if funding_tilt > 0.0 and funding_rates is not None and pair in funding_rates:
+                fr_v = funding_rates[pair]
+                if fr_v is not None and np.isfinite(float(fr_v)):
+                    score = score - float(funding_tilt) * (float(fr_v) / 0.0001)
+            ir_scores[pair] = score
 
     k = max(1, int(top_k))
     if len(ir_scores) < max(4, 2 * k):
@@ -401,6 +409,7 @@ def human_swing_snapshot(
     precomputed_vr_30d: Optional[float] = None,
     is_btc: bool = False,
     rvol_1h: Optional[float] = None,
+    funding_rate: Optional[float] = None,
 ) -> HumanSwingSnapshot:
     """Evaluate causal 5m swing entry + 4H/BTC/Breadth regime + 15m ATR stop & adaptive trail."""
     if not mid.is_finite() or mid <= 0:
@@ -596,6 +605,13 @@ def human_swing_snapshot(
     elif regime_dir == 0:
         reason = "regime_neutral"
 
+    # Champion C11 (F1_Core4): Block SWING LONG in low-ER choppy 4H drift
+    if signal == 1 and snap_mode == "SWING":
+        long_er_min = float(getattr(settings, "long_require_er_min", Decimal("0")))
+        if long_er_min > 0.0 and er4h_18 < long_er_min:
+            signal = 0
+            reason = "long_low_er4h_blocked"
+
     # C7 Pillar 1 & Pillar 2: Macro 1D asymmetric gate + 1H climax volume guard (primary SWING only)
     macro_scale_mult = 1.0
     rvol_scale_mult = 1.0
@@ -661,6 +677,20 @@ def human_swing_snapshot(
                 else:
                     bv_scale_mult = bv_sc
 
+    # Champion C11 (F1_Core4): Halve SWING risk when paying crowded funding (outside soft_mult_floor)
+    fr_crowd_mult = 1.0
+    if signal != 0 and snap_mode == "SWING":
+        fr_thr = float(getattr(settings, "swing_crowd_fr_thresh", Decimal("0")))
+        fr_sc = float(getattr(settings, "swing_crowd_fr_scale", Decimal("1.0")))
+        if fr_thr > 0.0 and funding_rate is not None and np.isfinite(funding_rate):
+            fr_signed = float(funding_rate) * (1.0 if signal == 1 else -1.0)
+            if fr_signed >= fr_thr:
+                if fr_sc <= 0.0:
+                    signal = 0
+                    reason = "crowded_funding_blocked"
+                else:
+                    fr_crowd_mult = fr_sc
+
     # C7 Pillar 4: Idiosyncratic altcoin 12h Donchian volume-confirmed breakout (decoupled from RSI pullback)
     if (
         signal == 0
@@ -700,15 +730,17 @@ def human_swing_snapshot(
         eff_risk = float(getattr(settings, "idio_risk_frac", Decimal("0.0075")))
     else:
         eff_risk = float(settings.risk_frac)
-        if is_solo_entry:
-            eff_risk *= float(getattr(settings, "solo_risk_scale", Decimal("0.75")))
-        eff_risk *= macro_scale_mult
-        eff_risk *= rvol_scale_mult
-        eff_risk *= eu_scale_mult
-        eff_risk *= vr_scale_mult
-        eff_risk *= bv_scale_mult
-        if float(settings.er4h_soft_thresh) > 0 and er4h_18 < float(settings.er4h_soft_thresh):
-            eff_risk *= float(settings.er4h_soft_scale)
+        solo_mult = float(getattr(settings, "solo_risk_scale", Decimal("0.75"))) if is_solo_entry else 1.0
+        er_mult = (
+            float(settings.er4h_soft_scale)
+            if (float(settings.er4h_soft_thresh) > 0 and er4h_18 < float(settings.er4h_soft_thresh))
+            else 1.0
+        )
+        soft_floor = float(getattr(settings, "soft_mult_floor", Decimal("0")))
+        soft_prod = solo_mult * macro_scale_mult * eu_scale_mult * vr_scale_mult * bv_scale_mult * er_mult
+        if soft_floor > 0.0:
+            soft_prod = max(soft_floor, soft_prod)
+        eff_risk *= rvol_scale_mult * fr_crowd_mult * soft_prod
         if same_side_unprotected_count == 1:
             eff_risk *= float(settings.unprot_2nd_scale)
         elif same_side_unprotected_count >= 2:
@@ -741,11 +773,14 @@ def human_swing_notional(
     stop_pct: Decimal,
     margin_ratio: Decimal,
     max_margin_cap: Optional[Decimal] = None,
+    max_nominal_equity_mult: Optional[Decimal] = None,
 ) -> Decimal:
     """Compute equal-risk notional bounded by live equity margin cap and controller notional cap."""
     if stop_pct <= 0 or cap <= 0 or eff_risk_frac <= 0 or equity <= 0 or leverage <= 0:
         return Decimal("0")
     risk_notional = (equity * eff_risk_frac) / stop_pct
+    if max_nominal_equity_mult is not None and max_nominal_equity_mult > 0:
+        risk_notional = min(risk_notional, equity * max_nominal_equity_mult)
     if max_margin_cap is not None and max_margin_cap > 0:
         max_margin = min(equity * margin_ratio, max_margin_cap)
     else:
@@ -1116,6 +1151,14 @@ def chop_mr_snapshot(
     elif allow_short and short_z <= z_val <= 4.0 and c_last < ema288_val:
         signal = -1
         reason = "chop_mr_short_spike"
+
+    min_net_edge_bps = float(getattr(settings, "mr_min_net_edge_bps", Decimal("0")))
+    if signal != 0 and min_net_edge_bps > 0.0:
+        est_friction_bps = float(getattr(settings, "mr_est_friction_bps", Decimal("9")))
+        dist_mean_bps = ((mean_val - c_last) / c_last * 1e4) if signal == 1 else ((c_last - mean_val) / c_last * 1e4)
+        if (dist_mean_bps - est_friction_bps) < min_net_edge_bps:
+            signal = 0
+            reason = "chop_mr_low_net_edge"
 
     return ChopMRSnapshot(
         candle_timestamp=last_ts,

@@ -25,6 +25,7 @@ from banot.types import (
     CloseType,
     OrderType,
     PositionAction,
+    PositionSide,
     PositionStatus,
     PriceType,
     TrackedOrder,
@@ -74,7 +75,16 @@ class OKXPositionManager:
     def _close_side(self, pos: ManagedPosition) -> TradeType:
         return TradeType.SELL if pos.spec.side == TradeType.BUY else TradeType.BUY
 
-    def _market_price(self, trading_pair: str) -> Decimal:
+    def _market_price(self, trading_pair: str, side: Optional[TradeType] = None) -> Decimal:
+        """Match PositionExecutor.current_market_price (BestBid for LONG, BestAsk for SHORT), falling back to MidPrice."""
+        if side == TradeType.BUY:
+            px = self.market_data.get_price_by_type(self.okx.name, trading_pair, PriceType.BestBid)
+            if px.is_finite() and px > s_decimal_0:
+                return px
+        elif side == TradeType.SELL:
+            px = self.market_data.get_price_by_type(self.okx.name, trading_pair, PriceType.BestAsk)
+            if px.is_finite() and px > s_decimal_0:
+                return px
         px = self.market_data.get_price_by_type(self.okx.name, trading_pair, PriceType.MidPrice)
         if px.is_finite() and px > s_decimal_0:
             return px
@@ -268,6 +278,15 @@ class OKXPositionManager:
                 continue
             try:
                 pos = ManagedPosition.from_recovery_dict(payload, ex_pos.amount, ex_pos.entry_price)
+                expected_side = PositionSide.LONG if pos.spec.side == TradeType.BUY else PositionSide.SHORT
+                if ex_pos.position_side != expected_side:
+                    logger.error(
+                        "[%s] Persisted side %s conflicts with exchange position side %s; skipping auto-recovery for manual review",
+                        pair,
+                        expected_side.name,
+                        ex_pos.position_side.name,
+                    )
+                    continue
                 self.active_positions[pair] = pos
                 recovered += 1
                 logger.info(
@@ -383,6 +402,29 @@ class OKXPositionManager:
             except Exception as exc:
                 logger.warning("Failed to cancel orphan disaster stops: %s", exc)
         return adopted
+
+    async def reconcile_startup_orders(self) -> int:
+        """Cancel any pre-crash orphan Banot (`bnt*`) open orders on OKX without touching manual user orders."""
+        if not hasattr(self.okx, "fetch_open_orders"):
+            return 0
+        try:
+            pending = await self.okx.fetch_open_orders(banot_only=True)
+        except Exception as exc:
+            logger.warning("Failed to fetch pending Banot orders on startup: %s", exc)
+            return 0
+        cancelled = 0
+        for row in pending:
+            inst_id = str(row.get("instId") or "")
+            cid = str(row.get("clOrdId") or "")
+            if not inst_id or not cid:
+                continue
+            pair = inst_id.removesuffix("-SWAP")
+            try:
+                await self.okx.cancel_order(pair, cid)
+                cancelled += 1
+            except Exception as exc:
+                logger.warning("[%s] Failed to cancel orphan Banot order %s on startup: %s", pair, cid, exc)
+        return cancelled
 
     # --- Main 1s Tick Driver ---
 
@@ -560,7 +602,7 @@ class OKXPositionManager:
             await self._initiate_close(pos, CloseType.TIME_LIMIT)
             return True
 
-        mkt_px = self._market_price(pos.trading_pair)
+        mkt_px = self._market_price(pos.trading_pair, pos.spec.side)
         if mkt_px <= s_decimal_0:
             return False
 
@@ -569,15 +611,21 @@ class OKXPositionManager:
         if pos.peak_gross_pnl_pct is None or gross_pnl > pos.peak_gross_pnl_pct:
             pos.peak_gross_pnl_pct = gross_pnl
 
-        # Stop loss (against dynamic effective_sl_floor_pct which rises on SoftBE / TP1)
+        # Stop loss (against dynamic effective_sl_floor_pct which rises on SoftBE / TP1 / TP2)
         if pos.effective_sl_floor_pct is not None and pnl_for_triggers <= pos.effective_sl_floor_pct:
+            close_type = (
+                CloseType.TRAILING_STOP
+                if (pos.effective_sl_floor_pct > s_decimal_0 or pos.tp1_done or pos.tp2_partial_done)
+                else CloseType.STOP_LOSS
+            )
             logger.info(
-                "[%s] Stop loss triggered (pnl=%.4f <= floor=%.4f)",
+                "[%s] %s triggered (pnl=%.4f <= floor=%.4f)",
                 pos.trading_pair,
+                close_type.name,
                 pnl_for_triggers,
                 pos.effective_sl_floor_pct,
             )
-            await self._initiate_close(pos, CloseType.STOP_LOSS)
+            await self._initiate_close(pos, close_type)
             return True
 
         # TP1 small-lot skip promotion: promote BE lock & arm trailing when price reaches tp1_take_profit
@@ -587,7 +635,12 @@ class OKXPositionManager:
                 self._apply_tp1_be_lock(pos)
                 self._persist(pos)
                 if pos.effective_sl_floor_pct is not None and pnl_for_triggers <= pos.effective_sl_floor_pct:
-                    await self._initiate_close(pos, CloseType.STOP_LOSS)
+                    ct = (
+                        CloseType.TRAILING_STOP
+                        if (pos.effective_sl_floor_pct > s_decimal_0 or pos.tp1_done or pos.tp2_partial_done)
+                        else CloseType.STOP_LOSS
+                    )
+                    await self._initiate_close(pos, ct)
                     return True
 
         # TP2 partial small-lot skip promotion: raise SL floor lock when price reaches tp2_take_profit
@@ -597,7 +650,12 @@ class OKXPositionManager:
                 self._apply_tp2_be_lock(pos)
                 self._persist(pos)
                 if pos.effective_sl_floor_pct is not None and pnl_for_triggers <= pos.effective_sl_floor_pct:
-                    await self._initiate_close(pos, CloseType.STOP_LOSS)
+                    ct = (
+                        CloseType.TRAILING_STOP
+                        if (pos.effective_sl_floor_pct > s_decimal_0 or pos.tp1_done or pos.tp2_partial_done)
+                        else CloseType.STOP_LOSS
+                    )
+                    await self._initiate_close(pos, ct)
                     return True
 
         # Optional SoftBE
@@ -869,6 +927,30 @@ class OKXPositionManager:
 
     async def _step_closing(self, pos: ManagedPosition, now: float) -> None:
         self._settle_finished_orders(pos)
+
+        # Wait until any resting entry/TP orders reach terminal state before submitting a reduceOnly MARKET close.
+        pending_resting = [
+            ord_
+            for ord_ in (pos.open_order, pos.tp1_order, pos.tp2_partial_order, pos.tp2_order)
+            if ord_ is not None and not ord_.is_done
+        ]
+        if pending_resting:
+            for ord_ in pending_resting:
+                try:
+                    await self.okx.cancel_order(pos.trading_pair, ord_.client_order_id)
+                except Exception:
+                    try:
+                        await self.okx.refresh_order_status(ord_)
+                    except Exception as exc:
+                        logger.debug("[%s] Waiting for resting order %s to settle: %s", pos.trading_pair, ord_.client_order_id, exc)
+            self._settle_finished_orders(pos)
+            still_pending = any(
+                ord_ is not None and not ord_.is_done
+                for ord_ in (pos.open_order, pos.tp1_order, pos.tp2_partial_order, pos.tp2_order)
+            )
+            if still_pending:
+                return
+
         min_sz, _ = self._min_size_and_notional(pos.trading_pair)
         rem_q = self._quantized_amount(pos.trading_pair, pos.remaining_amount)
         if rem_q <= s_decimal_0 or rem_q < min_sz:
@@ -878,6 +960,32 @@ class OKXPositionManager:
 
         if pos.close_order is not None and not pos.close_order.is_done:
             return
+
+        # Reconcile against live exchange position before retrying/submitting MARKET close.
+        ex_pos = self.okx.get_position(pos.trading_pair)
+        if ex_pos is None or ex_pos.amount == s_decimal_0:
+            if pos.last_zero_exchange_pos_since is None:
+                pos.last_zero_exchange_pos_since = now
+            if hasattr(self.okx, "fetch_positions") and pos.close_retries > 0:
+                try:
+                    await self.okx.fetch_positions()
+                    ex_pos = self.okx.get_position(pos.trading_pair)
+                except Exception:
+                    pass
+            if ex_pos is None or ex_pos.amount == s_decimal_0:
+                if pos.close_retries > 0 or (now - pos.last_zero_exchange_pos_since >= 5.0):
+                    await self._cancel_disaster_stop(pos)
+                    self._finish_position(pos, pos.close_type or CloseType.COMPLETED)
+                    return
+                return
+        else:
+            pos.last_zero_exchange_pos_since = None
+            ex_q = self._quantized_amount(pos.trading_pair, abs(ex_pos.amount))
+            if ex_q <= s_decimal_0 or ex_q < min_sz:
+                await self._cancel_disaster_stop(pos)
+                self._finish_position(pos, pos.close_type or CloseType.COMPLETED)
+                return
+            rem_q = min(rem_q, ex_q)
 
         if pos.close_retries >= pos.max_retries:
             logger.error("[%s] Exhausted %d close retries; terminating ManagedPosition", pos.trading_pair, pos.max_retries)

@@ -210,6 +210,9 @@ class TrackedOrder:
     updated_at: float = 0.0
     last_error: Optional[str] = None
     processed_trade_ids: set[str] = field(default_factory=set)
+    synthetic_filled_base: Decimal = Decimal("0")
+    synthetic_filled_quote: Decimal = Decimal("0")
+    synthetic_fee_quote: Decimal = Decimal("0")
 
     @property
     def is_open(self) -> bool:
@@ -244,13 +247,41 @@ class TrackedOrder:
         return None
 
     def apply_fill(self, fill: TradeFillEvent) -> bool:
-        """Apply a trade fill idempotently by trade_id. Returns True if newly applied."""
+        """Apply a trade fill idempotently by trade_id. Returns True if newly applied.
+
+        Reconciles ``rest_sync_*`` synthetic fills against subsequent real ``tradeId`` fills so
+        cumulative executed base/quote/fee never double-count.
+        """
         if fill.trade_id in self.processed_trade_ids:
             return False
         self.processed_trade_ids.add(fill.trade_id)
-        self.executed_amount_base += fill.fill_base_amount
-        self.executed_amount_quote += fill.fill_quote_amount
-        self.cumulative_fee_paid_quote += fill.fee_quote
+        is_synthetic = fill.trade_id.startswith("rest_sync_")
+        if is_synthetic:
+            self.synthetic_filled_base += fill.fill_base_amount
+            self.synthetic_filled_quote += fill.fill_quote_amount
+            self.synthetic_fee_quote += fill.fee_quote
+            self.executed_amount_base += fill.fill_base_amount
+            self.executed_amount_quote += fill.fill_quote_amount
+            self.cumulative_fee_paid_quote += fill.fee_quote
+        else:
+            if self.synthetic_filled_base > Decimal("0"):
+                offset_base = min(self.synthetic_filled_base, fill.fill_base_amount)
+                if self.synthetic_filled_base > Decimal("0"):
+                    frac = offset_base / self.synthetic_filled_base
+                    offset_quote = self.synthetic_filled_quote * frac
+                    offset_fee = self.synthetic_fee_quote * frac
+                else:
+                    offset_quote = Decimal("0")
+                    offset_fee = Decimal("0")
+                self.synthetic_filled_base -= offset_base
+                self.synthetic_filled_quote -= offset_quote
+                self.synthetic_fee_quote -= offset_fee
+                self.executed_amount_base = max(Decimal("0"), self.executed_amount_base - offset_base)
+                self.executed_amount_quote = max(Decimal("0"), self.executed_amount_quote - offset_quote)
+                self.cumulative_fee_paid_quote = max(Decimal("0"), self.cumulative_fee_paid_quote - offset_fee)
+            self.executed_amount_base += fill.fill_base_amount
+            self.executed_amount_quote += fill.fill_quote_amount
+            self.cumulative_fee_paid_quote += fill.fee_quote
         self.updated_at = max(self.updated_at, fill.timestamp)
         if self.executed_amount_base >= self.amount and self.amount > Decimal("0"):
             self.transition_state(OrderState.FILLED, fill.timestamp)

@@ -148,6 +148,19 @@ class MeanReversionSettings(BaseModel):
     breadth_contract_scale: Decimal = Field(default=Decimal("1.0"), ge=0, le=1)
     breadth_edge_thresh: Decimal = Field(default=Decimal("0.75"), ge=0, le=1)
 
+    # Champion C10 extensions (default-OFF for backward compatibility; C10-ONEWAY enabled in conf/controllers/*.yml)
+    soft_mult_floor: Decimal = Field(default=Decimal("0"), ge=0, le=1)
+    mr_min_net_edge_bps: Decimal = Field(default=Decimal("0"), ge=0, le=500)
+    mr_est_friction_bps: Decimal = Field(default=Decimal("9"), ge=0, le=200)
+    xsec_min_hold_hours: int = Field(default=0, ge=0, le=168)
+    xsec_funding_tilt: Decimal = Field(default=Decimal("0"), ge=0, le=2)
+
+    # Champion C11 extensions (F1_Core4; default-OFF for backward compatibility, enabled in conf/controllers/*.yml)
+    max_nominal_equity_mult: Decimal = Field(default=Decimal("0"), ge=0, le=20)
+    swing_crowd_fr_thresh: Decimal = Field(default=Decimal("0"), ge=0, lt=1)
+    swing_crowd_fr_scale: Decimal = Field(default=Decimal("1.0"), ge=0, le=1)
+    long_require_er_min: Decimal = Field(default=Decimal("0"), ge=0, le=1)
+
     @field_validator("chop_mr_max_margin_cap", mode="before")
     @classmethod
     def _validate_chop_max_margin_cap(cls, value):

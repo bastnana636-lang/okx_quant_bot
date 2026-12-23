@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -47,6 +48,7 @@ class ExitCode(IntEnum):
 
 SNAPSHOT_STALE_S = 15.0
 WS_STALE_S = 60.0
+CANDLE_STALE_S = 600.0
 
 
 app = typer.Typer(
@@ -95,6 +97,9 @@ def _snapshot_health_issues(snap: Optional[Dict[str, Any]], now: Optional[float]
             issues.append(f"ws:{ws_name} silent {info['last_recv_age_s']}s")
     if health.get("reconcile_ok") is False:
         issues.append(f"reconcile failing ({health.get('last_reconcile_error') or 'unknown'})")
+    candles_age = health.get("candles_max_age_s")
+    if candles_age is not None and float(candles_age) > CANDLE_STALE_S:
+        issues.append(f"candles stale ({float(candles_age):.0f}s > {CANDLE_STALE_S:.0f}s)")
     if health.get("drawdown_halted"):
         issues.append("drawdown halted")
     return issues
@@ -303,6 +308,8 @@ def run_foreground(
         raise typer.Exit(ExitCode.ERROR)
 
     password = _resolve_password()
+    os.environ.pop("HBOT_PASSWORD", None)
+    os.environ.pop("CONFIG_PASSWORD", None)
     if not password:
         typer.echo(
             "Keystore password not found (set CREDENTIALS_DIRECTORY/hbot_password, HBOT_PASSWORD, or run `banot setup`).",
@@ -313,7 +320,7 @@ def run_foreground(
         typer.echo("Invalid keystore password.", err=True)
         raise typer.Exit(ExitCode.AUTH_ERROR)
 
-    if bot.running():
+    if bot.running(exclude_self=True):
         if not replace:
             typer.echo(f"Bot is already running (pid={bot.read_pid()}). Use --replace to restart.", err=True)
             raise typer.Exit(ExitCode.ERROR)
@@ -620,6 +627,39 @@ def doctor(
 
     alerter = AlertDispatcher(bot_name=cfg.name if cfg else "banot")
     checks.append(["Alerts", "OK" if alerter.enabled else "INFO", "configured" if alerter.enabled else "no webhook/telegram set"])
+
+    # Writability check (catches Docker root:root ownership trap when switching to systemd user)
+    write_targets = [
+        root_path() / "data",
+        root_path() / "data" / "bot",
+        root_path() / "logs",
+    ]
+    if cfg is not None:
+        write_targets.append(root_path() / "data" / f"{cfg.name}.sqlite")
+    write_targets.append(root_path() / "data" / "bot" / "equity_curve_state.json")
+    unwritable = []
+    for target in write_targets:
+        if target.exists() and not os.access(target, os.W_OK):
+            unwritable.append(str(target))
+    if unwritable:
+        checks.append(["Data writability", "FAIL", f"not writable by uid={os.getuid()}: {', '.join(unwritable)}"])
+    else:
+        checks.append(["Data writability", "OK", f"writable by uid={os.getuid()}"])
+
+    # Disk space check on data directory
+    disk_probe = root_path() / "data"
+    if not disk_probe.exists():
+        disk_probe = root_path()
+    try:
+        free_mb = shutil.disk_usage(disk_probe).free / (1024 * 1024)
+        if free_mb < 150:
+            checks.append(["Disk space", "FAIL", f"{free_mb:.0f} MB free (< 150 MB)"])
+        elif free_mb < 500:
+            checks.append(["Disk space", "WARN", f"{free_mb:.0f} MB free (< 500 MB)"])
+        else:
+            checks.append(["Disk space", "OK", f"{free_mb:.0f} MB free"])
+    except OSError as exc:
+        checks.append(["Disk space", "WARN", str(exc)])
 
     is_running = bot.running()
     if is_running:

@@ -31,6 +31,7 @@ from banot.okx.client import OKXPerpClient
 from banot.runtime import state as bot_state
 from banot.runtime.alerts import AlertDispatcher
 from banot.runtime.logging_setup import init_logging
+from banot.runtime.systemd import notify_ready, notify_stopping, notify_watchdog, watchdog_interval_s
 from banot.storage.db import LedgerDB
 from banot.strategy.coordinator import StrategyCoordinator, required_candles_configs
 from banot.types import CloseType, OrderState, PositionMode, TrackedOrder, TradeFillEvent
@@ -41,9 +42,11 @@ TICK_INTERVAL_S = 1.0
 SNAPSHOT_INTERVAL_S = 2.0
 RECONCILE_INTERVAL_S = 30.0
 FUNDING_SYNC_INTERVAL_S = 300.0
+CANDLE_HEALTH_INTERVAL_S = 300.0
 TICK_LAG_WARN_S = 2.0
 WS_DISCONNECT_ALERT_S = 60.0
 DRAWDOWN_STATE_KEY = "drawdown_state"
+COOLDOWN_STATE_KEY = "cooldown_state"
 EXIT_DRAWDOWN_HALT = 10
 
 
@@ -174,7 +177,11 @@ class TradingEngine:
             self.market_data,
             self.position_manager,
         )
-        self.position_manager._on_position_closed = self.coordinator.notify_position_closed
+        def _on_pos_closed(pos) -> None:
+            self.coordinator.notify_position_closed(pos)
+            self._save_cooldown_state()
+
+        self.position_manager._on_position_closed = _on_pos_closed
 
         self._stop_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
@@ -182,10 +189,14 @@ class TradingEngine:
         self._exit_code: int = 0
         self._drawdown_halted: bool = False
         self._max_global_pnl = Decimal("0")
+        self._base_realized_pnl: Dict[str, Decimal] = {}
         self._last_reconcile = 0.0
         self._last_funding_sync = 0.0
+        self._last_candle_health = 0.0
         self._reconcile_task: Optional[asyncio.Task[None]] = None
         self._funding_task: Optional[asyncio.Task[None]] = None
+        self._candle_health_task: Optional[asyncio.Task[None]] = None
+        self._seen_external_positions: set[str] = set()
         self._last_reconcile_ok: bool = True
         self._last_reconcile_at: float = 0.0
         self._last_reconcile_error: Optional[str] = None
@@ -213,6 +224,8 @@ class TradingEngine:
                     continue
                 if entry.get("max_pnl_quote") is not None:
                     ctrl.max_pnl_quote = Decimal(str(entry["max_pnl_quote"]))
+                if entry.get("base_realized_pnl") is not None:
+                    self._base_realized_pnl[ctrl.config.id] = Decimal(str(entry["base_realized_pnl"]))
                 if entry.get("halted"):
                     ctrl.halted = True
             logger.info(
@@ -223,22 +236,44 @@ class TradingEngine:
         except Exception:
             logger.exception("Failed to restore persisted drawdown state")
 
-    def _save_drawdown_state(self) -> None:
+    def _save_drawdown_state(self, session_realized: Optional[Dict[str, Decimal]] = None) -> None:
+        ctrl_payload: Dict[str, Any] = {}
+        for ctrl in self.coordinator.controllers.values():
+            cid = ctrl.config.id
+            base = self._base_realized_pnl.get(cid, Decimal("0"))
+            sess = (session_realized or {}).get(cid, Decimal("0"))
+            ctrl_payload[cid] = {
+                "max_pnl_quote": str(ctrl.max_pnl_quote),
+                "base_realized_pnl": str(base + sess),
+                "halted": ctrl.halted,
+            }
         payload = {
             "max_global_pnl": str(self._max_global_pnl),
             "global_halted": self._drawdown_halted,
-            "controllers": {
-                ctrl.config.id: {
-                    "max_pnl_quote": str(ctrl.max_pnl_quote),
-                    "halted": ctrl.halted,
-                }
-                for ctrl in self.coordinator.controllers.values()
-            },
+            "controllers": ctrl_payload,
         }
         try:
             self.ledger.set_runtime_state(DRAWDOWN_STATE_KEY, payload)
         except Exception:
             logger.exception("Failed to persist drawdown state")
+
+    def _load_cooldown_state(self) -> None:
+        saved = self.ledger.get_runtime_state(COOLDOWN_STATE_KEY)
+        if not saved:
+            return
+        try:
+            restored = self.coordinator.import_cooldowns(saved)
+            if restored:
+                logger.info("Restored %d active cooldown(s) from SQLite", restored)
+        except Exception:
+            logger.exception("Failed to restore persisted cooldown state")
+
+    def _save_cooldown_state(self) -> None:
+        try:
+            payload = self.coordinator.export_cooldowns()
+            self.ledger.set_runtime_state(COOLDOWN_STATE_KEY, payload)
+        except Exception:
+            logger.exception("Failed to persist cooldown state")
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -250,6 +285,7 @@ class TradingEngine:
         await self._apply_initial_exchange_settings()
         await self.market_data.start()
         self._load_drawdown_state()
+        self._load_cooldown_state()
         recovered = self.position_manager.recover_from_db()
         if recovered:
             logger.info("Recovered %d active position(s) from SQLite", recovered)
@@ -261,10 +297,18 @@ class TradingEngine:
                 cooldown_s=60.0,
             )
         await self.position_manager.sync_disaster_stops()
+        if hasattr(self.position_manager, "reconcile_startup_orders"):
+            try:
+                cleaned = await self.position_manager.reconcile_startup_orders()
+                if cleaned:
+                    logger.info("Cancelled %d orphan Banot open order(s) on startup", cleaned)
+            except Exception as exc:
+                logger.warning("Startup open-order reconciliation warning: %s", exc)
         self._running = True
         self._last_reconcile = time.time()
         self._last_reconcile_at = self._last_reconcile
         self._last_funding_sync = time.time()
+        self._last_candle_health = time.time()
         self.alerts.notify(
             "INFO",
             "Banot engine started",
@@ -287,7 +331,7 @@ class TradingEngine:
     async def stop(self) -> None:
         logger.info("Stopping Banot TradingEngine (%s)...", self.name)
         self._running = False
-        for task in (self._reconcile_task, self._funding_task):
+        for task in (self._reconcile_task, self._funding_task, self._candle_health_task):
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -296,6 +340,17 @@ class TradingEngine:
                     pass
         self._reconcile_task = None
         self._funding_task = None
+        self._candle_health_task = None
+        self._save_cooldown_state()
+        try:
+            structured = self.coordinator.get_structured_status()["controllers"]
+            sess_realized = {
+                ctrl.config.id: Decimal(str(structured.get(ctrl.config.id, {}).get("performance", {}).get("realized_pnl_quote", 0.0)))
+                for ctrl in self.coordinator.controllers.values()
+            }
+            self._save_drawdown_state(session_realized=sess_realized)
+        except Exception:
+            logger.exception("Error persisting final drawdown state during shutdown")
         try:
             cancelled = await self.position_manager.cancel_all_unfilled_entries()
             if cancelled:
@@ -350,11 +405,12 @@ class TradingEngine:
         candles_store = getattr(self.market_data, "candles", None)
         if candles_store is not None and hasattr(candles_store, "series"):
             for ser in candles_store.series.values():
-                if len(ser) > 0:
-                    last_ts = float(ser._rows[-1][0])
-                    age = max(0.0, now - last_ts - ser.interval_s)
-                    if candles_max_age_s is None or age > candles_max_age_s:
-                        candles_max_age_s = round(age, 1)
+                last_ts = getattr(ser, "last_timestamp", None)
+                if last_ts is None:
+                    continue
+                age = max(0.0, now - float(last_ts) - ser.interval_s)
+                if candles_max_age_s is None or age > candles_max_age_s:
+                    candles_max_age_s = round(age, 1)
 
         return {
             "loop_lag_ms": round(self._last_tick_ms, 2),
@@ -428,25 +484,30 @@ class TradingEngine:
             self.request_stop()
             return
         structured = self.coordinator.get_structured_status()["controllers"]
+        session_realized: Dict[str, Decimal] = {}
         global_pnl = Decimal("0")
         state_dirty = False
         for ctrl in self.coordinator.controllers.values():
-            perf = structured.get(ctrl.config.id, {}).get("performance", {})
-            pnl = Decimal(str(perf.get("global_pnl_quote", 0.0)))
+            cid = ctrl.config.id
+            perf = structured.get(cid, {}).get("performance", {})
+            realized_sess = Decimal(str(perf.get("realized_pnl_quote", 0.0)))
+            unrealized = Decimal(str(perf.get("unrealized_pnl_quote", 0.0)))
+            session_realized[cid] = realized_sess
+            pnl = self._base_realized_pnl.get(cid, Decimal("0")) + realized_sess + unrealized
             global_pnl += pnl
             if max_ctrl_dd and not ctrl.halted:
                 if pnl > ctrl.max_pnl_quote:
                     ctrl.max_pnl_quote = pnl
                     state_dirty = True
                 elif (ctrl.max_pnl_quote - pnl) > Decimal(str(max_ctrl_dd)):
-                    logger.warning("Controller %s hit max drawdown (%.2f); halting", ctrl.config.id, max_ctrl_dd)
+                    logger.warning("Controller %s hit max drawdown (%.2f); halting", cid, max_ctrl_dd)
                     ctrl.halted = True
                     state_dirty = True
                     self.alerts.notify(
                         "ERROR",
-                        f"Controller {ctrl.config.id} halted on drawdown",
+                        f"Controller {cid} halted on drawdown",
                         f"peak={ctrl.max_pnl_quote} pnl={pnl} limit={max_ctrl_dd}",
-                        dedup_key=f"ctrl_dd_{ctrl.config.id}",
+                        dedup_key=f"ctrl_dd_{cid}",
                     )
                     active = self.position_manager.get_active(ctrl.config.trading_pair)
                     if active is not None and not active.is_trading:
@@ -471,7 +532,7 @@ class TradingEngine:
                 self.request_stop()
 
         if state_dirty:
-            self._save_drawdown_state()
+            self._save_drawdown_state(session_realized=session_realized)
 
     def _check_ws_health_alerts(self, now: float) -> None:
         streams = {
@@ -507,16 +568,26 @@ class TradingEngine:
             self._last_reconcile_ok = True
             self._last_reconcile_at = time.time()
             self._last_reconcile_error = None
-            # Alert on unmanaged exchange positions
+            # Alert on unmanaged exchange positions on configured pairs; log external manual pairs once at INFO
             for ex_pos in self.okx.account_positions.values():
                 if ex_pos.amount != 0 and self.position_manager.get_active(ex_pos.trading_pair) is None:
-                    self.alerts.notify(
-                        "WARNING",
-                        f"Unmanaged exchange position on {ex_pos.trading_pair}",
-                        f"side={ex_pos.position_side.name} amount={ex_pos.amount} entry={ex_pos.entry_price}",
-                        dedup_key=f"unmanaged_pos_{ex_pos.trading_pair}",
-                        cooldown_s=600.0,
-                    )
+                    if ex_pos.trading_pair in self.coordinator.controllers:
+                        self.alerts.notify(
+                            "WARNING",
+                            f"Unmanaged exchange position on {ex_pos.trading_pair}",
+                            f"side={ex_pos.position_side.name} amount={ex_pos.amount} entry={ex_pos.entry_price}",
+                            dedup_key=f"unmanaged_pos_{ex_pos.trading_pair}",
+                            cooldown_s=600.0,
+                        )
+                    elif ex_pos.trading_pair not in self._seen_external_positions:
+                        self._seen_external_positions.add(ex_pos.trading_pair)
+                        logger.info(
+                            "Ignoring external non-configured position on %s (side=%s amount=%s entry=%s)",
+                            ex_pos.trading_pair,
+                            ex_pos.position_side.name,
+                            ex_pos.amount,
+                            ex_pos.entry_price,
+                        )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -532,8 +603,21 @@ class TradingEngine:
         except Exception as exc:
             logger.debug("Periodic funding sync warning: %s", exc)
 
+    async def _run_candle_health_job(self) -> None:
+        candles_store = getattr(self.market_data, "candles", None)
+        if candles_store is None or not hasattr(candles_store, "backfill_stale_or_incomplete"):
+            return
+        try:
+            healed = await candles_store.backfill_stale_or_incomplete(time.time())
+            if healed:
+                logger.info("Candle health check backfilled %d stale/incomplete series", healed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Periodic candle health backfill warning: %s", exc)
+
     async def _maybe_reconcile(self, now: float) -> None:
-        # Run REST reconcile & funding sync in background tasks so slow network calls never stall stop-loss ticks.
+        # Run REST reconcile, funding sync & candle health in background tasks so slow network calls never stall ticks.
         if now - self._last_reconcile >= RECONCILE_INTERVAL_S:
             if self._reconcile_task is None or self._reconcile_task.done():
                 self._last_reconcile = now
@@ -543,6 +627,11 @@ class TradingEngine:
             if self._funding_task is None or self._funding_task.done():
                 self._last_funding_sync = now
                 self._funding_task = asyncio.create_task(self._run_funding_sync_job(), name="banot-funding-sync")
+
+        if now - self._last_candle_health >= CANDLE_HEALTH_INTERVAL_S:
+            if self._candle_health_task is None or self._candle_health_task.done():
+                self._last_candle_health = now
+                self._candle_health_task = asyncio.create_task(self._run_candle_health_job(), name="banot-candle-health")
 
     async def run_forever(self) -> int:
         loop = asyncio.get_running_loop()
@@ -560,6 +649,9 @@ class TradingEngine:
             except (NotImplementedError, RuntimeError):
                 pass
 
+        wd_interval = watchdog_interval_s()
+        last_wd_pet = 0.0
+
         await self.start()
         bot_state.update_meta(
             db_path=self.ledger.db_path,
@@ -568,6 +660,10 @@ class TradingEngine:
             demo=self.demo,
         )
         await self.write_snapshot(running=True)
+        notify_ready(f"running {self.name} ({len(self.bot_config.pairs)} pairs)")
+        if wd_interval is not None:
+            notify_watchdog()
+            last_wd_pet = time.monotonic()
 
         last_snap = time.monotonic()
         try:
@@ -604,12 +700,17 @@ class TradingEngine:
                     except Exception:
                         logger.exception("Status snapshot write failed")
 
+                if wd_interval is not None and (time.monotonic() - last_wd_pet) >= wd_interval:
+                    notify_watchdog()
+                    last_wd_pet = time.monotonic()
+
                 sleep_s = max(0.05, TICK_INTERVAL_S - elapsed)
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_s)
                 except asyncio.TimeoutError:
                     pass
         finally:
+            notify_stopping()
             await self.stop()
             await self.write_snapshot(running=False)
             bot_state.clear_pid()

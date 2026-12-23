@@ -93,7 +93,7 @@ class OKXWebSocketStream:
 
     async def _authenticate(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         assert self.auth is not None
-        await ws.send_json({"op": "login", "args": self.auth.ws_login_args()})
+        await asyncio.wait_for(ws.send_json({"op": "login", "args": self.auth.ws_login_args()}), timeout=10.0)
         # Skip OKX advisory notice frames before the login ACK.
         for _ in range(5):
             raw = await asyncio.wait_for(ws.receive(), timeout=15.0)
@@ -117,7 +117,7 @@ class OKXWebSocketStream:
         chunk_size = 30
         for idx in range(0, len(self.subscriptions), chunk_size):
             batch = self.subscriptions[idx : idx + chunk_size]
-            await ws.send_json({"op": "subscribe", "args": batch})
+            await asyncio.wait_for(ws.send_json({"op": "subscribe", "args": batch}), timeout=10.0)
             if idx + chunk_size < len(self.subscriptions):
                 await asyncio.sleep(0.1)
 
@@ -138,6 +138,7 @@ class OKXWebSocketStream:
                         proxy=proxy,
                         heartbeat=None,  # OKX uses text "ping"/"pong"
                         autoping=True,
+                        timeout=15.0,
                         max_msg_size=8 * 1024 * 1024,
                     ) as ws:
                         self._ws = ws
@@ -194,7 +195,7 @@ class OKXWebSocketStream:
             except asyncio.TimeoutError:
                 if awaiting_pong:
                     raise IOError("Pong timeout")
-                await ws.send_str(C.WS_PING_TEXT)
+                await asyncio.wait_for(ws.send_str(C.WS_PING_TEXT), timeout=10.0)
                 awaiting_pong = True
                 continue
 
@@ -205,7 +206,7 @@ class OKXWebSocketStream:
                     awaiting_pong = False
                     continue
                 if text == C.WS_PING_TEXT:
-                    await ws.send_str(C.WS_PONG_TEXT)
+                    await asyncio.wait_for(ws.send_str(C.WS_PONG_TEXT), timeout=10.0)
                     continue
                 awaiting_pong = False
                 try:

@@ -160,7 +160,11 @@ class LedgerDB:
             resolved = data_path() / f"{db_name}.sqlite"
         resolved.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = str(resolved)
-        self.engine = create_engine(f"sqlite:///{self.db_path}", future=True)
+        self.engine = create_engine(
+            f"sqlite:///{self.db_path}",
+            future=True,
+            connect_args={"timeout": 15.0},
+        )
 
         @event.listens_for(self.engine, "connect")
         def _set_sqlite_pragmas(dbapi_connection, _connection_record):
@@ -168,6 +172,7 @@ class LedgerDB:
             try:
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA synchronous=NORMAL")
+                cursor.execute("PRAGMA busy_timeout=15000")
                 cursor.execute("PRAGMA foreign_keys=OFF")
             finally:
                 cursor.close()

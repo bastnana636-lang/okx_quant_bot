@@ -13,7 +13,7 @@ import pandas as pd
 
 from banot.market.candles import CandleSeries, SharedCandleStore
 from banot.okx import constants as C
-from banot.okx.client import OKXPerpClient, inst_id_to_pair, pair_to_inst_id
+from banot.okx.client import OKXPerpClient, _safe_decimal, inst_id_to_pair, pair_to_inst_id
 from banot.okx.ws import OKXWebSocketStream
 from banot.types import BookTicker, CandlesConfig, FundingInfo, PriceType, TradingRule
 
@@ -139,8 +139,8 @@ class MarketDataStore:
             hist = cached[1]
             mu = float(np.mean(hist))
             sd = float(np.std(hist))
-            if sd > 1e-9:
-                fz_val = (fr_val - mu) / sd
+            if sd > 0.0 or len(hist) >= 10:
+                fz_val = (fr_val - mu) / max(sd, 1e-8)
         return fr_val, fz_val
 
     async def start(self) -> None:
@@ -185,16 +185,16 @@ class MarketDataStore:
                 pair = inst_id_to_pair(inst_id)
                 if pair not in wanted:
                     continue
-                bid = Decimal(str(t.get("bidPx") or "0"))
-                ask = Decimal(str(t.get("askPx") or "0"))
-                last = Decimal(str(t.get("last") or "0"))
+                bid = _safe_decimal(t.get("bidPx"))
+                ask = _safe_decimal(t.get("askPx"))
+                last = _safe_decimal(t.get("last"))
                 prev = self.tickers.get(pair)
                 self.tickers[pair] = BookTicker(
                     trading_pair=pair,
                     best_bid=bid if bid > 0 else (prev.best_bid if prev else last),
                     best_ask=ask if ask > 0 else (prev.best_ask if prev else last),
-                    best_bid_size=Decimal(str(t.get("bidSz") or "0")),
-                    best_ask_size=Decimal(str(t.get("askSz") or "0")),
+                    best_bid_size=_safe_decimal(t.get("bidSz")),
+                    best_ask_size=_safe_decimal(t.get("askSz")),
                     mark_price=prev.mark_price if prev else (last if last > 0 else None),
                     last_price=last if last > 0 else (prev.last_price if prev else None),
                     updated_at=now,
@@ -215,7 +215,7 @@ class MarketDataStore:
                     row = rows[0]
                     self.funding_info[pair] = FundingInfo(
                         trading_pair=pair,
-                        rate=Decimal(str(row.get("fundingRate") or "0")),
+                        rate=_safe_decimal(row.get("fundingRate")),
                         next_funding_utc_timestamp=int(row.get("nextFundingTime") or 0) / 1000.0,
                         updated_at=time.time(),
                     )
@@ -239,10 +239,10 @@ class MarketDataStore:
             bids = row.get("bids") or []
             asks = row.get("asks") or []
             prev = self.tickers.get(pair)
-            bid = Decimal(str(bids[0][0])) if bids else (prev.best_bid if prev else Decimal("0"))
-            bid_sz = Decimal(str(bids[0][1])) if bids else (prev.best_bid_size if prev else Decimal("0"))
-            ask = Decimal(str(asks[0][0])) if asks else (prev.best_ask if prev else Decimal("0"))
-            ask_sz = Decimal(str(asks[0][1])) if asks else (prev.best_ask_size if prev else Decimal("0"))
+            bid = _safe_decimal(bids[0][0], prev.best_bid if prev else Decimal("0")) if bids else (prev.best_bid if prev else Decimal("0"))
+            bid_sz = _safe_decimal(bids[0][1], prev.best_bid_size if prev else Decimal("0")) if bids else (prev.best_bid_size if prev else Decimal("0"))
+            ask = _safe_decimal(asks[0][0], prev.best_ask if prev else Decimal("0")) if asks else (prev.best_ask if prev else Decimal("0"))
+            ask_sz = _safe_decimal(asks[0][1], prev.best_ask_size if prev else Decimal("0")) if asks else (prev.best_ask_size if prev else Decimal("0"))
             self.tickers[pair] = BookTicker(
                 trading_pair=pair,
                 best_bid=bid,
@@ -255,7 +255,7 @@ class MarketDataStore:
             )
         elif channel == "mark-price":
             row = data[0]
-            mark_px = Decimal(str(row.get("markPx") or "0"))
+            mark_px = _safe_decimal(row.get("markPx"))
             prev = self.tickers.get(pair)
             if mark_px > 0:
                 self.tickers[pair] = BookTicker(
@@ -272,7 +272,7 @@ class MarketDataStore:
             row = data[0]
             self.funding_info[pair] = FundingInfo(
                 trading_pair=pair,
-                rate=Decimal(str(row.get("fundingRate") or "0")),
+                rate=_safe_decimal(row.get("fundingRate")),
                 next_funding_utc_timestamp=int(row.get("nextFundingTime") or 0) / 1000.0,
                 updated_at=now,
             )

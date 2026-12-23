@@ -102,8 +102,10 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def is_engine_pid(pid: int) -> bool:
+def is_engine_pid(pid: int, *, exclude_self: bool = False) -> bool:
     """True if pid is alive AND matches our detached engine process."""
+    if exclude_self and pid == os.getpid():
+        return False
     if not pid_alive(pid):
         return False
     try:
@@ -173,9 +175,9 @@ def clear_pid() -> None:
         _pid_file().unlink()
 
 
-def running() -> bool:
+def running(*, exclude_self: bool = False) -> bool:
     pid = read_pid()
-    return pid is not None and is_engine_pid(pid)
+    return pid is not None and is_engine_pid(pid, exclude_self=exclude_self)
 
 
 def read_status() -> Optional[Dict[str, Any]]:

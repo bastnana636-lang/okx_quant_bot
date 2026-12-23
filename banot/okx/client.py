@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 import time
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import aiohttp
@@ -38,6 +38,22 @@ from banot.types import (
 logger = logging.getLogger(__name__)
 
 s_decimal_0 = Decimal("0")
+
+
+def _safe_decimal(val: Any, default: Decimal = s_decimal_0) -> Decimal:
+    """Safely parse OKX numeric strings (handles None, empty string, whitespace, bad tokens)."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else default
+    text = str(val).strip()
+    if not text:
+        return default
+    try:
+        dec = Decimal(text)
+        return dec if dec.is_finite() else default
+    except (InvalidOperation, ValueError):
+        return default
 
 DEFAULT_READ_RETRIES = 2
 DEFAULT_WRITE_RETRIES = 0
@@ -66,7 +82,7 @@ def is_valid_linear_swap(instrument: Dict[str, Any]) -> bool:
 
 def get_position_side(position_msg: Dict[str, Any]) -> PositionSide:
     if position_msg.get("posSide") == "net":
-        return PositionSide.LONG if Decimal(str(position_msg.get("pos", "0"))) > 0 else PositionSide.SHORT
+        return PositionSide.LONG if _safe_decimal(position_msg.get("pos"), s_decimal_0) > s_decimal_0 else PositionSide.SHORT
     return PositionSide.LONG if position_msg.get("posSide") == "long" else PositionSide.SHORT
 
 
@@ -141,6 +157,7 @@ class OKXPerpClient:
                 f"POST {C.EP_PLACE_ORDER}": (50, 2.0),
                 f"POST {C.EP_CANCEL_ORDER}": (50, 2.0),
                 f"GET {C.EP_ORDER_INFO}": (50, 2.0),
+                f"GET {C.EP_OPEN_ORDERS}": (20, 2.0),
                 f"GET {C.EP_POSITIONS}": (8, 2.0),
                 f"GET {C.EP_ACCOUNT_BALANCE}": (8, 2.0),
                 f"GET {C.EP_FILLS}": (50, 2.0),
@@ -270,7 +287,7 @@ class OKXPerpClient:
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            timeout = aiohttp.ClientTimeout(total=15.0)
+            timeout = aiohttp.ClientTimeout(total=15.0, sock_connect=10.0, sock_read=15.0)
             self._session = aiohttp.ClientSession(timeout=timeout, trust_env=True)
         return self._session
 
@@ -618,11 +635,16 @@ class OKXPerpClient:
 
     async def _fetch_all_swap_tickers(self) -> Dict[str, Decimal]:
         resp = await self.rest_request("GET", C.EP_TICKERS, params={"instType": "SWAP"})
-        return {
-            inst_id_to_pair(t["instId"]): Decimal(str(t["last"]))
-            for t in (resp.get("data") or [])
-            if t.get("instId") and t.get("last")
-        }
+        out: Dict[str, Decimal] = {}
+        for t in resp.get("data") or []:
+            inst_id = t.get("instId")
+            raw_last = t.get("last")
+            if not inst_id or raw_last in (None, ""):
+                continue
+            dec = _safe_decimal(raw_last, s_decimal_0)
+            if dec > s_decimal_0:
+                out[inst_id_to_pair(inst_id)] = dec
+        return out
 
     # --- Trading Operations (Place / Cancel / Sync) ---
 
@@ -792,7 +814,32 @@ class OKXPerpClient:
                 logger.warning("Failed to cancel order %s: %s", order.client_order_id, exc)
         return cancelled
 
-    async def refresh_order_status(self, order: TrackedOrder) -> Optional[TrackedOrder]:
+    async def fetch_open_orders(
+        self,
+        trading_pair: Optional[str] = None,
+        *,
+        banot_only: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Query pending SWAP orders on OKX (optionally scoped to one pair and/or Banot clOrdId prefix)."""
+        params: Dict[str, Any] = {"instType": "SWAP"}
+        if trading_pair:
+            params["instId"] = pair_to_inst_id(trading_pair)
+        resp = await self.rest_request("GET", C.EP_OPEN_ORDERS, params=params, auth_required=True)
+        rows = resp.get("data") or []
+        if not banot_only:
+            return list(rows)
+        return [
+            row
+            for row in rows
+            if str(row.get("clOrdId") or "").startswith(C.CLIENT_ID_PREFIX)
+        ]
+
+    async def refresh_order_status(
+        self,
+        order: TrackedOrder,
+        *,
+        _try_sync_fills: bool = True,
+    ) -> Optional[TrackedOrder]:
         params: Dict[str, Any] = {
             "instId": pair_to_inst_id(order.trading_pair),
             "clOrdId": order.client_order_id,
@@ -811,7 +858,16 @@ class OKXPerpClient:
             raise
         rows = resp.get("data") or []
         if rows:
-            self._process_order_message(rows[0])
+            msg = rows[0]
+            acc_raw = _safe_decimal(msg.get("accFillSz"), s_decimal_0)
+            if _try_sync_fills and acc_raw > s_decimal_0:
+                acc_base = abs(self.format_size_to_amount(order.trading_pair, acc_raw))
+                if acc_base > order.executed_amount_base:
+                    try:
+                        await self.sync_recent_fills()
+                    except Exception as exc:
+                        logger.debug("Pre-synth fill sync failed for %s: %s", order.client_order_id, exc)
+            self._process_order_message(msg)
         return order
 
     async def sync_recent_fills(self) -> int:

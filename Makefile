@@ -37,12 +37,12 @@ install:
 install-prod:
 	@mkdir -p logs
 	@if command -v uv >/dev/null 2>&1; then \
-		uv venv $(VENV_DIR) --python 3.12; \
-		uv pip install --python $(VENV_PY) --no-build-isolation . || uv pip install --python $(VENV_PY) .; \
+		uv venv $(VENV_DIR) --python 3.12 || uv venv $(VENV_DIR); \
+		uv pip install --python $(VENV_PY) --no-cache -r setup/requirements-prod.txt; \
 	else \
 		python3 -m venv $(VENV_DIR); \
-		$(VENV_PY) -m pip install --upgrade pip; \
-		$(VENV_PY) -m pip install .; \
+		$(VENV_PY) -m pip install --no-cache-dir --upgrade pip; \
+		$(VENV_PY) -m pip install --no-cache-dir -r setup/requirements-prod.txt; \
 	fi
 	@echo "Done (minimal runtime dependencies only)."
 

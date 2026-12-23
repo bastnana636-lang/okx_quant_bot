@@ -56,7 +56,14 @@ def test_load_real_multi_pair_bot_config():
     assert btc.vr_low_thresh == Decimal("0.80")
     assert btc.vr_low_scale == Decimal("0.50")
     assert btc.b3_handoff_same_dir is True
-    assert btc.enable_xsec_mom is True
+    assert btc.enable_xsec_mom is False
+    assert btc.stop_loss_cooldown_time == 43200
+    assert btc.soft_mult_floor == Decimal("0.30")
+    assert btc.mr_min_net_edge_bps == Decimal("30.0")
+    assert btc.max_nominal_equity_mult == Decimal("1.5")
+    assert btc.swing_crowd_fr_thresh == Decimal("0.0001")
+    assert btc.swing_crowd_fr_scale == Decimal("0.5")
+    assert btc.long_require_er_min == Decimal("0.25")
     assert btc.idio_trigger_mode == "breakout"
     assert btc.enable_core_trend is True
 
