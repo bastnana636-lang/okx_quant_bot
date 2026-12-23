@@ -89,7 +89,7 @@ if [ -f "$DB_PATH" ]; then
     echo "=== Backing up $DB_PATH ==="
     run "sudo mkdir -p '$BACKUP_DIR' && sudo chown '$USER_NAME:$GROUP_NAME' '$BACKUP_DIR'"
     TMP_BAK="$BACKUP_DIR/pre_banot_cutover_${STAMP}.sqlite"
-    run "sudo python3 -c \"import sqlite3,sys; s=sqlite3.connect(sys.argv[1],timeout=15); d=sqlite3.connect(sys.argv[2]); d.execute('BEGIN'); s.backup(d); d.commit(); d.close(); s.close()\" '$DB_PATH' '$TMP_BAK'"
+    run "sudo python3 -c \"import sqlite3,sys; s=sqlite3.connect(sys.argv[1],timeout=15); d=sqlite3.connect(sys.argv[2]); (d.__enter__(), s.backup(d), d.__exit__(None,None,None)); d.close(); s.close()\" '$DB_PATH' '$TMP_BAK'"
     run "sudo gzip -f '$TMP_BAK' && sudo chmod 600 '${TMP_BAK}.gz' && sudo chown '$USER_NAME:$GROUP_NAME' '${TMP_BAK}.gz'"
     echo "Backup target: ${TMP_BAK}.gz"
 else
