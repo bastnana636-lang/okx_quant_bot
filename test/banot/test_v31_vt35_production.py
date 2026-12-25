@@ -376,3 +376,27 @@ def test_router_update_overlays_and_compute_targets_end_to_end():
     assert summary["xsec_legs"] > 0
     assert summary["vol_target"]["eff_gross_lev"] <= 3.001
 
+
+def test_wide_feed_ready_guards_partial_preload():
+    """Wide1HDataFeed.ready must stay False mid-preload or when only a few pairs have loaded."""
+    coins = list(CORE_11_PAIRS) + ["AAVE-USDT", "UNI-USDT", "BCH-USDT", "BNB-USDT"]
+    c = _make_client(pairs=coins, acct_lv=3)
+    feed = Wide1HDataFeed(c, coins)
+    feed.active_pairs = list(coins)
+    bars_740 = {1_750_000_000 + i * 3600: (1.0, 1.1, 0.9, 1.0, 10.0, 100.0) for i in range(740)}
+
+    # Only BTC + DOGE loaded -> NOT ready (regression for live partial-preload race)
+    feed._bars["BTC-USDT"] = dict(bars_740)
+    feed._bars["DOGE-USDT"] = dict(bars_740)
+    assert feed.ready is False
+
+    # Load all 15 pairs, but preload still in progress -> NOT ready
+    for p in coins:
+        feed._bars[p] = dict(bars_740)
+    feed._preload_in_progress = True
+    assert feed.ready is False
+
+    # Preload finished with >=80% pairs loaded -> READY
+    feed._preload_in_progress = False
+    assert feed.ready is True
+

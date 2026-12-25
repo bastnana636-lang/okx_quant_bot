@@ -351,6 +351,8 @@ def render_structured_status(
     balances = snapshot.get("balances") or {}
     account_positions = snapshot.get("account_positions") or {}
     ctrls: Dict[str, Dict[str, Any]] = (snapshot.get("strategy_data") or {}).get("controllers") or {}
+    v31 = snapshot.get("v31_portfolio") if isinstance(snapshot.get("v31_portfolio"), dict) else None
+    v31_swap_targets: Dict[str, Any] = (v31.get("targets_swap_usd") or {}) if v31 else {}
 
     # Lookups from controller data
     mark_by_pair: Dict[str, float] = {}
@@ -442,6 +444,19 @@ def render_structured_status(
     ]
     if health:
         overview_lines.append(f"  {pal.dim('Health  ')}  {_render_health_line(health, pal)}")
+    if v31:
+        vt = v31.get("vol_target") or {}
+        carry_txt = pal.green("ON") if v31.get("carry_active") else pal.yellow("OFF")
+        ready_txt = pal.green("ready") if v31.get("wide_ready") else pal.yellow("loading")
+        overview_lines.append(
+            f"  {pal.dim('V3.1    ')}  {pal.bold_white(str(v31.get('version', 'V3.1')))}  ·  "
+            f"acctLv={v31.get('account_level')} carry={carry_txt}  ·  "
+            f"wide={v31.get('wide_active_pairs', 0)}/{ready_txt}  ·  "
+            f"XSEC={v31.get('xsec_legs', 0)} TSMOM={v31.get('tsmom_legs', 0)} "
+            f"Carry={len(v31.get('carry_pairs') or [])} VBooks={v31.get('virtual_open_count', 0)}  ·  "
+            f"lev {float(vt.get('eff_gross_lev') or 0.0):.2f}x/{float(vt.get('max_gross_lev') or 3.0):.1f}x "
+            f"(scale {float(vt.get('scale') or 1.0):.2f})"
+        )
     overview_lines.append(f"  {pal.dim('Errors  ')}  {err_str}")
     if issues:
         overview_lines.append(f"  {pal.dim('Issues  ')}  {pal.bold_yellow('; '.join(issues))}")
@@ -473,6 +488,8 @@ def render_structured_status(
                 opened_at = _to_float(act.get("opened_at"))
                 age_lbl = _fmt_duration(now_ts - opened_at) if opened_at else "-"
                 src_cell = f"{pal.cyan(mode_lbl)} {pal.dim(age_lbl)}"
+            elif pair in v31_swap_targets:
+                src_cell = pal.cyan("V3.1_NET")
             else:
                 src_cell = pal.dim("external")
 

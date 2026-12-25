@@ -51,13 +51,18 @@ class Wide1HDataFeed:
         self.spot_tickers: Dict[str, BookTicker] = {}
         self.last_refresh_ts: float = 0.0
         self.last_completed_hour: Optional[int] = None
+        self._preload_in_progress: bool = False
 
     @property
     def ready(self) -> bool:
-        if not self.active_pairs:
+        if self._preload_in_progress or not self.active_pairs:
             return False
         btc_bars = self._bars.get("BTC-USDT", {})
-        return len(btc_bars) >= 721
+        if len(btc_bars) < 721:
+            return False
+        min_pairs_needed = min(len(self.active_pairs), max(4, int(len(self.active_pairs) * 0.8)))
+        loaded_ok = sum(1 for p in self.active_pairs if len(self._bars.get(p, {})) >= 200)
+        return loaded_ok >= min_pairs_needed
 
     def resolve_active_pairs(self) -> List[str]:
         """Keep only requested pairs that are currently live OKX linear USDT SWAPs."""
@@ -153,27 +158,31 @@ class Wide1HDataFeed:
             self.active_pairs = list(dict.fromkeys(pairs_override))
         else:
             self.resolve_active_pairs()
-        sem = asyncio.Semaphore(max(1, concurrency))
+        self._preload_in_progress = True
+        try:
+            sem = asyncio.Semaphore(max(1, concurrency))
 
-        async def _load_one(pair: str) -> None:
-            async with sem:
-                try:
-                    bars = await self._fetch_1h_bars(pair, self.history_bars)
-                    self._merge_bars(pair, bars)
-                except Exception as exc:
-                    logger.warning("Wide1HDataFeed preload 1H failed for %s: %s", pair, exc)
-                try:
-                    fmap = await self._fetch_funding_history(pair, limit=100)
-                    self._merge_funding(pair, fmap)
-                except Exception as exc:
-                    logger.debug("Wide1HDataFeed preload funding failed for %s: %s", pair, exc)
+            async def _load_one(pair: str) -> None:
+                async with sem:
+                    try:
+                        bars = await self._fetch_1h_bars(pair, self.history_bars)
+                        self._merge_bars(pair, bars)
+                    except Exception as exc:
+                        logger.warning("Wide1HDataFeed preload 1H failed for %s: %s", pair, exc)
+                    try:
+                        fmap = await self._fetch_funding_history(pair, limit=100)
+                        self._merge_funding(pair, fmap)
+                    except Exception as exc:
+                        logger.debug("Wide1HDataFeed preload funding failed for %s: %s", pair, exc)
 
-        await asyncio.gather(*(_load_one(p) for p in self.active_pairs))
-        await self.refresh_tickers_and_premiums(include_spot_tickers=include_spot_tickers)
-        now_s = time.time()
-        self.last_refresh_ts = now_s
-        self.last_completed_hour = ((int(now_s) // FUNDING_ROUND_S) - 1) * FUNDING_ROUND_S
-        return sum(1 for p in self.active_pairs if len(self._bars.get(p, {})) >= 200)
+            await asyncio.gather(*(_load_one(p) for p in self.active_pairs))
+            await self.refresh_tickers_and_premiums(include_spot_tickers=include_spot_tickers)
+            now_s = time.time()
+            self.last_refresh_ts = now_s
+            self.last_completed_hour = ((int(now_s) // FUNDING_ROUND_S) - 1) * FUNDING_ROUND_S
+            return sum(1 for p in self.active_pairs if len(self._bars.get(p, {})) >= 200)
+        finally:
+            self._preload_in_progress = False
 
     async def refresh_tickers_and_premiums(self, *, include_spot_tickers: bool = False) -> None:
         now_s = time.time()
