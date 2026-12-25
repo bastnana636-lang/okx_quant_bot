@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+
+import pandas as pd
 from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal

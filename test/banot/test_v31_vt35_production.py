@@ -331,3 +331,48 @@ def test_xsec_4tranche_parity_against_research_engine():
     all_p = set(w_prod.keys()) | set(w_res_avg.keys())
     max_diff = max(abs(w_prod.get(p, 0.0) - w_res_avg.get(p, 0.0)) for p in all_p)
     assert max_diff < 1e-6, f"Parity mismatch vs research xsec_4tr: max_diff={max_diff}"
+
+
+def test_router_update_overlays_and_compute_targets_end_to_end():
+    """Regression test: router.update_overlays() and compute_scaled_targets() run cleanly end-to-end."""
+    panel = _synthetic_panel(760)
+    coins = list(panel["close"].columns)
+    c = _make_client(pairs=coins, acct_lv=3)
+    md = MarketDataStore(c, [])
+    feed = Wide1HDataFeed(c, coins)
+    feed.active_pairs = list(coins)
+    for p in coins:
+        last_px = float(panel["close"][p].iloc[-1])
+        feed.swap_tickers[p] = BookTicker(p, Decimal(str(last_px * 0.999)), Decimal(str(last_px * 1.001)), last_price=Decimal(str(last_px)))
+        feed.spot_tickers[p] = BookTicker(p, Decimal(str(last_px * 0.999)), Decimal(str(last_px * 1.001)), last_price=Decimal(str(last_px)))
+    # Populate completed 1H bars directly on feed so feed.ready is True
+    for p in coins:
+        feed._bars[p] = {
+            int(ts.timestamp()): (
+                float(panel["close"][p].iloc[i]),
+                float(panel["high"][p].iloc[i]),
+                float(panel["low"][p].iloc[i]),
+                float(panel["close"][p].iloc[i]),
+                1000.0,
+                float(panel["qvol"][p].iloc[i]),
+            )
+            for i, ts in enumerate(panel["index"])
+        }
+        feed._funding[p] = {int(ts.timestamp()): float(panel["fund_rate"][p].iloc[i]) for i, ts in enumerate(panel["index"])}
+    assert feed.ready is True
+
+    cfg = PortfolioV31Config(enabled=True, wide_universe=coins, xsec_max_univ=len(coins), xsec_top_k=3)
+    router = V31PortfolioRouter(cfg, c, md, feed)
+    router.carry_active = True
+    now_s = float(panel["index"][-1].timestamp()) + 3601.0
+    assert router.update_overlays(now_s) is True
+    # Calling again within the same completed hour is a no-op
+    assert router.update_overlays(now_s + 60.0) is False
+
+    t_swap, t_spot = router.compute_scaled_targets(now_s, Decimal("10000"))
+    assert len(t_swap) > 0
+    assert "ETH-USDT" in t_spot
+    summary = router.get_status_summary()
+    assert summary["xsec_legs"] > 0
+    assert summary["vol_target"]["eff_gross_lev"] <= 3.001
+
