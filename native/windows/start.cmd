@@ -1,5 +1,5 @@
 @echo off
-title banot
-"%~dp0banot.exe" start
+title nabot
+"%~dp0nabot.exe" start
 echo.
 pause

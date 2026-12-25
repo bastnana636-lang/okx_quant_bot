@@ -6,7 +6,7 @@ TARGET_ARCH="${2:-universal2}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_ROOT="${ROOT}/build/native-macos"
 DIST_ROOT="${ROOT}/dist"
-APP="${BUILD_ROOT}/dmg/banot.app"
+APP="${BUILD_ROOT}/dmg/nabot.app"
 CONTENTS="${APP}/Contents"
 
 rm -rf "${BUILD_ROOT}"
@@ -20,18 +20,18 @@ chmod +x "${CONTENTS}/Resources/bin/menu.sh"
 
 python3 -m PyInstaller --clean --noconfirm --onefile --console \
   --target-architecture "${TARGET_ARCH}" \
-  --name banot \
+  --name nabot \
   --distpath "${CONTENTS}/Resources/bin" \
   --workpath "${BUILD_ROOT}/pyinstaller-work" \
   --specpath "${BUILD_ROOT}" \
   --hidden-import scripts.ensure_setup \
   "${ROOT}/native/launcher.py"
 
-cat > "${CONTENTS}/MacOS/banot" <<'EOF'
+cat > "${CONTENTS}/MacOS/nabot" <<'EOF'
 #!/bin/bash
 set -e
 CONTENTS="$(cd "$(dirname "$0")/.." && pwd)"
-HELPER="${CONTENTS}/Resources/bin/banot"
+HELPER="${CONTENTS}/Resources/bin/nabot"
 MENU="${CONTENTS}/Resources/bin/menu.sh"
 COMMAND="$(printf '%q' "${MENU}") $(printf '%q' "${HELPER}")"
 /usr/bin/osascript - "${COMMAND}" <<'APPLESCRIPT'
@@ -43,17 +43,17 @@ on run argv
 end run
 APPLESCRIPT
 EOF
-chmod +x "${CONTENTS}/MacOS/banot"
+chmod +x "${CONTENTS}/MacOS/nabot"
 
 cat > "${CONTENTS}/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleDisplayName</key><string>banot</string>
-  <key>CFBundleExecutable</key><string>banot</string>
-  <key>CFBundleIdentifier</key><string>com.bastnana.banot</string>
+  <key>CFBundleDisplayName</key><string>nabot</string>
+  <key>CFBundleExecutable</key><string>nabot</string>
+  <key>CFBundleIdentifier</key><string>com.bastnana.nabot</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>banot</string>
+  <key>CFBundleName</key><string>nabot</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
@@ -63,8 +63,8 @@ EOF
 
 ln -s /Applications "${BUILD_ROOT}/dmg/Applications"
 codesign --force --deep --sign - "${APP}"
-OUTPUT="${DIST_ROOT}/banot-${VERSION}-macOS-Universal.dmg"
+OUTPUT="${DIST_ROOT}/nabot-${VERSION}-macOS-Universal.dmg"
 rm -f "${OUTPUT}"
-hdiutil create -volname "banot ${VERSION}" -srcfolder "${BUILD_ROOT}/dmg" \
+hdiutil create -volname "nabot ${VERSION}" -srcfolder "${BUILD_ROOT}/dmg" \
   -ov -format UDZO "${OUTPUT}"
 echo "Built ${OUTPUT}"

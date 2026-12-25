@@ -1,10 +1,10 @@
 #!/usr/bin/env python
-"""Backward-compatible launcher alias for the `banot` CLI."""
+"""Backward-compatible launcher alias for the `nabot` CLI."""
 import sys
 
 import path_util  # noqa: F401
 
-from banot.cli.main import main
+from nabot.cli.main import main
 
 if __name__ == "__main__":
     sys.exit(main())

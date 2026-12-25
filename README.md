@@ -1,6 +1,6 @@
-# banot — OKX 多引擎永续合约量化交易系统
+# nabot — OKX 多引擎永续合约量化交易系统
 
-基于纯 Python 自研轻量引擎 **Banot Native 2.0** 打造的本地 OKX 永续合约多币种量化交易系统（**零 Hummingbot 依赖、零 Cython / C++ 编译、无需 Docker Desktop**，直接运行于本机 Python `.venv`）。采用严格零未来函数（Zero Lookahead）的因果时序设计，实盘默认以 **4H 多周期结构 + BTC 共振 + 11 币种全市场广度过滤** 的双向顺势波段引擎（`human_swing`）为核心，并在非单边震荡期正交叠加 **局部均值回归 (`CHOP_MR`)** 与 **资金费率极值逆向 Carry (`CHOP_B3`)** 引擎；配套全真历史回测模拟器、macOS/Windows 原生安装包与完整单元测试套件。
+基于纯 Python 自研轻量引擎 **Nabot Native 2.0** 打造的本地 OKX 永续合约多币种量化交易系统（**零 Hummingbot 依赖、零 Cython / C++ 编译、无需 Docker Desktop**，直接运行于本机 Python `.venv`）。采用严格零未来函数（Zero Lookahead）的因果时序设计，实盘默认以 **4H 多周期结构 + BTC 共振 + 11 币种全市场广度过滤** 的双向顺势波段引擎（`human_swing`）为核心，并在非单边震荡期正交叠加 **局部均值回归 (`CHOP_MR`)** 与 **资金费率极值逆向 Carry (`CHOP_B3`)** 引擎；配套全真历史回测模拟器、macOS/Windows 原生安装包与完整单元测试套件。
 
 ---
 
@@ -46,7 +46,7 @@
 
 ```text
 quant_okx_trader/
-├── banot/                        # 纯 Python 轻量级核心交易引擎（0 Cython）
+├── nabot/                        # 纯 Python 轻量级核心交易引擎（0 Cython）
 │   ├── types.py                  # 核心枚举与不可变领域模型
 │   ├── config/                   # Pydantic v2 配置与本地加密密钥库（兼容既有 keystore）
 │   ├── okx/                      # OKX v5 永续合约 REST/WS 客户端、鉴权、限流与订单追踪
@@ -56,7 +56,7 @@ quant_okx_trader/
 │   ├── storage/                  # 精简 SQLAlchemy 账本（兼容既有 sqlite 历史库）
 │   ├── runtime/                  # 标准 asyncio 1s 守护引擎、status.json 快照与滚动日志
 │   └── cli/                      # 精简 Typer CLI（start/stop/status/logs/balance/history/validate/doctor/setup）
-├── bin/                          # CLI 入口 (banot, hbot, hbot-host)
+├── bin/                          # CLI 入口 (nabot, hbot, hbot-host)
 ├── certs/                        # 证书目录 (受 .gitignore 保护)
 ├── conf/                         # 策略与运行时配置
 │   ├── .gitignore                # 保护加密凭据与密码校验文件
@@ -71,7 +71,7 @@ quant_okx_trader/
 ├── data/                         # 运行时数据 (sqlite、bot 快照) 及本地历史 K 线缓存 (okx_candles/)
 ├── docs/                         # 架构与重构计划文档 (DE_HUMMINGBOT_PLAN.md)
 ├── logs/                         # 策略运行日志
-├── native/                       # 原生跨平台启动器与安装包脚本 (banot)
+├── native/                       # 原生跨平台启动器与安装包脚本 (nabot)
 │   ├── launcher.py               # macOS / Windows 统一本地启动入口 (无需 Docker)
 │   ├── macos/                    # macOS DMG 构建脚本与交互式菜单 (build_dmg.sh, menu.sh)
 │   └── windows/                  # Windows NSIS 安装脚本与快捷命令 (installer.nsi, *.cmd)
@@ -82,7 +82,7 @@ quant_okx_trader/
 │   ├── wait_for_bot_ready.py     # 轮询连接器、K 线喂价与杠杆设置就绪状态
 │   └── hbot_control.sh           # 幂等停止与状态检查脚本
 ├── setup/                        # 纯 Python 依赖清单 (requirements.txt)
-├── test/                         # 单元测试套件 (test/banot/ 与 test/strategy_unit/)
+├── test/                         # 单元测试套件 (test/nabot/ 与 test/strategy_unit/)
 ├── okx_human_trader.py           # 多引擎全真因果回测模拟器 (含手续费/滑点/资金费/强平建模)
 ├── regime_engine.py              # 无未来函数 4H 结构 + BTC 共振 + 多币种广度研判引擎
 ├── chop_strategies.py            # 因果 CHOP_B3 资金费率逆向 Carry 组合管理模块
@@ -125,15 +125,15 @@ quant_okx_trader/
 
 从 [Releases](https://github.com/bastnana636-lang/okx_quant_bot/releases/latest) 下载对应安装包：
 
-- **macOS 12+（Apple Silicon / Universal）**：下载 `banot-*-macOS-Universal.dmg`，打开后将 `banot` 拖入“应用程序”并启动（打开终端交互菜单，支持启动、停止、查看状态、实时日志与更新 API 凭据）。
-- **Windows 10/11 x64**：下载 `banot-*-Windows-x64-Setup.exe`，安装后可通过桌面或开始菜单中的快捷方式操作。
+- **macOS 12+（Apple Silicon / Universal）**：下载 `nabot-*-macOS-Universal.dmg`，打开后将 `nabot` 拖入“应用程序”并启动（打开终端交互菜单，支持启动、停止、查看状态、实时日志与更新 API 凭据）。
+- **Windows 10/11 x64**：下载 `nabot-*-Windows-x64-Setup.exe`，安装后可通过桌面或开始菜单中的快捷方式操作。
 
 无需安装 Docker Desktop。本机配置与运行时数据独立保存在用户目录，升级或卸载不会自动删除：
 
 | 平台 | 本机数据目录 |
 | :--- | :--- |
-| macOS | `~/Library/Application Support/banot` |
-| Windows | `%LOCALAPPDATA%\banot` |
+| macOS | `~/Library/Application Support/nabot` |
+| Windows | `%LOCALAPPDATA%\nabot` |
 
 ---
 
@@ -148,7 +148,7 @@ quant_okx_trader/
 # 创建 .venv 并安装纯 Python 依赖
 make install
 
-# 可选：将 banot / hbot 命令链接到 PATH
+# 可选：将 nabot / hbot 命令链接到 PATH
 make link-cli
 ```
 
@@ -185,7 +185,7 @@ make start
 配置完成后，启动器 / `make start` 会自动执行：
 1. 导出本机密码与代理环境变量；
 2. 运行 `python -m scripts.validate_mean_reversion --config conf_okx_multi.yml` 校验所有控制器配置与参数合法性；
-3. 执行 `python -m banot.cli.main start conf_okx_multi.yml --replace` 在本地后台拉起纯 Python `asyncio` 策略引擎（加 `--demo` 可切换至 OKX 模拟盘）；
+3. 执行 `python -m nabot.cli.main start conf_okx_multi.yml --replace` 在本地后台拉起纯 Python `asyncio` 策略引擎（加 `--demo` 可切换至 OKX 模拟盘）；
 4. 运行 `python -m scripts.wait_for_bot_ready --config conf_okx_multi.yml` 轮询各品种 K 线、OKX 账户 WebSocket 与杠杆配置就绪状态。
 
 如需更换已保存的 OKX API 凭据：
@@ -210,7 +210,7 @@ python3 scripts/ensure_setup.py --replace-keys
 | `make logs` | `python3 native/launcher.py logs` | 实时跟踪策略进程输出日志 |
 | `make wait-ready` | — | 手动检查各交易对 K 线订阅与 OKX 连接就绪进度（可通过 `READY_TIMEOUT=120` 调整超时） |
 | `make test` | — | 使用 `coverage` 运行完整测试集（策略单测 + OKX 连接器 + V2 控制器/执行器 + CLI） |
-| `make link-cli` | — | 将 `bin/hbot-host` 软链接到 `PATH`，在终端直接使用 `banot` / `hbot` |
+| `make link-cli` | — | 将 `bin/hbot-host` 软链接到 `PATH`，在终端直接使用 `nabot` / `hbot` |
 | — | `python3 native/launcher.py replace-keys` | 重新输入并加密覆盖本机 OKX API 凭据 |
 
 ---
@@ -256,7 +256,7 @@ python3 okx_human_trader.py --period 1year --no-fetch --no-chop-b3
 
 ## 单元测试
 
-`test/strategy_unit/` 提供了针对执行策略、因果无未来函数校验、体制引擎、`CHOP_MR / CHOP_B3`、配置边界、原生启动器及生命周期管理的独立单元测试套件；运行 `make test` 则会覆盖全量策略单测、OKX 永续连接器、Strategy V2 控制器/执行器与 `banot` CLI 测试：
+`test/strategy_unit/` 提供了针对执行策略、因果无未来函数校验、体制引擎、`CHOP_MR / CHOP_B3`、配置边界、原生启动器及生命周期管理的独立单元测试套件；运行 `make test` 则会覆盖全量策略单测、OKX 永续连接器、Strategy V2 控制器/执行器与 `nabot` CLI 测试：
 
 ```bash
 # 快速运行策略单元测试

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Idempotent cutover script from Dockerized Hummingbot -> native systemd Banot 2.0 on GCloud.
+# Idempotent cutover script from Dockerized Hummingbot -> native systemd Nabot 2.0 on GCloud.
 #
 # Usage:
 #   ./deploy/cutover-from-hummingbot.sh --dry-run
 #   ./deploy/cutover-from-hummingbot.sh
 #
 # Rollback:
-#   sudo systemctl stop banot && sudo systemctl disable banot
+#   sudo systemctl stop nabot && sudo systemctl disable nabot
 #   docker compose up -d hummingbot && docker exec hummingbot hbot start conf_okx_multi.yml --v2-script
 #
-# Post-24h-soak disk reclamation (only after verifying Banot is healthy):
+# Post-24h-soak disk reclamation (only after verifying Nabot is healthy):
 #   docker system prune -af
 set -euo pipefail
 
@@ -18,7 +18,7 @@ CONFIG="${CONFIG:-conf_okx_multi.yml}"
 ROOT="${OKX_TRADER_ROOT:-$(cd -- "$(dirname -- "$0")/.." && pwd)}"
 USER_NAME="$(id -un)"
 GROUP_NAME="$(id -gn)"
-MIN_FREE_MB="${BANOT_MIN_FREE_MB:-250}"
+MIN_FREE_MB="${NABOT_MIN_FREE_MB:-250}"
 
 for arg in "$@"; do
     case "$arg" in
@@ -42,7 +42,7 @@ run() {
     fi
 }
 
-echo "=== Banot Cutover Preflight (root=$ROOT config=$CONFIG dry_run=$DRY_RUN) ==="
+echo "=== Nabot Cutover Preflight (root=$ROOT config=$CONFIG dry_run=$DRY_RUN) ==="
 
 # 1. Required credential & config files
 for f in \
@@ -50,7 +50,7 @@ for f in \
     "$ROOT/conf/connectors/okx_perpetual.yml" \
     "$ROOT/conf/scripts/$CONFIG" \
     "$ROOT/setup/requirements-prod.txt" \
-    "$ROOT/deploy/banot.service"; do
+    "$ROOT/deploy/nabot.service"; do
     if [ ! -f "$f" ]; then
         echo "MISSING required file: $f" >&2
         exit 1
@@ -88,7 +88,7 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 if [ -f "$DB_PATH" ]; then
     echo "=== Backing up $DB_PATH ==="
     run "sudo mkdir -p '$BACKUP_DIR' && sudo chown '$USER_NAME:$GROUP_NAME' '$BACKUP_DIR'"
-    TMP_BAK="$BACKUP_DIR/pre_banot_cutover_${STAMP}.sqlite"
+    TMP_BAK="$BACKUP_DIR/pre_nabot_cutover_${STAMP}.sqlite"
     run "sudo python3 -c \"import sqlite3,sys; s=sqlite3.connect(sys.argv[1],timeout=15); d=sqlite3.connect(sys.argv[2]); (d.__enter__(), s.backup(d), d.__exit__(None,None,None)); d.close(); s.close()\" '$DB_PATH' '$TMP_BAK'"
     run "sudo gzip -f '$TMP_BAK' && sudo chmod 600 '${TMP_BAK}.gz' && sudo chown '$USER_NAME:$GROUP_NAME' '${TMP_BAK}.gz'"
     echo "Backup target: ${TMP_BAK}.gz"
@@ -124,8 +124,8 @@ else
 fi
 
 # 6. Pre-validate configs before stopping live Hummingbot
-echo "=== Validating Banot configuration ==="
-run "cd '$ROOT' && '$ROOT/.venv/bin/python' -m banot.cli.main validate --config '$CONFIG'"
+echo "=== Validating Nabot configuration ==="
+run "cd '$ROOT' && '$ROOT/.venv/bin/python' -m nabot.cli.main validate --config '$CONFIG'"
 
 # 7. Disable legacy Hummingbot watchdog/service units and stop Dockerized Hummingbot cleanly
 echo "=== Stopping Dockerized Hummingbot and disabling legacy watchdog units ==="
@@ -149,33 +149,33 @@ if [ -f "$ROOT/.compose.env" ]; then
     run "chmod 600 '$ROOT/.compose.env'"
 fi
 
-# 9. Provision /etc/banot/password for systemd LoadCredential if missing
-echo "=== Provisioning /etc/banot/password ==="
-if ! sudo test -f /etc/banot/password; then
+# 9. Provision /etc/nabot/password for systemd LoadCredential if missing
+echo "=== Provisioning /etc/nabot/password ==="
+if ! sudo test -f /etc/nabot/password; then
     if [ -f "$ROOT/.compose.env" ] && grep -q '^HBOT_PASSWORD=' "$ROOT/.compose.env"; then
-        run "sudo mkdir -p /etc/banot"
-        run "sudo sh -c \"grep '^HBOT_PASSWORD=' '$ROOT/.compose.env' | head -n1 | cut -d= -f2- > /etc/banot/password && chmod 600 /etc/banot/password && chown root:root /etc/banot/password\""
+        run "sudo mkdir -p /etc/nabot"
+        run "sudo sh -c \"grep '^HBOT_PASSWORD=' '$ROOT/.compose.env' | head -n1 | cut -d= -f2- > /etc/nabot/password && chmod 600 /etc/nabot/password && chown root:root /etc/nabot/password\""
     else
-        echo "ERROR: /etc/banot/password missing and HBOT_PASSWORD not found in .compose.env" >&2
+        echo "ERROR: /etc/nabot/password missing and HBOT_PASSWORD not found in .compose.env" >&2
         exit 1
     fi
 else
-    echo "/etc/banot/password already exists (leaving untouched)."
+    echo "/etc/nabot/password already exists (leaving untouched)."
 fi
 
-# 10. Install, enable, and start banot.service
-echo "=== Installing and starting banot.service ==="
-run "sudo cp '$ROOT/deploy/banot.service' /etc/systemd/system/banot.service"
+# 10. Install, enable, and start nabot.service
+echo "=== Installing and starting nabot.service ==="
+run "sudo cp '$ROOT/deploy/nabot.service' /etc/systemd/system/nabot.service"
 run "sudo systemctl daemon-reload"
-run "sudo systemctl enable banot.service"
-run "sudo systemctl restart banot.service"
+run "sudo systemctl enable nabot.service"
+run "sudo systemctl restart nabot.service"
 
 # 11. Wait for readiness and run diagnostics
-echo "=== Waiting for Banot readiness ==="
+echo "=== Waiting for Nabot readiness ==="
 run "cd '$ROOT' && '$ROOT/.venv/bin/python' -m scripts.wait_for_bot_ready --config '$CONFIG' --timeout 120"
-run "cd '$ROOT' && '$ROOT/.venv/bin/python' -m banot.cli.main doctor --config '$CONFIG'"
-run "cd '$ROOT' && '$ROOT/.venv/bin/python' -m banot.cli.main status"
+run "cd '$ROOT' && '$ROOT/.venv/bin/python' -m nabot.cli.main doctor --config '$CONFIG'"
+run "cd '$ROOT' && '$ROOT/.venv/bin/python' -m nabot.cli.main status"
 
 echo "=== Cutover complete ==="
-echo "Monitor for 24h via: sudo journalctl -u banot -f"
+echo "Monitor for 24h via: sudo journalctl -u nabot -f"
 echo "After 24h soak, reclaim ~5.8GB Docker disk via: docker system prune -af"

@@ -14,15 +14,15 @@ Unicode true
   !define OUTPUT_DIR "."
 !endif
 
-Name "banot ${VERSION}"
-OutFile "${OUTPUT_DIR}\banot-${VERSION}-Windows-x64-Setup.exe"
-InstallDir "$LOCALAPPDATA\Programs\banot"
-InstallDirRegKey HKCU "Software\banot" "InstallDir"
+Name "nabot ${VERSION}"
+OutFile "${OUTPUT_DIR}\nabot-${VERSION}-Windows-x64-Setup.exe"
+InstallDir "$LOCALAPPDATA\Programs\nabot"
+InstallDirRegKey HKCU "Software\nabot" "InstallDir"
 RequestExecutionLevel user
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\start.cmd"
-!define MUI_FINISHPAGE_RUN_TEXT "启动 banot"
+!define MUI_FINISHPAGE_RUN_TEXT "启动 nabot"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -31,9 +31,9 @@ RequestExecutionLevel user
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-Section "banot" SecMain
+Section "nabot" SecMain
   SetOutPath "$INSTDIR"
-  File /oname=banot.exe "${LAUNCHER}"
+  File /oname=nabot.exe "${LAUNCHER}"
   File "${SOURCE_DIR}\native\windows\start.cmd"
   File "${SOURCE_DIR}\native\windows\stop.cmd"
   File "${SOURCE_DIR}\native\windows\status.cmd"
@@ -42,23 +42,23 @@ Section "banot" SecMain
   File /r "${SOURCE_DIR}\*"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  WriteRegStr HKCU "Software\banot" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\banot" "DisplayName" "banot"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\banot" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\banot" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  CreateDirectory "$SMPROGRAMS\banot"
-  CreateShortcut "$SMPROGRAMS\banot\启动 banot.lnk" "$INSTDIR\start.cmd" "" "$INSTDIR\banot.exe"
-  CreateShortcut "$SMPROGRAMS\banot\停止 banot.lnk" "$INSTDIR\stop.cmd" "" "$INSTDIR\banot.exe"
-  CreateShortcut "$SMPROGRAMS\banot\查看状态.lnk" "$INSTDIR\status.cmd" "" "$INSTDIR\banot.exe"
-  CreateShortcut "$SMPROGRAMS\banot\更新 OKX API.lnk" "$INSTDIR\replace-keys.cmd" "" "$INSTDIR\banot.exe"
-  CreateShortcut "$DESKTOP\banot.lnk" "$INSTDIR\start.cmd" "" "$INSTDIR\banot.exe"
+  WriteRegStr HKCU "Software\nabot" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nabot" "DisplayName" "nabot"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nabot" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nabot" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  CreateDirectory "$SMPROGRAMS\nabot"
+  CreateShortcut "$SMPROGRAMS\nabot\启动 nabot.lnk" "$INSTDIR\start.cmd" "" "$INSTDIR\nabot.exe"
+  CreateShortcut "$SMPROGRAMS\nabot\停止 nabot.lnk" "$INSTDIR\stop.cmd" "" "$INSTDIR\nabot.exe"
+  CreateShortcut "$SMPROGRAMS\nabot\查看状态.lnk" "$INSTDIR\status.cmd" "" "$INSTDIR\nabot.exe"
+  CreateShortcut "$SMPROGRAMS\nabot\更新 OKX API.lnk" "$INSTDIR\replace-keys.cmd" "" "$INSTDIR\nabot.exe"
+  CreateShortcut "$DESKTOP\nabot.lnk" "$INSTDIR\start.cmd" "" "$INSTDIR\nabot.exe"
 SectionEnd
 
 Section "Uninstall"
-  Delete "$DESKTOP\banot.lnk"
-  RMDir /r "$SMPROGRAMS\banot"
+  Delete "$DESKTOP\nabot.lnk"
+  RMDir /r "$SMPROGRAMS\nabot"
   RMDir /r "$INSTDIR"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\banot"
-  DeleteRegKey HKCU "Software\banot"
-  MessageBox MB_OK "程序已卸载。为防止误删密钥和日志，$LOCALAPPDATA\banot 中的本机数据已保留。"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\nabot"
+  DeleteRegKey HKCU "Software\nabot"
+  MessageBox MB_OK "程序已卸载。为防止误删密钥和日志，$LOCALAPPDATA\nabot 中的本机数据已保留。"
 SectionEnd

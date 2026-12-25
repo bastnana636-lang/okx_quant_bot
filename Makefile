@@ -9,7 +9,7 @@ CONFIG ?= conf_okx_multi.yml
 READY_TIMEOUT ?= 120
 
 test:
-	$(PYTHON) -m coverage run -m pytest test/banot/ test/strategy_unit/
+	$(PYTHON) -m coverage run -m pytest test/nabot/ test/strategy_unit/
 
 run_coverage: test
 	$(PYTHON) -m coverage report
@@ -32,7 +32,7 @@ install:
 		$(VENV_PY) -m pip install --upgrade pip; \
 		$(VENV_PY) -m pip install -r setup/requirements.txt; \
 	fi
-	@echo "Done (pure Python, 0 Cython). Run: $(VENV_PY) -m banot.cli.main --help  (or make link-cli && banot --help)"
+	@echo "Done (pure Python, 0 Cython). Run: $(VENV_PY) -m nabot.cli.main --help  (or make link-cli && nabot --help)"
 
 install-prod:
 	@mkdir -p logs
@@ -58,15 +58,15 @@ link-cli:
 		echo "Set HBOT_BIN to a writable dir on your PATH and retry, e.g.  make link-cli HBOT_BIN=\$$HOME/.local/bin"; \
 		exit 1; \
 	fi; \
-	mkdir -p "$$dir"; ln -sf "$$src" "$$dir/banot"; ln -sf "$$src" "$$dir/hbot"; \
-	echo "Linked $$dir/banot and $$dir/hbot -> bin/hbot-host"; \
-	case ":$$PATH:" in *":$$dir:"*) ;; *) echo "NOTE: add $$dir to your PATH to run 'banot'." ;; esac
+	mkdir -p "$$dir"; ln -sf "$$src" "$$dir/nabot"; ln -sf "$$src" "$$dir/hbot"; \
+	echo "Linked $$dir/nabot and $$dir/hbot -> bin/hbot-host"; \
+	case ":$$PATH:" in *":$$dir:"*) ;; *) echo "NOTE: add $$dir to your PATH to run 'nabot'." ;; esac
 
 validate:
 	$(PYTHON) -m scripts.validate_mean_reversion --config "$(CONFIG)"
 
 doctor:
-	$(PYTHON) -m banot.cli.main doctor --config "$(CONFIG)"
+	$(PYTHON) -m nabot.cli.main doctor --config "$(CONFIG)"
 
 start:
 	@set -eu; \
@@ -75,7 +75,7 @@ start:
 		eval "$$($(PYTHON) scripts/ensure_setup.py --shell-exports)"; \
 	fi; \
 	$(PYTHON) -m scripts.validate_mean_reversion --config "$(CONFIG)"; \
-	$(PYTHON) -m banot.cli.main start "$(CONFIG)" --replace; \
+	$(PYTHON) -m nabot.cli.main start "$(CONFIG)" --replace; \
 	$(MAKE) wait-ready CONFIG="$(CONFIG)" READY_TIMEOUT="$(READY_TIMEOUT)"
 
 wait-ready:
@@ -88,4 +88,4 @@ status:
 	@sh scripts/hbot_control.sh status
 
 logs:
-	$(PYTHON) -m banot.cli.main logs -f
+	$(PYTHON) -m nabot.cli.main logs -f

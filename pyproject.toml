@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "banot"
+name = "nabot"
 version = "2.0.0"
-description = "Banot — Lightweight pure-Python OKX perpetual quantitative trading engine"
+description = "Nabot — Lightweight pure-Python OKX perpetual quantitative trading engine"
 readme = "README.md"
 requires-python = ">=3.10.12"
 dependencies = [
@@ -39,11 +39,11 @@ dev = [
 ]
 
 [project.scripts]
-banot = "banot.cli.main:main"
-hbot = "banot.cli.main:main"
+nabot = "nabot.cli.main:main"
+hbot = "nabot.cli.main:main"
 
 [tool.setuptools.packages.find]
-include = ["banot*", "controllers*", "scripts*", "native*"]
+include = ["nabot*", "controllers*", "scripts*", "native*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

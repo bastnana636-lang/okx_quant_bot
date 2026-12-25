@@ -7,11 +7,11 @@ from typing import Dict, List, Optional
 
 import pytest
 
-from banot.execution.models import PositionSpec, TripleBarrierConfig
-from banot.execution.position_manager import OKXPositionManager
-from banot.okx.client import get_position_amount
-from banot.strategy.coordinator import StrategyCoordinator
-from banot.types import (
+from nabot.execution.models import PositionSpec, TripleBarrierConfig
+from nabot.execution.position_manager import OKXPositionManager
+from nabot.okx.client import get_position_amount
+from nabot.strategy.coordinator import StrategyCoordinator
+from nabot.types import (
     CloseType,
     OrderState,
     OrderType,

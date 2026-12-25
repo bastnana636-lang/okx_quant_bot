@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Create the local keystore password and encrypted OKX API config once.
 
-``make start`` and ``banot`` run this before starting the bot. When
+``make start`` and ``nabot`` run this before starting the bot. When
 ``conf/.password_verification``, ``conf/connectors/okx_perpetual.yml`` and
 ``HBOT_PASSWORD`` in ``.compose.env`` already exist, it does nothing. The
 password stays on this machine so later starts do not ask again.
@@ -189,7 +189,7 @@ def _local_python_exec(password: str, script: str) -> subprocess.CompletedProces
 def verify_password(password: str) -> None:
     script = (
         "import os, sys\n"
-        "from banot.config.secrets import ETHKeyFileSecretManger, validate_password\n"
+        "from nabot.config.secrets import ETHKeyFileSecretManger, validate_password\n"
         "ok = validate_password(ETHKeyFileSecretManger(os.environ['HBOT_PASSWORD']))\n"
         "sys.exit(0 if ok else 1)\n"
     )

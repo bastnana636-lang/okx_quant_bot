@@ -2,9 +2,9 @@
 
 import argparse
 
-from banot.config.settings import load_bot_config
-from banot.execution.models import TripleBarrierConfig
-from banot.execution.position_manager import OKXPositionManager  # noqa: F401
+from nabot.config.settings import load_bot_config
+from nabot.execution.models import TripleBarrierConfig
+from nabot.execution.position_manager import OKXPositionManager  # noqa: F401
 from controllers.market_making.human_swing import core_trend_snapshot, human_swing_notional, human_swing_snapshot  # noqa: F401
 from controllers.market_making.momentum import momentum_notional, momentum_snapshot  # noqa: F401
 

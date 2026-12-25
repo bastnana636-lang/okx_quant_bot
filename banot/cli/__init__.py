@@ -1,1 +1,0 @@
-"""Banot Typer CLI."""

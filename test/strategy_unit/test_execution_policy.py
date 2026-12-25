@@ -1,4 +1,4 @@
-"""Production execution policy unit tests running directly against banot PairConfig, StrategyCoordinator, and OKXPositionManager."""
+"""Production execution policy unit tests running directly against nabot PairConfig, StrategyCoordinator, and OKXPositionManager."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from banot.config.settings import PairConfig
-from banot.execution.models import TripleBarrierConfig
-from banot.execution.position_manager import OKXPositionManager
-from banot.market.store import MarketDataStore
-from banot.okx.client import OKXPerpClient
-from banot.strategy.coordinator import StrategyCoordinator, required_candles_configs
-from banot.types import (
+from nabot.config.settings import PairConfig
+from nabot.execution.models import TripleBarrierConfig
+from nabot.execution.position_manager import OKXPositionManager
+from nabot.market.store import MarketDataStore
+from nabot.okx.client import OKXPerpClient
+from nabot.strategy.coordinator import StrategyCoordinator, required_candles_configs
+from nabot.types import (
     BookTicker,
     CloseType,
     OrderState,

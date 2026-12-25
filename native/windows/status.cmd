@@ -1,5 +1,5 @@
 @echo off
-title banot Status
-"%~dp0banot.exe" status
+title nabot Status
+"%~dp0nabot.exe" status
 echo.
 pause

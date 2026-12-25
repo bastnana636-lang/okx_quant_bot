@@ -83,8 +83,8 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args()
-    from banot.cli.main import _request_fresh_snapshot
-    from banot.runtime import state as bot
+    from nabot.cli.main import _request_fresh_snapshot
+    from nabot.runtime import state as bot
 
     return wait_for_ready(bot, _request_fresh_snapshot, args.config, args.timeout)
 

@@ -1,6 +1,6 @@
-"""Encrypt OKX API credentials locally for banot.
+"""Encrypt OKX API credentials locally for nabot.
 
-Writes encrypted credentials via ``banot.config.secrets.save_okx_credentials`` using
+Writes encrypted credentials via ``nabot.config.secrets.save_okx_credentials`` using
 ``conf/.setup_keys.json`` and ``HBOT_PASSWORD``. Always deletes the plaintext
 key file before exiting.
 """
@@ -29,7 +29,7 @@ def main() -> None:
                 sys.stderr.write(f"missing {field}\n")
                 sys.exit(1)
 
-        from banot.config.secrets import save_okx_credentials
+        from nabot.config.secrets import save_okx_credentials
 
         save_okx_credentials(
             password=password,

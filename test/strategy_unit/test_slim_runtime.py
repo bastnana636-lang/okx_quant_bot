@@ -10,13 +10,13 @@ from decimal import Decimal
 from aioresponses import aioresponses
 import pytest
 
-from banot.config.secrets import (
+from nabot.config.secrets import (
     ETHKeyFileSecretManger,
     _create_v3_keyfile_json,
     store_password_verification,
     validate_password,
 )
-from banot.okx.client import OKXPerpClient
+from nabot.okx.client import OKXPerpClient
 
 
 def test_eth_keyfile_secret_manager_pbkdf2_and_scrypt_round_trip(tmp_path):

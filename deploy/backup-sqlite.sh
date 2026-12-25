@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Safe online SQLite backup for Banot (WAL-safe via sqlite3 .backup).
+# Safe online SQLite backup for Nabot (WAL-safe via sqlite3 .backup).
 # Example cron (daily at 03:15 UTC):
 #   15 3 * * * /home/bastnana/quant_okx_trader/deploy/backup-sqlite.sh
 set -euo pipefail
 
 ROOT="${OKX_TRADER_ROOT:-$(cd -- "$(dirname -- "$0")/.." && pwd)}"
 DB_PATH="${1:-$ROOT/data/conf_okx_multi.sqlite}"
-BACKUP_DIR="${BANOT_BACKUP_DIR:-$ROOT/data/backups}"
-RETENTION_DAYS="${BANOT_BACKUP_RETENTION_DAYS:-14}"
-GCS_BUCKET="${BANOT_BACKUP_GCS_BUCKET:-}"
+BACKUP_DIR="${NABOT_BACKUP_DIR:-$ROOT/data/backups}"
+RETENTION_DAYS="${NABOT_BACKUP_RETENTION_DAYS:-14}"
+GCS_BUCKET="${NABOT_BACKUP_GCS_BUCKET:-}"
 
 if [ ! -f "$DB_PATH" ]; then
     echo "DB not found: $DB_PATH" >&2

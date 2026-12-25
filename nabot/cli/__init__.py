@@ -1,0 +1,1 @@
+"""Nabot Typer CLI."""

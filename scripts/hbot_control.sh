@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keep make stop / status idempotent in local banot execution.
+# Keep make stop / status idempotent in local nabot execution.
 set -eu
 
 action=${1:?Expected stop or status}
@@ -18,16 +18,16 @@ else
 fi
 
 if [ "$action" = status ]; then
-    exec "$PYTHON" -m banot.cli.main status
+    exec "$PYTHON" -m nabot.cli.main status
 fi
 
-if output=$("$PYTHON" -m banot.cli.main stop 2>&1); then
+if output=$("$PYTHON" -m nabot.cli.main stop 2>&1); then
     printf '%s\n' "$output"
 else
     code=$?
     case "$code" in
-        # banot/hbot's stable NOT_FOUND / NOT_RUNNING exit codes.
-        2|3) echo "banot is already stopped." ;;
+        # nabot/hbot's stable NOT_FOUND / NOT_RUNNING exit codes.
+        2|3) echo "nabot is already stopped." ;;
         *) printf '%s\n' "$output" >&2; exit "$code" ;;
     esac
 fi
