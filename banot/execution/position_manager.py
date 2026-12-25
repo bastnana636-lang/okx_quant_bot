@@ -313,6 +313,12 @@ class OKXPositionManager:
         else:
             dist = self.disaster_stop_fallback_pct
         dist = min(dist, Decimal("0.75"))
+        if pos.spec.leverage > 1:
+            max_safe = max(
+                Decimal("0.01"),
+                Decimal("0.80") * (Decimal("1") / Decimal(pos.spec.leverage) - Decimal("0.005")),
+            )
+            dist = min(dist, max_safe)
         if pos.spec.side == TradeType.BUY:
             raw = pos.entry_price * (Decimal("1") - dist)
         else:
@@ -922,6 +928,8 @@ class OKXPositionManager:
     async def _initiate_close(self, pos: ManagedPosition, close_type: CloseType) -> None:
         pos.status = PositionStatus.CLOSING
         pos.close_type = close_type
+        pos.closing_started_at = time.time()
+        pos.maker_close_attempted = False
         await self._cancel_resting_orders(pos, include_open=True)
         await self._step_closing(pos, time.time())
 
@@ -959,7 +967,29 @@ class OKXPositionManager:
             return
 
         if pos.close_order is not None and not pos.close_order.is_done:
-            return
+            if pos.closing_started_at is None:
+                pos.closing_started_at = now
+            maker_timeout = int(pos.spec.exit_plan.non_emerg_maker_exit_timeout_s or 0)
+            if (
+                pos.close_order.order_type == OrderType.LIMIT_MAKER
+                and maker_timeout > 0
+                and (now - pos.closing_started_at) >= maker_timeout
+            ):
+                logger.info(
+                    "[%s] Maker-first close timed out (%.1fs >= %ds); cancelling to fall back to MARKET",
+                    pos.trading_pair,
+                    now - pos.closing_started_at,
+                    maker_timeout,
+                )
+                try:
+                    await self.okx.cancel_order(pos.trading_pair, pos.close_order.client_order_id)
+                except Exception as exc:
+                    logger.warning("[%s] Failed to cancel timed-out Maker close: %s", pos.trading_pair, exc)
+                self._settle_finished_orders(pos)
+                if pos.close_order is not None and not pos.close_order.is_done:
+                    return
+            else:
+                return
 
         # Reconcile against live exchange position before retrying/submitting MARKET close.
         ex_pos = self.okx.get_position(pos.trading_pair)
@@ -991,6 +1021,43 @@ class OKXPositionManager:
             logger.error("[%s] Exhausted %d close retries; terminating ManagedPosition", pos.trading_pair, pos.max_retries)
             self._finish_position(pos, CloseType.FAILED)
             return
+
+        # C12-F2 (E1): Non-emergency Maker-first exit (hard STOP_LOSS ALWAYS uses immediate MARKET)
+        is_non_emerg = pos.close_type in (CloseType.TRAILING_STOP, CloseType.TIME_LIMIT, CloseType.EARLY_STOP)
+        maker_timeout = int(pos.spec.exit_plan.non_emerg_maker_exit_timeout_s or 0)
+        if is_non_emerg and maker_timeout > 0 and not pos.maker_close_attempted:
+            pos.maker_close_attempted = True
+            close_side = self._close_side(pos)
+            bid = self.market_data.get_price_by_type(self.okx.name, pos.trading_pair, PriceType.BestBid)
+            ask = self.market_data.get_price_by_type(self.okx.name, pos.trading_pair, PriceType.BestAsk)
+            if bid.is_finite() and ask.is_finite() and s_decimal_0 < bid < ask:
+                raw_px = ask if close_side == TradeType.SELL else bid
+                close_px = self.okx.quantize_order_price(pos.trading_pair, raw_px)
+                valid_passive = (close_px > bid) if close_side == TradeType.SELL else (close_px < ask)
+                if close_px > s_decimal_0 and valid_passive:
+                    try:
+                        pos.close_order = await self.okx.place_order(
+                            trading_pair=pos.trading_pair,
+                            side=close_side,
+                            order_type=OrderType.LIMIT_MAKER,
+                            amount=rem_q,
+                            price=close_px,
+                            position_action=PositionAction.CLOSE,
+                            leverage=pos.spec.leverage,
+                            reduce_only=True,
+                        )
+                        logger.info(
+                            "[%s] Placed Maker-first close order (%s) qty=%s px=%s timeout=%ds order=%s",
+                            pos.trading_pair,
+                            pos.close_type.name if pos.close_type else "CLOSE",
+                            rem_q,
+                            close_px,
+                            maker_timeout,
+                            pos.close_order.client_order_id,
+                        )
+                        return
+                    except Exception as exc:
+                        logger.warning("[%s] Maker-first close failed, falling back to MARKET: %s", pos.trading_pair, exc)
 
         try:
             pos.close_order = await self.okx.place_order(

@@ -38,7 +38,8 @@ def test_load_real_multi_pair_bot_config():
     pairs = set(cfg.trading_pairs)
     assert {"BTC-USDT", "ETH-USDT", "SOL-USDT", "DOGE-USDT", "XRP-USDT"} <= pairs
     btc = next(p for p in cfg.pairs if p.trading_pair == "BTC-USDT")
-    assert btc.leverage == 15
+    assert btc.leverage == 5
+    assert btc.margin_ratio == Decimal("0.30")
     assert btc.position_mode == PositionMode.ONEWAY
     assert btc.signal_mode == "human_swing"
     assert btc.tp1_pct == Decimal("0.020")
@@ -46,7 +47,12 @@ def test_load_real_multi_pair_bot_config():
     assert btc.tp2_pct == Decimal("0.045")
     assert btc.tp2_frac == Decimal("0.30")
     assert btc.tp2_lock_pct == Decimal("0.015")
-    assert btc.swing_tp_pct == Decimal("0.15")
+    assert btc.swing_tp_pct == Decimal("0.50")
+    assert btc.core_long_only is True
+    assert btc.idio_full_guards is True
+    assert btc.idio_max_rvol_1h == Decimal("2.2")
+    assert btc.core_yield_to_swing is True
+    assert btc.non_emerg_maker_exit_timeout_s == 12
     assert btc.counter_macro_long_scale == Decimal("0.50")
     assert btc.max_rvol_1h == Decimal("1.45")
     assert btc.rvol_climax_scale == Decimal("0")

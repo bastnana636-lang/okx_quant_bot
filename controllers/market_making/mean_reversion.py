@@ -161,6 +161,13 @@ class MeanReversionSettings(BaseModel):
     swing_crowd_fr_scale: Decimal = Field(default=Decimal("1.0"), ge=0, le=1)
     long_require_er_min: Decimal = Field(default=Decimal("0"), ge=0, le=1)
 
+    # Champion C12-F2 extensions (default-OFF for backward compatibility; enabled in conf/controllers/*.yml)
+    core_long_only: bool = False
+    idio_full_guards: bool = False
+    idio_max_rvol_1h: Decimal = Field(default=Decimal("0"), ge=0)
+    core_yield_to_swing: bool = False
+    non_emerg_maker_exit_timeout_s: int = Field(default=0, ge=0, le=60)
+
     @field_validator("chop_mr_max_margin_cap", mode="before")
     @classmethod
     def _validate_chop_max_margin_cap(cls, value):

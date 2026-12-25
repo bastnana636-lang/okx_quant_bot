@@ -922,6 +922,13 @@ def run_human_trading_simulation(
     swing_crowd_fr_scale: float = 1.0,
     long_require_er_min: float = 0.0,
     sym_sl_cooldown_bars: int = 0,
+    # Champion C12-F2 extensions (default-OFF for backward compatibility)
+    core_long_only: bool = False,
+    idio_full_guards: bool = False,
+    idio_max_rvol_1h: float = 0.0,
+    strict_oneway: bool = False,
+    non_emerg_maker_exit: bool = False,
+    non_emerg_maker_slip: float = 0.00005,
     chop_cfg: Optional[object] = None,
     precomputed_chop_bundle: Optional[Dict[str, object]] = None,
     preloaded_data: Optional[Tuple[List[pd.Timestamp], Dict[str, Dict[str, np.ndarray]]]] = None,
@@ -1556,7 +1563,8 @@ def run_human_trading_simulation(
                     exit_price = pos.take_profit
                     exit_reason = f"TP_TARGET (+{pos.tp_pct*100:.1f}%)"
                 elif trail_hit:
-                    exit_price = trail_exit * (1.0 - exit_slippage)
+                    is_tp_exit = non_emerg_maker_exit
+                    exit_price = trail_exit * (1.0 - (non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage))
                     exit_reason = "TRAILING_STOP"
                 elif sl_hit:
                     exit_price = pos.stop_loss * (1.0 - exit_slippage)
@@ -1567,7 +1575,8 @@ def run_human_trading_simulation(
                     and regime_masks is not None
                     and not regime_masks[sym][0][i]
                 ):
-                    exit_price = c * (1.0 - exit_slippage)
+                    is_tp_exit = non_emerg_maker_exit
+                    exit_price = c * (1.0 - (non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage))
                     exit_reason = "REGIME_FLIP_EXIT"
                 elif (
                     exit_unprot_regime_flip_bars > 0
@@ -1577,10 +1586,12 @@ def run_human_trading_simulation(
                     and regime_masks is not None
                     and not regime_masks[sym][0][i]
                 ):
-                    exit_price = c * (1.0 - exit_slippage)
+                    is_tp_exit = non_emerg_maker_exit
+                    exit_price = c * (1.0 - (non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage))
                     exit_reason = "UNPROT_REGIME_FLIP_EXIT"
                 elif hold_bars >= max_hold_bars:
-                    exit_price = c * (1.0 - exit_slippage)
+                    is_tp_exit = non_emerg_maker_exit
+                    exit_price = c * (1.0 - (non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage))
                     exit_reason = f"TIME_LIMIT_1D ({hold_mins}m)"
             else:
                 liq_hit = h >= pos.liq_price
@@ -1629,7 +1640,8 @@ def run_human_trading_simulation(
                     exit_price = pos.take_profit
                     exit_reason = f"TP_TARGET (+{pos.tp_pct*100:.1f}%)"
                 elif trail_hit:
-                    exit_price = trail_exit * (1.0 + exit_slippage)
+                    is_tp_exit = non_emerg_maker_exit
+                    exit_price = trail_exit * (1.0 + (non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage))
                     exit_reason = "TRAILING_STOP"
                 elif sl_hit:
                     exit_price = pos.stop_loss * (1.0 + exit_slippage)
@@ -1640,7 +1652,8 @@ def run_human_trading_simulation(
                     and regime_masks is not None
                     and not regime_masks[sym][1][i]
                 ):
-                    exit_price = c * (1.0 + exit_slippage)
+                    is_tp_exit = non_emerg_maker_exit
+                    exit_price = c * (1.0 + (non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage))
                     exit_reason = "REGIME_FLIP_EXIT"
                 elif (
                     exit_unprot_regime_flip_bars > 0
@@ -1650,10 +1663,12 @@ def run_human_trading_simulation(
                     and regime_masks is not None
                     and not regime_masks[sym][1][i]
                 ):
-                    exit_price = c * (1.0 + exit_slippage)
+                    is_tp_exit = non_emerg_maker_exit
+                    exit_price = c * (1.0 + (non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage))
                     exit_reason = "UNPROT_REGIME_FLIP_EXIT"
                 elif hold_bars >= max_hold_bars:
-                    exit_price = c * (1.0 + exit_slippage)
+                    is_tp_exit = non_emerg_maker_exit
+                    exit_price = c * (1.0 + (non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage))
                     exit_reason = f"TIME_LIMIT_1D ({hold_mins}m)"
 
             # Intrabar Partial TP1, Soft Breakeven step(s), and causal trailing ratchet
@@ -2451,6 +2466,16 @@ def run_human_trading_simulation(
                     xp_pos = xsec_positions.pop(sym)
                     xp_px = next_open * (1.0 - exit_slippage) if xp_pos.side == "LONG" else next_open * (1.0 + exit_slippage)
                     chop_cum_pnl += _finalize_exit(xp_pos, xp_px, i + 1, next_dt, "XSEC_SWING_YIELD", False, False)
+                if strict_oneway and sym in core_positions:
+                    cp_pos = core_positions.pop(sym)
+                    cp_ne = non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage
+                    cp_px = next_open * (1.0 - cp_ne) if cp_pos.side == "LONG" else next_open * (1.0 + cp_ne)
+                    swing_cum_pnl += _finalize_exit(cp_pos, cp_px, i + 1, next_dt, "CORE_SWING_YIELD", False, non_emerg_maker_exit)
+                if strict_oneway and chop_mgr is not None and sym in chop_mgr.positions:
+                    ch_pos = chop_mgr.positions.pop(sym)
+                    ch_ne = non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage
+                    ch_px = next_open * (1.0 - ch_ne) if ch_pos.side == "LONG" else next_open * (1.0 + ch_ne)
+                    chop_cum_pnl += _finalize_exit(ch_pos, ch_px, i + 1, next_dt, "CHOP_B3_REGIME_EXIT", False, non_emerg_maker_exit)
 
                 cash -= margin
                 nominal = margin * lev
@@ -2637,7 +2662,8 @@ def run_human_trading_simulation(
                         l_m, s_m = regime_masks[sym]
                         if (l_m[i] if side == "LONG" else s_m[i]):
                             continue  # Already handled by primary SWING engine
-                    if cooldown_bars > 0 and (i - last_exit_bar.get(sym, -(10**9))) < cooldown_bars:
+                    eff_cd_id = sym_sl_cooldown_bars if (strict_oneway and sym_sl_cooldown_bars > 0 and last_exit_was_sl.get(sym, False)) else cooldown_bars
+                    if eff_cd_id > 0 and (i - last_exit_bar.get(sym, -(10**9))) < eff_cd_id:
                         continue
                     if daily_loss_limit > 0 and swing_only_equity <= day_start_swing_equity * (1.0 - daily_loss_limit):
                         continue
@@ -2651,6 +2677,8 @@ def run_human_trading_simulation(
                     er_v = float(rf["er4h_18"][i])
                     rs12_v = sgn * (float(rf["ret12h"][i]) - float(rf["univ_med_ret12"][i]))
                     rv_v = float(idio_rvol_map[sym][i])
+                    if idio_full_guards and idio_max_rvol_1h > 0.0 and np.isfinite(rv_v) and rv_v > idio_max_rvol_1h:
+                        continue
                     if er_v >= idio_er_min and rs12_v >= idio_rs12_min and np.isfinite(rv_v) and rv_v >= idio_rvol_min:
                         idio_cands.append((er_v + 3.0 * rs12_v, sym, side, er_v, rs12_v, rv_v))
                 idio_cands.sort(key=lambda x: x[0], reverse=True)
@@ -2669,6 +2697,21 @@ def run_human_trading_simulation(
                     if stop_pct > max_stop_pct:
                         continue
                     eff_r = idio_risk_pct * dd_risk_mult
+                    if idio_full_guards:
+                        if side == "LONG" and (not bool(precomputed_regime[sym].get("btc_1d_bull", np.ones(1))[i])) and counter_macro_long_scale < 1.0:
+                            if counter_macro_long_scale <= 0.0:
+                                continue
+                            eff_r *= counter_macro_long_scale
+                        elif side == "SHORT" and bool(precomputed_regime[sym].get("btc_1d_bull", np.ones(1))[i]) and counter_macro_short_scale < 1.0:
+                            if counter_macro_short_scale <= 0.0:
+                                continue
+                            eff_r *= counter_macro_short_scale
+                        if swing_crowd_fr_thresh > 0.0 and funding_arrays is not None and sym in sym_to_idx_map:
+                            fr_id = float(funding_arrays["latest_fr"][sym_to_idx_map[sym], i])
+                            if np.isfinite(fr_id) and (fr_id * (1.0 if side == "LONG" else -1.0)) >= swing_crowd_fr_thresh:
+                                if swing_crowd_fr_scale <= 0.0:
+                                    continue
+                                eff_r *= swing_crowd_fr_scale
                     if vr_low_thresh > 0.0 and vr_low_scale < 1.0:
                         vr_id = float(precomputed_regime[sym].get("vr_30d", np.ones(1))[i])
                         if np.isfinite(vr_id) and vr_id < vr_low_thresh:
@@ -2697,9 +2740,16 @@ def run_human_trading_simulation(
                         eff_r = capped_r
                     lev = alt_lev if (idio_leverage is None or idio_leverage <= 0.0) else float(idio_leverage)
                     target_nom = (swing_equity_ref * eff_r) / max(stop_pct, 1e-6)
+                    if idio_full_guards and max_nominal_equity_mult > 0.0:
+                        target_nom = min(target_nom, swing_equity_ref * max_nominal_equity_mult)
                     mrg = min(target_nom / lev, swing_equity_ref * idio_max_margin_ratio, cash * 0.90)
                     if mrg < 100.0:
                         continue
+                    if strict_oneway and sym in core_positions:
+                        cp_pos = core_positions.pop(sym)
+                        cp_ne = non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage
+                        cp_px = next_open * (1.0 - cp_ne) if cp_pos.side == "LONG" else next_open * (1.0 + cp_ne)
+                        swing_cum_pnl += _finalize_exit(cp_pos, cp_px, i + 1, next_dt, "CORE_SWING_YIELD", False, non_emerg_maker_exit)
                     cash -= mrg
                     nom = mrg * lev
                     qty = nom / fp
@@ -3006,13 +3056,15 @@ def run_human_trading_simulation(
             for sym in core_trend_symbols:
                 if sym not in data or sym in core_positions or len(core_positions) >= core_trend_max_pos:
                     continue
+                if strict_oneway and (sym in active_positions or sym in mr_positions or (chop_mgr is not None and sym in chop_mgr.positions)):
+                    continue
                 if (i - core_last_exit.get(sym, -(10**9))) < 48:
                     continue
                 rf_c = precomputed_regime[sym]
                 c_side = None
                 if bool(rf_c.get("brk_4h_long", np.zeros(1))[i]) and bool(rf_c["bull_4h"][i]) and bool(rf_c["btc_bull_4h"][i]):
                     c_side = "LONG"
-                elif bool(rf_c.get("brk_4h_short", np.zeros(1))[i]) and bool(rf_c["bear_4h"][i]) and bool(rf_c["btc_bear_4h"][i]):
+                elif (not core_long_only) and bool(rf_c.get("brk_4h_short", np.zeros(1))[i]) and bool(rf_c["bear_4h"][i]) and bool(rf_c["btc_bear_4h"][i]):
                     c_side = "SHORT"
                 if c_side is None:
                     continue
@@ -3841,6 +3893,7 @@ if __name__ == "__main__":
     parser.add_argument("--core-trend-risk-pct", type=float, default=0.004, help="Per-trade risk fraction for CORE_TREND sleeve (default: 0.004)")
     parser.add_argument("--entry-fill-mode", choices=["instant", "passive_only", "hybrid_chase"], default="instant", help="Entry fill realism mode (default: instant)")
     parser.add_argument("--out-prefix", type=str, default=None, help="Output file path prefix (default: data/okx_human)")
+    parser.add_argument("--c12-champion", action="store_true", help="Run Champion C12-F2 (F2_FUSED_FULL_040: C11 + strict ONEWAY + 5x + Core_LongOnly + IDIO_Guard 2.2 + uncapped TP3 + Maker-first non-emerg exits)")
     parser.add_argument("--c11-champion", action="store_true", help="Run Champion C11-ONEWAY (F1_Core4: C10-ONEWAY + nom 1.5x cap + crowd FR 0.5x + long ER>=0.25 + 12h SL cooldown)")
     parser.add_argument("--c10-champion", action="store_true", help="Run Champion C10-ONEWAY (C9 core + soft_mult_floor 0.30 + MR net edge 30bps, no XSEC_MOM)")
     parser.add_argument("--c9-champion", action="store_true", help="Run Champion C9 (C8 + BV75_0.75 breadth contraction de-risk + RVOL 1.45x climax guard) configuration")
@@ -3860,7 +3913,37 @@ if __name__ == "__main__":
     args = parser.parse_args()
     champ_lbl = "Champion C7"
     extra_c8_kwargs: dict = {}
-    if args.c11_champion:
+    if args.c12_champion:
+        champ_lbl = "Champion C12-F2 (F2_FUSED_FULL_040)"
+        args.btc_eth_lev = 5.0
+        args.swing_tp = 0.50
+        args.max_rvol_1h = 1.45
+        args.rvol_climax_scale = 0.0
+        args.breadth_contract_scale = 0.75
+        args.breadth_edge_thresh = 0.75
+        args.max_nominal_equity_mult = 1.5
+        args.swing_crowd_fr_thresh = 0.00010
+        args.swing_crowd_fr_scale = 0.50
+        args.long_require_er_min = 0.25
+        args.sym_sl_cooldown_bars = 144
+        extra_c8_kwargs = dict(
+            alt_lev=5.0,
+            margin_ratio=0.30,
+            eu_session_scale=0.50,
+            b3_handoff_same_dir=True,
+            vr_low_thresh=0.80,
+            vr_low_scale=0.50,
+            enable_xsec_mom=False,
+            soft_mult_floor=0.30,
+            mr_min_net_edge_bps=30.0,
+            mr_est_friction_bps=9.0,
+            core_long_only=True,
+            idio_full_guards=True,
+            idio_max_rvol_1h=2.2,
+            strict_oneway=True,
+            non_emerg_maker_exit=True,
+        )
+    elif args.c11_champion:
         champ_lbl = "Champion C11-ONEWAY (F1_Core4)"
         args.max_rvol_1h = 1.45
         args.rvol_climax_scale = 0.0

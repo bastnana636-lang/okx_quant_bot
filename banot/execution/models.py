@@ -47,6 +47,7 @@ class TripleBarrierConfig(BaseModel):
     chandelier_atr1h_mult: Optional[Decimal] = None
     chandelier_atr4h_mult: Optional[Decimal] = None
     use_gross_pnl_triggers: bool = False
+    non_emerg_maker_exit_timeout_s: int = 0
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def new_instance_with_adjusted_volatility(self, volatility_factor: float) -> "TripleBarrierConfig":
@@ -84,6 +85,7 @@ class TripleBarrierConfig(BaseModel):
             chandelier_atr1h_mult=self.chandelier_atr1h_mult,
             chandelier_atr4h_mult=self.chandelier_atr4h_mult,
             use_gross_pnl_triggers=self.use_gross_pnl_triggers,
+            non_emerg_maker_exit_timeout_s=self.non_emerg_maker_exit_timeout_s,
         )
 
 
@@ -146,6 +148,8 @@ class ManagedPosition:
     b3_handed_off: bool = False
     close_retries: int = 0
     max_retries: int = 5
+    closing_started_at: Optional[float] = None
+    maker_close_attempted: bool = False
     recovered_entry_price: Optional[Decimal] = None
     recovered_open_amount: Decimal = s_decimal_0
     last_zero_exchange_pos_since: Optional[float] = None

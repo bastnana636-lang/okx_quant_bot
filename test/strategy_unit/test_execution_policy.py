@@ -121,17 +121,17 @@ def test_fixed_unrealized_tp_quote_must_be_greater_than_one():
 def test_active_configs_use_champion_c7_policy_and_15x_10x_leverage():
     script = yaml.safe_load((ROOT / "conf/scripts/conf_okx_multi.yml").read_text())
     expected = {
-        "conf_okx_pmm_btc.yml": (15, D("300000")),
-        "conf_okx_pmm_eth.yml": (15, D("300000")),
-        "conf_okx_pmm_sol.yml": (10, D("200000")),
-        "conf_okx_pmm_doge.yml": (10, D("200000")),
-        "conf_okx_pmm_xrp.yml": (10, D("200000")),
-        "conf_okx_pmm_ada.yml": (10, D("200000")),
-        "conf_okx_pmm_sui.yml": (10, D("200000")),
-        "conf_okx_pmm_link.yml": (10, D("200000")),
-        "conf_okx_pmm_ltc.yml": (10, D("200000")),
-        "conf_okx_pmm_avax.yml": (10, D("200000")),
-        "conf_okx_pmm_zec.yml": (10, D("200000")),
+        "conf_okx_pmm_btc.yml": (5, D("300000")),
+        "conf_okx_pmm_eth.yml": (5, D("300000")),
+        "conf_okx_pmm_sol.yml": (5, D("200000")),
+        "conf_okx_pmm_doge.yml": (5, D("200000")),
+        "conf_okx_pmm_xrp.yml": (5, D("200000")),
+        "conf_okx_pmm_ada.yml": (5, D("200000")),
+        "conf_okx_pmm_sui.yml": (5, D("200000")),
+        "conf_okx_pmm_link.yml": (5, D("200000")),
+        "conf_okx_pmm_ltc.yml": (5, D("200000")),
+        "conf_okx_pmm_avax.yml": (5, D("200000")),
+        "conf_okx_pmm_zec.yml": (5, D("200000")),
     }
     assert set(script["controllers_config"]) == set(expected)
     for name, (lev, cap) in expected.items():
@@ -153,7 +153,13 @@ def test_active_configs_use_champion_c7_policy_and_15x_10x_leverage():
         assert runtime.dd_derisk_thresh == D("0.08")
         assert runtime.dd_derisk_scale == D("0.50")
         assert runtime.eq_ma_days == 30
-        assert runtime.swing_tp_pct == D("0.15")
+        assert runtime.swing_tp_pct == D("0.50")
+        assert runtime.margin_ratio == D("0.30")
+        assert runtime.core_long_only is True
+        assert runtime.idio_full_guards is True
+        assert runtime.idio_max_rvol_1h == D("2.2")
+        assert runtime.core_yield_to_swing is True
+        assert runtime.non_emerg_maker_exit_timeout_s == 12
         assert runtime.soft_be_trig_pct == D("0")
         assert runtime.soft_be_lock_atr15_mult == D("-99.0")
         assert runtime.tp1_frac == D("0.40")
@@ -304,8 +310,8 @@ async def test_human_swing_sizing_occupied_margin_and_chop_mr():
     pos = pm.get_active("SOL-USDT")
     assert pos is not None
     assert pos.spec.mode == "CHOP_MR"
-    # usable=1500 -> 1500 * 0.05 * 3 = 225 USDT
-    assert D("200") <= pos.spec.amount * pos.spec.entry_price <= D("225")
+    # Batch 0 parity: total_eq=10000 -> 10000 * 0.05 * 3 = 1500 USDT (within avail cap 1500 * 0.90 * 10 = 13500)
+    assert D("1450") <= pos.spec.amount * pos.spec.entry_price <= D("1500")
 
 
 @pytest.mark.asyncio
@@ -390,7 +396,8 @@ async def test_human_swing_champion_c7_exit_barriers_configured_from_yaml():
     pos = pm.get_active("BTC-USDT")
     assert pos is not None
     tb = pos.spec.exit_plan
-    assert tb.take_profit == D("0.15")
+    assert tb.take_profit == D("0.50")
+    assert tb.non_emerg_maker_exit_timeout_s == 12
     assert tb.time_limit == 259200
     assert tb.soft_be_trigger_pct is None
     assert tb.tp1_take_profit == D("0.020")

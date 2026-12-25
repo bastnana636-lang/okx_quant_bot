@@ -543,7 +543,13 @@ def human_swing_snapshot(
     idio_er_min = float(getattr(settings, "idio_er_min", Decimal("0.38")))
     idio_rs12_min = float(getattr(settings, "idio_rs12_min", Decimal("0.020")))
     idio_rvol_min = float(getattr(settings, "idio_rvol_min", Decimal("1.25")))
-    idio_rvol_ok = rvol_1h is None or (np.isfinite(rvol_1h) and rvol_1h >= idio_rvol_min)
+    idio_full_guards = bool(getattr(settings, "idio_full_guards", False))
+    idio_max_rv = float(getattr(settings, "idio_max_rvol_1h", Decimal("0")))
+    idio_rvol_ok = rvol_1h is None or (
+        np.isfinite(rvol_1h)
+        and rvol_1h >= idio_rvol_min
+        and (not (idio_full_guards and idio_max_rv > 0.0) or rvol_1h <= idio_max_rv)
+    )
 
     signal = 0
     snap_mode = "SWING"
@@ -728,6 +734,39 @@ def human_swing_snapshot(
 
     if snap_mode == "IDIO_SWING":
         eff_risk = float(getattr(settings, "idio_risk_frac", Decimal("0.0075")))
+        if signal != 0 and idio_full_guards:
+            cm_long_i = float(getattr(settings, "counter_macro_long_scale", Decimal("1.0")))
+            cm_short_i = float(getattr(settings, "counter_macro_short_scale", Decimal("1.0")))
+            if signal == 1 and (not btc_1d_bull) and cm_long_i < 1.0:
+                if cm_long_i <= 0.0:
+                    signal = 0
+                    reason = "idio_counter_macro_1d_blocked_long"
+                else:
+                    eff_risk *= cm_long_i
+            elif signal == -1 and btc_1d_bull and cm_short_i < 1.0:
+                if cm_short_i <= 0.0:
+                    signal = 0
+                    reason = "idio_counter_macro_1d_blocked_short"
+                else:
+                    eff_risk *= cm_short_i
+        if signal != 0 and idio_full_guards:
+            fr_thr_i = float(getattr(settings, "swing_crowd_fr_thresh", Decimal("0")))
+            fr_sc_i = float(getattr(settings, "swing_crowd_fr_scale", Decimal("1.0")))
+            if fr_thr_i > 0.0 and funding_rate is not None and np.isfinite(funding_rate):
+                fr_signed_i = float(funding_rate) * (1.0 if signal == 1 else -1.0)
+                if fr_signed_i >= fr_thr_i:
+                    if fr_sc_i <= 0.0:
+                        signal = 0
+                        reason = "idio_crowded_funding_blocked"
+                    else:
+                        eff_risk *= fr_sc_i
+        if signal != 0 and idio_full_guards:
+            vr_thr_i = float(getattr(settings, "vr_low_thresh", Decimal("0")))
+            vr_sc_i = float(getattr(settings, "vr_low_scale", Decimal("1.0")))
+            if vr_thr_i > 0.0 and vr_sc_i < 1.0:
+                vr_val_i = float(precomputed_vr_30d) if precomputed_vr_30d is not None else compute_vr_30d(candles_4h, now)
+                if np.isfinite(vr_val_i) and vr_val_i < vr_thr_i:
+                    eff_risk *= vr_sc_i
     else:
         eff_risk = float(settings.risk_frac)
         solo_mult = float(getattr(settings, "solo_risk_scale", Decimal("0.75"))) if is_solo_entry else 1.0
@@ -1360,7 +1399,13 @@ def core_trend_snapshot(
                 eff_risk *= cm_long
             signal = 1
             reason = "core_trend_4h_donchian_long"
-    elif (not settings.long_only) and c4_last < ll20 and sym_bear_4h and btc_bear_4h:
+    elif (
+        (not settings.long_only)
+        and (not bool(getattr(settings, "core_long_only", False)))
+        and c4_last < ll20
+        and sym_bear_4h
+        and btc_bear_4h
+    ):
         signal = -1
         reason = "core_trend_4h_donchian_short"
 

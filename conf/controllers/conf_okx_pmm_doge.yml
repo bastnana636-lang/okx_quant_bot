@@ -5,7 +5,7 @@ controller_type: market_making
 connector_name: okx_perpetual
 trading_pair: DOGE-USDT
 total_amount_quote: 200000
-leverage: 10
+leverage: 5
 position_mode: ONEWAY
 candles_interval: 5m
 mean_window: 48
@@ -36,7 +36,7 @@ min_breadth_frac: 0.60
 er4h_soft_thresh: 0.22
 er4h_soft_scale: 0.50
 max_dist_e144_atr15: 0
-swing_tp_pct: 0.15
+swing_tp_pct: 0.50
 soft_be_trig_pct: 0.0
 soft_be_lock_atr15_mult: -99.0
 tp1_frac: 0.40
@@ -57,7 +57,7 @@ trail_pb_ratio: 0.375
 trail_pb_min: 0.0045
 trail_pb_max: 0.0065
 max_positions: 3
-margin_ratio: 0.20
+margin_ratio: 0.30
 max_margin_cap: null
 max_open_risk_pct: 0.032
 corr_risk_budget: true
@@ -119,3 +119,8 @@ max_nominal_equity_mult: 1.5
 swing_crowd_fr_thresh: 0.0001
 swing_crowd_fr_scale: 0.5
 long_require_er_min: 0.25
+core_long_only: true
+idio_full_guards: true
+idio_max_rvol_1h: 2.2
+core_yield_to_swing: true
+non_emerg_maker_exit_timeout_s: 12

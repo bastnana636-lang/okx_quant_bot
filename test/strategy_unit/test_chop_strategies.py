@@ -231,7 +231,8 @@ async def test_coordinator_chop_b3_entry_and_regime_flatten():
     assert pos.spec.side == TradeType.SELL
     assert pos.spec.exit_plan.take_profit == Decimal("0.030")
     assert pos.spec.exit_plan.trailing_stop is None
-    assert Decimal("1300") <= pos.spec.amount * pos.spec.entry_price <= Decimal("1350")
+    # Batch 0 parity: sized off total equity (10000 * 0.05 * 3 = 1500), capped by avail * 0.90 * lev
+    assert Decimal("1450") <= pos.spec.amount * pos.spec.entry_price <= Decimal("1500")
 
     # Mark position active & filled -> trend regime resumes -> coordinator flattens immediately
     pos.status = PositionStatus.ACTIVE

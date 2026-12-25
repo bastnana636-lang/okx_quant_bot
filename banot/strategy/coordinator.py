@@ -7,6 +7,7 @@ any mathematical or causal signal logic.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -172,6 +173,10 @@ class StrategyCoordinator:
         self.controllers: Dict[str, PairController] = {cfg.trading_pair: PairController(cfg) for cfg in pair_configs}
         self._by_id: Dict[str, PairController] = {cfg.id: self.controllers[cfg.trading_pair] for cfg in pair_configs}
         self._last_equity_refresh_ts: float = 0.0
+        self._daily_utc_day: Optional[str] = None
+        self._daily_start_equity: Optional[Decimal] = None
+        self._any_swing_regime: bool = False
+        self._has_macro_swing_open: bool = False
 
     def export_cooldowns(self) -> Dict[str, float]:
         """Export active per-pair cooldown timestamps for SQLite persistence."""
@@ -269,6 +274,19 @@ class StrategyCoordinator:
                 if "4h" in m:
                     pair_vr_30d[p] = compute_vr_30d(m["4h"], now)
 
+        # Batch 0: Strictly causal 24h return relative to BTC (for live cross-sectional rs_er ordering)
+        pair_ret24: Dict[str, float] = {}
+        for p, m in by_pair.items():
+            c1_arr = m.get("1h")
+            if c1_arr is not None and len(c1_arr) >= 25:
+                done = c1_arr[c1_arr[:, 0] + 3600.0 <= now]
+                if len(done) >= 25 and float(done[-25, 4]) > 0.0:
+                    val = float(done[-1, 4]) / float(done[-25, 4]) - 1.0
+                    if np.isfinite(val):
+                        pair_ret24[p] = val
+        btc_ret24 = pair_ret24.get("BTC-USDT", 0.0)
+        pair_rs24: Dict[str, float] = {p: (v - btc_ret24) for p, v in pair_ret24.items()}
+
         xsec_targets: Dict[str, int] = {}
         xsec_ir: Dict[str, float] = {}
         xsec_cfgs = [c.config for c in self.controllers.values() if c.config.enable_xsec_mom]
@@ -293,6 +311,7 @@ class StrategyCoordinator:
             "prev_breadth": prev_breadth,
             "pair_corrs": pair_corrs,
             "pair_vr_30d": pair_vr_30d,
+            "pair_rs24": pair_rs24,
             "xsec_targets": xsec_targets,
             "xsec_ir": xsec_ir,
         }
@@ -347,13 +366,50 @@ class StrategyCoordinator:
     def _resolve_equity_and_margin_cap(self, leverage: int) -> Tuple[Optional[Decimal], Optional[Decimal]]:
         total = self.okx.get_balance("USDT")
         avail = self.okx.get_available_balance("USDT")
+        total_eq = self._total_account_equity() or total
         if avail > s_decimal_0:
-            usable = min(total, avail) if total > s_decimal_0 else avail
+            # Batch 0 parity fix: size off total account equity (not reduced by open margin),
+            # while still strictly capping order notional by available margin.
+            usable = total_eq if total_eq > s_decimal_0 else avail
             max_avail_notional = avail * Decimal("0.90") * Decimal(leverage)
             return usable, max_avail_notional
-        if total > s_decimal_0:
-            return total, None
+        if total_eq > s_decimal_0:
+            return total_eq, None
         raise ValueError("Insufficient available USDT margin")
+
+    def _update_daily_loss_anchor(self, now: float) -> None:
+        if not self.market_data.ready:
+            return
+        total_eq = self._total_account_equity()
+        if total_eq is None or total_eq <= s_decimal_0:
+            return
+        utc_day = datetime.fromtimestamp(float(now), tz=timezone.utc).strftime("%Y-%m-%d")
+        if self._daily_utc_day != utc_day or self._daily_start_equity is None or self._daily_start_equity <= s_decimal_0:
+            self._daily_utc_day = utc_day
+            self._daily_start_equity = total_eq
+
+    def _entry_sort_key(self, ctrl: PairController) -> Tuple[int, float, int, str]:
+        """Batch 0 parity: rank entry candidates cross-sectionally (rs_er) instead of alphabetically."""
+        cfg = ctrl.config
+        snap = ctrl.snapshot
+        cache = self.market_data.regime_cache
+        pair_rs24 = cache.get("pair_rs24", {}) if isinstance(cache, dict) else {}
+        if snap is not None and snap.signal != 0:
+            sgn = 1.0 if snap.signal == 1 else -1.0
+            er_v = float(snap.er4h)
+            if getattr(snap, "mode", "SWING") == "SWING":
+                rs_v = float(pair_rs24.get(cfg.trading_pair, 0.0)) * sgn
+                score = 4.0 * rs_v + 1.5 * er_v
+                if cfg.deprioritize_btc_broad and cfg.trading_pair == "BTC-USDT" and not getattr(snap, "is_solo", False):
+                    score -= 10.0
+                return (0, -score, 1 if cfg.trading_pair == "BTC-USDT" else 0, cfg.trading_pair)
+            return (1, -er_v, 1 if cfg.trading_pair == "BTC-USDT" else 0, cfg.trading_pair)
+        if ctrl.chop_snapshot is not None and ctrl.chop_snapshot.signal:
+            return (2, -abs(float(ctrl.chop_snapshot.z_score)), 0, cfg.trading_pair)
+        if ctrl.chop_funding_snapshot is not None and ctrl.chop_funding_snapshot.signal:
+            fr_sc = abs(float(ctrl.chop_funding_snapshot.funding_rate)) * 1e4 + abs(float(ctrl.chop_funding_snapshot.funding_z))
+            return (2, -fr_sc, 0, cfg.trading_pair)
+        return (3, 0.0, 1 if cfg.trading_pair == "BTC-USDT" else 0, cfg.trading_pair)
 
     def _dd_risk_mult(self, cfg: PairConfig, now: float) -> Decimal:
         total_eq = self._total_account_equity()
@@ -366,21 +422,38 @@ class StrategyCoordinator:
     # --- Per-Tick Evaluation ---
 
     async def on_tick(self, now: float) -> None:
-        # Phase A: update snapshots for all pairs first so xsec_scores & breadth are fresh for slot arbitration
+        # Phase A: update snapshots for all pairs first so xsec_scores, breadth & rs24 are fresh for slot arbitration
         for ctrl in self.controllers.values():
             await self._update_pair_data(ctrl, now)
 
-        # Phase B: evaluate stops & entries (evaluate non-BTC pairs before BTC so alt leaders register xsec_scores)
-        ordered = sorted(self.controllers.values(), key=lambda c: (c.config.trading_pair == "BTC-USDT", c.config.trading_pair))
-        for ctrl in ordered:
+        self._update_daily_loss_anchor(now)
+        self._any_swing_regime = any(
+            int(c.processed_data.get("regime_dir", 0) or 0) != 0
+            for c in self.controllers.values()
+        )
+        self._has_macro_swing_open = any(
+            p.spec.mode in ("SWING", "HV_BREAKOUT")
+            for p in self.pm.active_positions.values()
+        )
+
+        # Phase B1: evaluate stops & kill switches first across all pairs so freed slots are available immediately
+        stopped_pairs = set()
+        for ctrl in self.controllers.values():
             if ctrl.halted or ctrl.config.manual_kill_switch:
+                stopped_pairs.add(ctrl.config.trading_pair)
                 active = self.pm.get_active(ctrl.config.trading_pair)
                 if active is not None and ctrl.config.manual_kill_switch:
                     await self.pm.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
                 continue
-            stopped = await self._evaluate_stops(ctrl, now)
-            if not stopped:
-                await self._evaluate_entry(ctrl, now)
+            if await self._evaluate_stops(ctrl, now):
+                stopped_pairs.add(ctrl.config.trading_pair)
+
+        # Phase B2: evaluate entries in cross-sectional priority order (Batch 0: fixes alphabetical slot stealing)
+        ordered = sorted(self.controllers.values(), key=self._entry_sort_key)
+        for ctrl in ordered:
+            if ctrl.config.trading_pair in stopped_pairs:
+                continue
+            await self._evaluate_entry(ctrl, now)
 
         # Phase C: refresh equity curve state periodically (every 60s) even when flat
         if self.market_data.ready and (now - self._last_equity_refresh_ts) >= 60.0:
@@ -683,10 +756,20 @@ class StrategyCoordinator:
             for p in self.pm.active_positions.values()
             if p.spec.mode == "XSEC_MOM" and p.trading_pair != cfg.trading_pair
         }
+        mr_open_pairs = {
+            p.trading_pair
+            for p in self.pm.active_positions.values()
+            if p.spec.mode == "CHOP_MR" and p.trading_pair != cfg.trading_pair
+        }
+        b3_open_pairs = {
+            p.trading_pair
+            for p in self.pm.active_positions.values()
+            if p.spec.mode == "CHOP_B3" and p.trading_pair != cfg.trading_pair
+        }
         open_pairs = {p.trading_pair for p in self.okx.account_positions.values() if p.amount != s_decimal_0}
         open_pairs |= {o.trading_pair for o in self.okx.in_flight_orders.values() if not o.is_done}
         open_pairs |= set(self.pm.active_positions.keys())
-        other_open = (open_pairs - {cfg.trading_pair}) - core_open_pairs - xsec_open_pairs
+        other_open = (open_pairs - {cfg.trading_pair}) - core_open_pairs - xsec_open_pairs - mr_open_pairs - b3_open_pairs
 
         if ctrl.snapshot is not None and getattr(ctrl.snapshot, "mode", "SWING") == "IDIO_SWING":
             idio_open = sum(
@@ -774,6 +857,18 @@ class StrategyCoordinator:
             logger.info("[%s] Regime resumed (%s); closing %s position", cfg.trading_pair, regime_dir, pos.spec.mode)
             await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.EARLY_STOP)
             return True
+
+        # C12-F2 (A1 strict ONEWAY): yield CORE_TREND cleanly so SWING is never blocked on core leaders
+        if (
+            pos.spec.mode == "CORE_TREND"
+            and cfg.core_yield_to_swing
+            and (pos.is_trading or pos.open_filled_amount > s_decimal_0)
+        ):
+            swing_sig = ctrl.processed_data.get("signal", 0)
+            if swing_sig != 0 and self._can_swing_preempt_xsec(ctrl, now, swing_sig):
+                logger.info("[%s] SWING signal active; yielding CORE_TREND position", cfg.trading_pair)
+                await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.EARLY_STOP)
+                return True
 
         # XSEC_MOM lifecycle: yield on SWING only if SWING can enter; honor min_hold; zero-turnover 48h rebalance
         if pos.spec.mode == "XSEC_MOM" and (pos.is_trading or pos.open_filled_amount > s_decimal_0):
@@ -883,9 +978,17 @@ class StrategyCoordinator:
     async def _human_swing_entry(self, ctrl: PairController, now: float) -> None:
         cfg = ctrl.config
         swing_sig = ctrl.snapshot.signal if ctrl.snapshot is not None else 0
-        use_chop_mr = swing_sig == 0 and cfg.chop_mr_enabled and ctrl.chop_snapshot is not None and bool(ctrl.chop_snapshot.signal)
+        chop_global_blocked = bool(self._any_swing_regime or self._has_macro_swing_open)
+        use_chop_mr = (
+            swing_sig == 0
+            and not chop_global_blocked
+            and cfg.chop_mr_enabled
+            and ctrl.chop_snapshot is not None
+            and bool(ctrl.chop_snapshot.signal)
+        )
         use_chop_b3 = (
             swing_sig == 0
+            and not chop_global_blocked
             and not use_chop_mr
             and cfg.chop_funding_enabled
             and ctrl.chop_funding_snapshot is not None
@@ -932,7 +1035,14 @@ class StrategyCoordinator:
         if not is_buy and cfg.long_only:
             return
 
-        # Global concurrent position limits (CORE_TREND & XSEC_MOM run in isolated slot pools)
+        # Batch 0: Enforce UTC daily_loss_limit on SWING / IDIO_SWING entries
+        if swing_sig != 0 and cfg.daily_loss_limit > s_decimal_0 and self._daily_start_equity is not None:
+            cur_eq_chk = self._total_account_equity()
+            if cur_eq_chk is not None and cur_eq_chk <= self._daily_start_equity * (Decimal("1") - cfg.daily_loss_limit):
+                ctrl.processed_data["reason"] = "daily_loss_limit_reached"
+                return
+
+        # Global concurrent position limits (CORE_TREND, XSEC_MOM, CHOP_MR, CHOP_B3 run in isolated slot pools)
         core_open_pairs = {
             p.trading_pair
             for p in self.pm.active_positions.values()
@@ -943,14 +1053,32 @@ class StrategyCoordinator:
             for p in self.pm.active_positions.values()
             if p.spec.mode == "XSEC_MOM" and p.trading_pair != cfg.trading_pair
         }
+        mr_open_pairs = {
+            p.trading_pair
+            for p in self.pm.active_positions.values()
+            if p.spec.mode == "CHOP_MR" and p.trading_pair != cfg.trading_pair
+        }
+        b3_open_pairs = {
+            p.trading_pair
+            for p in self.pm.active_positions.values()
+            if p.spec.mode == "CHOP_B3" and p.trading_pair != cfg.trading_pair
+        }
         open_pairs = {p.trading_pair for p in self.okx.account_positions.values() if p.amount != s_decimal_0}
         open_pairs |= {o.trading_pair for o in self.okx.in_flight_orders.values() if not o.is_done}
         open_pairs |= set(self.pm.active_positions.keys())
-        other_open = (open_pairs - {cfg.trading_pair}) - core_open_pairs - xsec_open_pairs
+        other_open = (open_pairs - {cfg.trading_pair}) - core_open_pairs - xsec_open_pairs - mr_open_pairs - b3_open_pairs
 
         if use_core_trend:
             if len(core_open_pairs) >= cfg.core_trend_max_pos:
                 ctrl.processed_data["reason"] = "max_core_trend_positions"
+                return
+        elif use_chop_mr:
+            if len(mr_open_pairs) >= cfg.max_positions:
+                ctrl.processed_data["reason"] = "max_chop_mr_positions"
+                return
+        elif use_chop_b3:
+            if len(b3_open_pairs) >= cfg.max_positions:
+                ctrl.processed_data["reason"] = "max_chop_b3_positions"
                 return
         elif use_xsec_mom:
             top_k = max(1, int(cfg.xsec_top_k))
@@ -1048,6 +1176,7 @@ class StrategyCoordinator:
                     take_profit_order_type=OrderType.LIMIT,
                     stop_loss_order_type=OrderType.MARKET,
                     time_limit_order_type=OrderType.MARKET,
+                    non_emerg_maker_exit_timeout_s=cfg.non_emerg_maker_exit_timeout_s,
                 )
                 reason_tag = "chop_mr_entry_submitted"
                 extra = {"chop_mr_z": ctrl.chop_snapshot.z_score}
@@ -1072,6 +1201,7 @@ class StrategyCoordinator:
                     take_profit_order_type=OrderType.LIMIT,
                     stop_loss_order_type=OrderType.MARKET,
                     time_limit_order_type=OrderType.MARKET,
+                    non_emerg_maker_exit_timeout_s=cfg.non_emerg_maker_exit_timeout_s,
                 )
                 reason_tag = "chop_funding_entry_submitted"
                 extra = {
@@ -1106,6 +1236,7 @@ class StrategyCoordinator:
                     take_profit_order_type=OrderType.LIMIT,
                     stop_loss_order_type=OrderType.MARKET,
                     time_limit_order_type=OrderType.MARKET,
+                    non_emerg_maker_exit_timeout_s=cfg.non_emerg_maker_exit_timeout_s,
                 )
                 reason_tag = "core_trend_entry_submitted"
                 extra = {
@@ -1172,7 +1303,10 @@ class StrategyCoordinator:
                     max_margin_cap=cfg.max_margin_cap,
                     max_nominal_equity_mult=(
                         cfg.max_nominal_equity_mult
-                        if (snap.mode == "SWING" and cfg.max_nominal_equity_mult > s_decimal_0)
+                        if (
+                            (snap.mode == "SWING" or (snap.mode == "IDIO_SWING" and cfg.idio_full_guards))
+                            and cfg.max_nominal_equity_mult > s_decimal_0
+                        )
                         else None
                     ),
                 )
@@ -1230,6 +1364,7 @@ class StrategyCoordinator:
                     trailing_floor_pct=cfg.trail_floor_pct,
                     chandelier_atr1h_mult=chand_mult,
                     use_gross_pnl_triggers=use_gross,
+                    non_emerg_maker_exit_timeout_s=cfg.non_emerg_maker_exit_timeout_s,
                 )
                 reason_tag = "entry_submitted"
                 extra = {
