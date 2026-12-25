@@ -25,7 +25,9 @@ from typing import Any, Dict, List, Optional
 from banot.config.secrets import load_okx_credentials
 from banot.config.settings import BotConfig, load_bot_config
 from banot.execution.position_manager import OKXPositionManager
+from banot.execution.virtual_router import V31PortfolioRouter
 from banot.market.store import MarketDataStore
+from banot.market.wide_feed import Wide1HDataFeed
 from banot.okx import constants as C
 from banot.okx.client import OKXPerpClient
 from banot.runtime import state as bot_state
@@ -171,17 +173,38 @@ class TradingEngine:
             disaster_stop_multiplier=Decimal(str(bot_config.disaster_stop_multiplier)),
             disaster_stop_fallback_pct=Decimal(str(bot_config.disaster_stop_fallback_pct)),
         )
+        self.v31_feed: Optional[Wide1HDataFeed] = None
+        self.v31_router: Optional[V31PortfolioRouter] = None
+        v31_cfg = bot_config.portfolio_v31
+        virtual_pm = None
+        if v31_cfg is not None and v31_cfg.enabled:
+            self.v31_feed = Wide1HDataFeed(self.okx, v31_cfg.wide_universe)
+            self.v31_router = V31PortfolioRouter(
+                v31_cfg,
+                self.okx,
+                self.market_data,
+                self.v31_feed,
+                ledger=self.ledger,
+                alerts=self.alerts,
+                on_virtual_closed=lambda vp: self._on_virtual_closed(vp),
+            )
+            if v31_cfg.virtual_books:
+                virtual_pm = self.v31_router.virtual_pm
+
         self.coordinator = StrategyCoordinator(
             bot_config.pairs,
             self.okx,
             self.market_data,
             self.position_manager,
+            virtual_pm=virtual_pm,
         )
         def _on_pos_closed(pos) -> None:
             self.coordinator.notify_position_closed(pos)
             self._save_cooldown_state()
 
         self.position_manager._on_position_closed = _on_pos_closed
+        self._v31_preload_task: Optional[asyncio.Task[None]] = None
+        self._last_v31_refresh: float = 0.0
 
         self._stop_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
@@ -268,6 +291,10 @@ class TradingEngine:
         except Exception:
             logger.exception("Failed to restore persisted cooldown state")
 
+    def _on_virtual_closed(self, vp: Any) -> None:
+        self.coordinator.notify_position_closed(vp)
+        self._save_cooldown_state()
+
     def _save_cooldown_state(self) -> None:
         try:
             payload = self.coordinator.export_cooldowns()
@@ -284,26 +311,39 @@ class TradingEngine:
         await self.okx.start(start_private_ws=True)
         await self._apply_initial_exchange_settings()
         await self.market_data.start()
+        if self.v31_router is not None and self.v31_feed is not None:
+            await self.v31_router.initialize_account_mode()
+            self.v31_router.load_state()
+            if self.v31_router.carry_active:
+                await self.okx.fetch_balances(include_all_ccys=True)
+            self._v31_preload_task = asyncio.create_task(
+                self.v31_feed.preload(include_spot_tickers=self.v31_router.carry_active),
+                name="banot-v31-preload",
+            )
+            self._last_v31_refresh = time.time()
         self._load_drawdown_state()
         self._load_cooldown_state()
-        recovered = self.position_manager.recover_from_db()
-        if recovered:
-            logger.info("Recovered %d active position(s) from SQLite", recovered)
-            self.alerts.notify(
-                "WARNING",
-                f"Recovered {recovered} active position(s) on startup",
-                f"Pairs: {', '.join(sorted(self.position_manager.active_positions.keys()))}",
-                dedup_key="startup_recovery",
-                cooldown_s=60.0,
-            )
-        await self.position_manager.sync_disaster_stops()
-        if hasattr(self.position_manager, "reconcile_startup_orders"):
-            try:
-                cleaned = await self.position_manager.reconcile_startup_orders()
-                if cleaned:
-                    logger.info("Cancelled %d orphan Banot open order(s) on startup", cleaned)
-            except Exception as exc:
-                logger.warning("Startup open-order reconciliation warning: %s", exc)
+        if self.v31_router is None or not self.v31_router.cfg.virtual_books:
+            recovered = self.position_manager.recover_from_db()
+            if recovered:
+                logger.info("Recovered %d active position(s) from SQLite", recovered)
+                self.alerts.notify(
+                    "WARNING",
+                    f"Recovered {recovered} active position(s) on startup",
+                    f"Pairs: {', '.join(sorted(self.position_manager.active_positions.keys()))}",
+                    dedup_key="startup_recovery",
+                    cooldown_s=60.0,
+                )
+            await self.position_manager.sync_disaster_stops()
+            if hasattr(self.position_manager, "reconcile_startup_orders"):
+                try:
+                    cleaned = await self.position_manager.reconcile_startup_orders()
+                    if cleaned:
+                        logger.info("Cancelled %d orphan Banot open order(s) on startup", cleaned)
+                except Exception as exc:
+                    logger.warning("Startup open-order reconciliation warning: %s", exc)
+        else:
+            recovered = len(self.v31_router.virtual_pm.books)
         self._running = True
         self._last_reconcile = time.time()
         self._last_reconcile_at = self._last_reconcile
@@ -468,6 +508,8 @@ class TradingEngine:
             snapshot["balances"] = balances
             snapshot["account_positions"] = {self.okx.name: positions}
             snapshot["strategy_data"] = self.coordinator.get_structured_status()
+            if self.v31_router is not None:
+                snapshot["v31_portfolio"] = self.v31_router.get_status_summary()
         return _sanitize_json(snapshot)
 
     async def write_snapshot(self, *, running: bool) -> None:
@@ -570,7 +612,8 @@ class TradingEngine:
             self._last_reconcile_error = None
             # Alert on unmanaged exchange positions on configured pairs; log external manual pairs once at INFO
             for ex_pos in self.okx.account_positions.values():
-                if ex_pos.amount != 0 and self.position_manager.get_active(ex_pos.trading_pair) is None:
+                is_v31_pair = self.v31_router is not None and self.v31_router.is_managed_pair(ex_pos.trading_pair)
+                if ex_pos.amount != 0 and not is_v31_pair and self.position_manager.get_active(ex_pos.trading_pair) is None:
                     if ex_pos.trading_pair in self.coordinator.controllers:
                         self.alerts.notify(
                             "WARNING",
@@ -675,8 +718,18 @@ class TradingEngine:
                 t0 = time.monotonic()
                 now = time.time()
                 try:
-                    await self.position_manager.on_tick(now)
+                    if self.v31_router is None or not self.v31_router.cfg.virtual_books:
+                        await self.position_manager.on_tick(now)
                     await self.coordinator.on_tick(now)
+                    if self.v31_router is not None:
+                        await self.v31_router.on_tick(now)
+                        if self.v31_feed is not None and (now - self._last_v31_refresh) >= 3600.0:
+                            if self._v31_preload_task is None or self._v31_preload_task.done():
+                                self._last_v31_refresh = now
+                                self._v31_preload_task = asyncio.create_task(
+                                    self.v31_feed.refresh_latest(include_spot_tickers=self.v31_router.carry_active),
+                                    name="banot-v31-refresh",
+                                )
                     await self._check_drawdown_limits()
                     await self._maybe_reconcile(now)
                     self._check_ws_health_alerts(now)

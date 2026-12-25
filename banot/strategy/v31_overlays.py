@@ -1,0 +1,571 @@
+"""Strictly causal V3.1_VT35_Fixed 1H orthogonal alpha engines & EWMA vol-targeting.
+
+Pure numpy/pandas math with zero network I/O and resolution-independent UTC epoch hours
+(never uses ``DatetimeIndex.asi8`` so behavior is identical across pandas 2.x and 3.x).
+
+Components:
+  - ``Xsec4TrancheEngine``: 4-tranche (00/06/12/18 UTC) BTC-beta- & dollar-neutral multi-factor.
+  - ``TsmomLongOnlyEngine``: 3-speed EMA/ATR vol-normalized long-only trend sleeve on CORE_11.
+  - ``DeltaNeutralCarryEngine``: Spot Long + Perp Short funding carry sleeve.
+  - ``EwmaVolTargetController``: Causal 20d-halflife EWMA vol targeting with hard 3.0x gross cap.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+import pandas as pd
+
+CORE_11_PAIRS: Tuple[str, ...] = (
+    "BTC-USDT", "ETH-USDT", "SOL-USDT", "DOGE-USDT", "XRP-USDT",
+    "ADA-USDT", "SUI-USDT", "LINK-USDT", "LTC-USDT", "AVAX-USDT", "ZEC-USDT",
+)
+
+
+def _zscore_rows(df: pd.DataFrame) -> pd.DataFrame:
+    mu = df.mean(axis=1)
+    sd = df.std(axis=1, ddof=0).replace(0.0, np.nan)
+    return df.sub(mu, axis=0).div(sd, axis=0).clip(-3.5, 3.5)
+
+
+def _utc_hours_from_index(idx: pd.DatetimeIndex) -> np.ndarray:
+    """Resolution-independent integer UTC hours since Unix epoch."""
+    if len(idx) == 0:
+        return np.empty(0, dtype=np.int64)
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC")
+    epoch = pd.Timestamp("1970-01-01", tz="UTC")
+    return ((idx - epoch) // pd.Timedelta(hours=1)).to_numpy(dtype=np.int64)
+
+
+class Xsec4TrancheEngine:
+    """4-tranche staggered (00/06/12/18 UTC) BTC-beta- & dollar-neutral cross-sectional engine."""
+
+    def __init__(
+        self,
+        *,
+        max_univ: int = 28,
+        top_k: int = 5,
+        buffer_mult: float = 1.5,
+        rebal_hours: int = 24,
+        phases: Sequence[int] = (0, 6, 12, 18),
+        gross_lev: float = 1.0,
+    ) -> None:
+        self.max_univ = int(max_univ)
+        self.top_k = max(1, int(top_k))
+        self.buffer_mult = float(buffer_mult)
+        self.rebal_hours = max(1, int(rebal_hours))
+        self.phases: Tuple[int, ...] = tuple(int(p) for p in phases)
+        self.gross_lev = float(gross_lev)
+
+        # Per-tranche live state
+        self._cur_long: Dict[int, Set[str]] = {p: set() for p in self.phases}
+        self._cur_short: Dict[int, Set[str]] = {p: set() for p in self.phases}
+        self._last_w: Dict[int, Dict[str, float]] = {p: {} for p in self.phases}
+        self._last_hour_processed: Dict[int, Optional[int]] = {p: None for p in self.phases}
+        self._avg_weights: Dict[str, float] = {}
+
+    @property
+    def current_weights(self) -> Dict[str, float]:
+        return dict(self._avg_weights)
+
+    def _rebalance_tranche_row(
+        self,
+        ph: int,
+        cols: List[str],
+        sc_row: np.ndarray,
+        vol_row: np.ndarray,
+        beta_row: np.ndarray,
+        elig_row: np.ndarray,
+    ) -> None:
+        k_eff = self.top_k
+        buf_k = max(k_eff + 1, int(round(k_eff * self.buffer_mult)))
+        ok_idx = np.where(elig_row & np.isfinite(sc_row) & np.isfinite(vol_row))[0]
+        if len(ok_idx) < max(4, 2 * k_eff):
+            self._cur_long[ph] = set()
+            self._cur_short[ph] = set()
+            self._last_w[ph] = {}
+            return
+
+        order = ok_idx[np.argsort(-sc_row[ok_idx])]
+        top_buf = set(order[: min(buf_k, len(order))])
+        bot_buf = set(order[-min(buf_k, len(order)):])
+
+        prev_l = self._cur_long[ph]
+        prev_s = self._cur_short[ph]
+        prev_w_map = self._last_w[ph]
+
+        new_long = [j for j in order if cols[j] in prev_l and j in top_buf][:k_eff]
+        for j in order:
+            if len(new_long) >= k_eff:
+                break
+            if j not in new_long:
+                new_long.append(j)
+
+        new_short = [j for j in order[::-1] if cols[j] in prev_s and j in bot_buf and j not in new_long][:k_eff]
+        for j in order[::-1]:
+            if len(new_short) >= k_eff:
+                break
+            if j not in new_short and j not in new_long:
+                new_short.append(j)
+
+        self._cur_long[ph] = {cols[j] for j in new_long}
+        self._cur_short[ph] = {cols[j] for j in new_short}
+
+        n_c = len(cols)
+        w_t = np.zeros(n_c, dtype=np.float64)
+        inv_l = np.array([1.0 / max(vol_row[j], 1e-4) for j in new_long], dtype=np.float64)
+        inv_s = np.array([1.0 / max(vol_row[j], 1e-4) for j in new_short], dtype=np.float64)
+        inv_l /= np.sum(inv_l)
+        inv_s /= np.sum(inv_s)
+
+        for j, wj in zip(new_long, inv_l):
+            w_t[j] = 0.5 * self.gross_lev * wj
+        for j, wj in zip(new_short, inv_s):
+            w_t[j] = -0.5 * self.gross_lev * wj
+
+        b_l = float(np.sum([w_t[j] * beta_row[j] for j in new_long]))
+        b_s = float(np.sum([-w_t[j] * beta_row[j] for j in new_short]))
+        if b_l > 1e-6 and b_s > 1e-6:
+            adj = float(np.clip(np.sqrt(b_l / b_s), 0.75, 1.33))
+            for j in new_long:
+                w_t[j] /= adj
+            for j in new_short:
+                w_t[j] *= adj
+            g_sum = float(np.sum(np.abs(w_t)))
+            if g_sum > 1e-9:
+                w_t *= (self.gross_lev / g_sum)
+
+        last_vec = np.array([prev_w_map.get(c, 0.0) for c in cols], dtype=np.float64)
+        same_sign = (w_t * last_vec) > 0
+        keep_old = same_sign & (np.abs(w_t - last_vec) < 0.25 * np.maximum(np.abs(last_vec), 1e-6))
+        w_t = np.where(keep_old, last_vec, w_t)
+
+        self._last_w[ph] = {cols[j]: float(w_t[j]) for j in range(n_c) if abs(w_t[j]) > 1e-12}
+
+    def update(self, panel: Dict[str, Any], *, allowed_pairs: Optional[Sequence[str]] = None) -> Dict[str, float]:
+        """Update tranche weights from a strictly causal completed-1H-bar panel."""
+        ret: pd.DataFrame = panel["ret"]
+        qvol: pd.DataFrame = panel["qvol"]
+        fund_rate: pd.DataFrame = panel["fund_rate"]
+        idx: pd.DatetimeIndex = panel["index"]
+        if len(idx) < 721 or "BTC-USDT" not in ret.columns:
+            return dict(self._avg_weights)
+
+        cols = [p for p in (allowed_pairs if allowed_pairs is not None else list(ret.columns)) if p in ret.columns]
+        if len(cols) < max(4, 2 * self.top_k):
+            return dict(self._avg_weights)
+
+        R = ret[cols]
+        QV = qvol[cols]
+        FR = fund_rate[cols]
+
+        r_btc = ret["BTC-USDT"].fillna(0.0)
+        var_btc_14d = r_btc.rolling(336, min_periods=120).var(ddof=0).clip(lower=1e-8)
+        beta_dict: Dict[str, pd.Series] = {}
+        for c in cols:
+            if c == "BTC-USDT":
+                beta_dict[c] = pd.Series(1.0, index=idx, dtype=np.float64)
+            else:
+                cov_c = R[c].rolling(336, min_periods=120).cov(r_btc)
+                beta_dict[c] = (cov_c / var_btc_14d).clip(0.0, 2.5).fillna(1.0)
+        beta_df = pd.DataFrame(beta_dict, index=idx)[cols]
+
+        eps = R.sub(beta_df.mul(r_btc, axis=0))
+        eps_std_120 = eps.rolling(120, min_periods=72).std(ddof=0).clip(lower=1e-5)
+        vol_14d = R.rolling(336, min_periods=120).std(ddof=0).clip(lower=1e-4)
+        qv_30d = QV.rolling(720, min_periods=720).mean()
+        valid_liq = qv_30d.notna() & vol_14d.notna() & eps_std_120.notna()
+
+        f_res_mom = eps.rolling(120, min_periods=72).sum() / (eps_std_120 * np.sqrt(120.0))
+        f_res_rev = -(eps.rolling(12, min_periods=8).sum() / (eps_std_120 * np.sqrt(12.0)))
+        f_carry = -FR.rolling(24, min_periods=12).mean() * 1e4
+
+        if allowed_pairs is None:
+            rk_liq = qv_30d.rank(axis=1, ascending=False, method="first")
+            elig = valid_liq & (rk_liq <= self.max_univ)
+        else:
+            elig = valid_liq
+
+        z_mom = _zscore_rows(f_res_mom.where(elig))
+        z_rev = _zscore_rows(f_res_rev.where(elig))
+        z_car = _zscore_rows(f_carry.where(elig))
+        score = ((z_mom.fillna(0.0) + z_rev.fillna(0.0) + z_car.fillna(0.0)) / 3.0).where(elig)
+
+        score_v = score.to_numpy(dtype=np.float64)
+        vol_v = vol_14d.to_numpy(dtype=np.float64)
+        beta_v = beta_df.to_numpy(dtype=np.float64)
+        elig_v = elig.to_numpy(dtype=bool)
+        utc_hours = _utc_hours_from_index(idx)
+        n_t = len(idx)
+
+        for ph in self.phases:
+            last_h = self._last_hour_processed[ph]
+            if last_h is None:
+                start_t = 720
+            else:
+                # Only step strictly newer completed bars
+                start_t = int(np.searchsorted(utc_hours, last_h, side="right"))
+            for t in range(max(720, start_t), n_t):
+                h_t = int(utc_hours[t])
+                if (h_t - ph) % self.rebal_hours == 0:
+                    self._rebalance_tranche_row(ph, cols, score_v[t], vol_v[t], beta_v[t], elig_v[t])
+                self._last_hour_processed[ph] = h_t
+
+        # Average equally across all staggered tranches
+        n_ph = float(len(self.phases))
+        combined: Dict[str, float] = {}
+        for ph in self.phases:
+            for pair, w in self._last_w[ph].items():
+                combined[pair] = combined.get(pair, 0.0) + w / n_ph
+        self._avg_weights = {p: w for p, w in combined.items() if abs(w) > 1e-12}
+        return dict(self._avg_weights)
+
+    def export_state(self) -> Dict[str, Any]:
+        return {
+            "cur_long": {str(p): sorted(v) for p, v in self._cur_long.items()},
+            "cur_short": {str(p): sorted(v) for p, v in self._cur_short.items()},
+            "last_w": {str(p): dict(v) for p, v in self._last_w.items()},
+            "last_hour_processed": {str(p): v for p, v in self._last_hour_processed.items()},
+            "avg_weights": dict(self._avg_weights),
+        }
+
+    def import_state(self, state: Dict[str, Any]) -> None:
+        if not state:
+            return
+        for ph in self.phases:
+            ks = str(ph)
+            if ks in (state.get("cur_long") or {}):
+                self._cur_long[ph] = set(state["cur_long"][ks])
+            if ks in (state.get("cur_short") or {}):
+                self._cur_short[ph] = set(state["cur_short"][ks])
+            if ks in (state.get("last_w") or {}):
+                self._last_w[ph] = {str(k): float(v) for k, v in state["last_w"][ks].items()}
+            if ks in (state.get("last_hour_processed") or {}):
+                val = state["last_hour_processed"][ks]
+                self._last_hour_processed[ph] = int(val) if val is not None else None
+        if isinstance(state.get("avg_weights"), dict):
+            self._avg_weights = {str(k): float(v) for k, v in state["avg_weights"].items()}
+
+
+class TsmomLongOnlyEngine:
+    """3-speed EMA/ATR volatility-normalized long-only TSMOM on 1H bars."""
+
+    def __init__(
+        self,
+        *,
+        allowed_pairs: Sequence[str] = CORE_11_PAIRS,
+        target_vol: float = 0.22,
+        max_gross_lev: float = 1.5,
+        rebal_hours: int = 4,
+        deadband: float = 0.20,
+    ) -> None:
+        self.allowed_pairs: Tuple[str, ...] = tuple(allowed_pairs)
+        self.target_vol = float(target_vol)
+        self.max_gross_lev = float(max_gross_lev)
+        self.rebal_hours = max(1, int(rebal_hours))
+        self.deadband = float(deadband)
+        self._cur_w: Dict[str, float] = {}
+        self._last_hour_processed: Optional[int] = None
+
+    @property
+    def current_weights(self) -> Dict[str, float]:
+        return dict(self._cur_w)
+
+    def update(self, panel: Dict[str, Any]) -> Dict[str, float]:
+        close: pd.DataFrame = panel["close"]
+        high: pd.DataFrame = panel["high"]
+        low: pd.DataFrame = panel["low"]
+        ret: pd.DataFrame = panel["ret"]
+        idx: pd.DatetimeIndex = panel["index"]
+        if len(idx) < 337:
+            return dict(self._cur_w)
+
+        cols = [p for p in self.allowed_pairs if p in close.columns]
+        if not cols:
+            return dict(self._cur_w)
+
+        C = close[cols]
+        H = high[cols]
+        L = low[cols]
+        R = ret[cols]
+
+        prev_c = C.shift(1)
+        tr = np.maximum(H - L, np.maximum((H - prev_c).abs(), (L - prev_c).abs()))
+        atr48 = tr.ewm(alpha=1.0 / 48.0, adjust=False).mean().clip(lower=1e-9)
+
+        sig_sum = pd.DataFrame(0.0, index=idx, columns=cols)
+        for fast, slow in ((12, 48), (24, 96), (48, 192)):
+            spread = (C.ewm(span=fast, adjust=False).mean() - C.ewm(span=slow, adjust=False).mean()) / atr48
+            sig_sum = sig_sum + np.tanh(spread / 1.5)
+        sig = (sig_sum / 3.0).clip(lower=0.0)
+
+        ann_vol = (R.rolling(336, min_periods=120).std(ddof=0) * np.sqrt(8760.0)).clip(lower=0.20)
+        per_asset_budget = self.target_vol / np.sqrt(max(len(cols), 1))
+        raw_w = (sig * (per_asset_budget / ann_vol)).fillna(0.0)
+        gross = raw_w.abs().sum(axis=1).clip(lower=1e-9)
+        cap_mult = (self.max_gross_lev / gross).clip(upper=1.0)
+        raw_w = raw_w.mul(cap_mult, axis=0)
+
+        rw = raw_w.to_numpy(dtype=np.float64)
+        utc_hours = _utc_hours_from_index(idx)
+        n_t = len(idx)
+        ref_scale = per_asset_budget / 0.70
+        thresh = self.deadband * max(ref_scale, 0.02)
+
+        cur_vec = np.array([self._cur_w.get(c, 0.0) for c in cols], dtype=np.float64)
+        if self._last_hour_processed is None:
+            start_t = 336
+        else:
+            start_t = int(np.searchsorted(utc_hours, self._last_hour_processed, side="right"))
+
+        for t in range(max(336, start_t), n_t):
+            h_t = int(utc_hours[t])
+            if h_t % self.rebal_hours == 0:
+                tgt = rw[t]
+                diff = np.abs(tgt - cur_vec)
+                upd = diff > thresh
+                cur_vec = np.where(upd, tgt, cur_vec)
+            self._last_hour_processed = h_t
+
+        self._cur_w = {cols[j]: float(cur_vec[j]) for j in range(len(cols)) if abs(cur_vec[j]) > 1e-12}
+        return dict(self._cur_w)
+
+    def export_state(self) -> Dict[str, Any]:
+        return {
+            "cur_w": dict(self._cur_w),
+            "last_hour_processed": self._last_hour_processed,
+        }
+
+    def import_state(self, state: Dict[str, Any]) -> None:
+        if not state:
+            return
+        if isinstance(state.get("cur_w"), dict):
+            self._cur_w = {str(k): float(v) for k, v in state["cur_w"].items()}
+        val = state.get("last_hour_processed")
+        self._last_hour_processed = int(val) if val is not None else None
+
+
+class DeltaNeutralCarryEngine:
+    """Cash-and-Carry (Spot Long + Perp Short) rotating on 8H funding boundaries."""
+
+    def __init__(
+        self,
+        *,
+        max_univ: int = 20,
+        max_pairs: int = 5,
+        enter_fr: float = 0.00015,
+        exit_fr: float = 0.00003,
+        min_prem: float = -0.0010,
+        gross_lev: float = 1.0,
+    ) -> None:
+        self.max_univ = int(max_univ)
+        self.max_pairs = max(1, int(max_pairs))
+        self.enter_fr = float(enter_fr)
+        self.exit_fr = float(exit_fr)
+        self.min_prem = float(min_prem)
+        self.gross_lev = float(gross_lev)
+        self._held: Set[str] = set()
+        self._last_hour_processed: Optional[int] = None
+
+    @property
+    def held_pairs(self) -> Set[str]:
+        return set(self._held)
+
+    def current_weights(self) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """Return ``(spot_weights, perp_weights)`` with ``spot > 0`` and ``perp < 0``."""
+        w_each = self.gross_lev / float(self.max_pairs)
+        spot_w = {p: w_each for p in self._held}
+        perp_w = {p: -w_each for p in self._held}
+        return spot_w, perp_w
+
+    def update(
+        self,
+        panel: Dict[str, Any],
+        *,
+        eligible_pairs: Optional[Sequence[str]] = None,
+    ) -> Tuple[Dict[str, float], Dict[str, float]]:
+        qvol: pd.DataFrame = panel["qvol"]
+        fr: pd.DataFrame = panel["fund_rate"]
+        prem: pd.DataFrame = panel["prem"]
+        idx: pd.DatetimeIndex = panel["index"]
+        if len(idx) < 721:
+            return self.current_weights()
+
+        cols = [p for p in (eligible_pairs if eligible_pairs is not None else list(fr.columns)) if p in fr.columns]
+        if not cols:
+            return self.current_weights()
+
+        qv30 = qvol[cols].rolling(720, min_periods=720).mean()
+        rk_liq = qv30.rank(axis=1, ascending=False, method="first")
+        elig = qv30.notna() & (rk_liq <= self.max_univ)
+        fr_24h = fr[cols].rolling(24, min_periods=16).mean()
+        pr_8h = prem[cols].rolling(8, min_periods=4).mean()
+
+        fr_v = fr_24h.to_numpy(dtype=np.float64)
+        pr_v = pr_8h.to_numpy(dtype=np.float64)
+        el_v = elig.to_numpy(dtype=bool)
+        utc_hours = _utc_hours_from_index(idx)
+        col_to_j = {c: j for j, c in enumerate(cols)}
+        n_t = len(idx)
+
+        if self._last_hour_processed is None:
+            start_t = 720
+        else:
+            start_t = int(np.searchsorted(utc_hours, self._last_hour_processed, side="right"))
+
+        for t in range(max(720, start_t), n_t):
+            h_t = int(utc_hours[t])
+            if h_t % 8 == 7:
+                # Exits first
+                for pair in list(self._held):
+                    j = col_to_j.get(pair)
+                    if j is None or (not np.isfinite(fr_v[t, j])) or fr_v[t, j] <= self.exit_fr:
+                        self._held.discard(pair)
+                # Entries sorted by highest 24h mean funding rate
+                if len(self._held) < self.max_pairs:
+                    cands: List[Tuple[float, str]] = []
+                    for j, pair in enumerate(cols):
+                        if pair in self._held or not el_v[t, j]:
+                            continue
+                        fr_val = fr_v[t, j]
+                        pr_val = pr_v[t, j]
+                        if (
+                            np.isfinite(fr_val)
+                            and fr_val >= self.enter_fr
+                            and (not np.isfinite(pr_val) or pr_val >= self.min_prem)
+                        ):
+                            cands.append((float(fr_val), pair))
+                    cands.sort(reverse=True)
+                    for _, pair in cands:
+                        if len(self._held) >= self.max_pairs:
+                            break
+                        self._held.add(pair)
+            self._last_hour_processed = h_t
+
+        return self.current_weights()
+
+    def export_state(self) -> Dict[str, Any]:
+        return {
+            "held": sorted(self._held),
+            "last_hour_processed": self._last_hour_processed,
+        }
+
+    def import_state(self, state: Dict[str, Any]) -> None:
+        if not state:
+            return
+        if isinstance(state.get("held"), list):
+            self._held = {str(p) for p in state["held"]}
+        val = state.get("last_hour_processed")
+        self._last_hour_processed = int(val) if val is not None else None
+
+
+class EwmaVolTargetController:
+    """Strictly causal 20d-halflife EWMA portfolio volatility targeting with hard gross leverage cap."""
+
+    def __init__(
+        self,
+        *,
+        target_vol: float = 0.35,
+        halflife_days: float = 20.0,
+        min_scale: float = 0.45,
+        max_scale: float = 1.35,
+        max_gross_lev: float = 3.0,
+        min_periods: int = 72,
+        max_history: int = 2000,
+    ) -> None:
+        self.target_vol = float(target_vol)
+        self.halflife_hours = max(24.0, float(halflife_days) * 24.0)
+        self.min_scale = float(min_scale)
+        self.max_scale = float(max_scale)
+        self.max_gross_lev = float(max_gross_lev)
+        self.min_periods = int(min_periods)
+        self._history: Deque[Tuple[int, float]] = deque(maxlen=max_history)
+        self._last_scale: float = 1.0
+        self._last_est_ann_vol: Optional[float] = None
+
+    def record_hourly_equity(self, now_s: float, equity_usd: float) -> bool:
+        """Record one equity observation per UTC hour. Returns True if newly recorded or updated."""
+        if not np.isfinite(equity_usd) or equity_usd <= 0.0:
+            return False
+        hour_ts = (int(now_s) // 3600) * 3600
+        if self._history and self._history[-1][0] == hour_ts:
+            # Update current hour equity snapshot only when it changes materially
+            return False
+        if self._history and hour_ts < self._history[-1][0]:
+            return False
+        self._history.append((hour_ts, float(equity_usd)))
+        return True
+
+    def estimate_annualized_vol(self) -> Optional[float]:
+        """Compute strictly lagged EWMA annualized vol from completed prior hourly returns."""
+        if len(self._history) < self.min_periods + 1:
+            return None
+        eq_vals = np.array([e for _, e in self._history], dtype=np.float64)
+        # Strictly exclude the most recent uncompleted return step by using eq[:-1] -> returns length >= min_periods
+        rets = np.diff(eq_vals) / np.maximum(eq_vals[:-1], 1e-9)
+        if len(rets) < self.min_periods:
+            return None
+        # Exact pandas-equivalent EWMA of squared returns with halflife = hl_hours
+        ret_sq = pd.Series(rets ** 2, dtype=np.float64)
+        ewma_var = ret_sq.ewm(halflife=self.halflife_hours, min_periods=self.min_periods).mean().iloc[-1]
+        if not np.isfinite(ewma_var):
+            return None
+        ann_vol = float(np.sqrt(max(ewma_var, 1e-10) * 8760.0))
+        self._last_est_ann_vol = ann_vol
+        return ann_vol
+
+    def compute_scale(self, raw_gross_lev: float) -> float:
+        """Return causal multiplier clamped to ``[min_scale, max_scale]`` AND ``max_gross_lev / raw_gross_lev``."""
+        if self.target_vol > 0.0:
+            est_vol = self.estimate_annualized_vol()
+            if est_vol is not None:
+                raw_scale = float(np.clip(self.target_vol / est_vol, self.min_scale, self.max_scale))
+            else:
+                raw_scale = 1.0
+        else:
+            raw_scale = 1.0
+
+        if raw_gross_lev > 1e-9 and self.max_gross_lev > 0.0:
+            lev_cap_mult = min(1.0, self.max_gross_lev / raw_gross_lev)
+            scale = min(raw_scale, lev_cap_mult)
+        else:
+            scale = raw_scale
+
+        self._last_scale = float(scale)
+        return float(scale)
+
+    @property
+    def last_scale(self) -> float:
+        return self._last_scale
+
+    @property
+    def last_est_ann_vol(self) -> Optional[float]:
+        return self._last_est_ann_vol
+
+    def export_state(self) -> Dict[str, Any]:
+        return {
+            "history": [[int(t), float(e)] for t, e in self._history],
+            "last_scale": float(self._last_scale),
+            "last_est_ann_vol": self._last_est_ann_vol,
+        }
+
+    def import_state(self, state: Dict[str, Any]) -> None:
+        if not state:
+            return
+        hist = state.get("history") or []
+        self._history.clear()
+        for row in hist:
+            if isinstance(row, (list, tuple)) and len(row) == 2:
+                try:
+                    t_i, e_f = int(row[0]), float(row[1])
+                    if e_f > 0.0 and np.isfinite(e_f):
+                        self._history.append((t_i, e_f))
+                except (TypeError, ValueError):
+                    continue
+        if state.get("last_scale") is not None:
+            self._last_scale = float(state["last_scale"])
+        if state.get("last_est_ann_vol") is not None:
+            self._last_est_ann_vol = float(state["last_est_ann_vol"])

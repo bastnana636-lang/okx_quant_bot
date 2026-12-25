@@ -124,3 +124,5 @@ idio_full_guards: true
 idio_max_rvol_1h: 2.2
 core_yield_to_swing: true
 non_emerg_maker_exit_timeout_s: 12
+chop_mr_margin_ratio: 0.08
+chop_mr_allow_short: true

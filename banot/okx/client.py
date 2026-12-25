@@ -23,6 +23,7 @@ from banot.okx.order_tracker import OrderTracker, make_client_order_id
 from banot.okx.rate_limiter import AsyncRateLimiter
 from banot.okx.ws import OKXWebSocketStream, resolve_http_proxy
 from banot.types import (
+    BookTicker,
     ExchangePosition,
     OrderState,
     OrderType,
@@ -164,6 +165,10 @@ class OKXPerpClient:
                 f"GET {C.EP_BILLS}": (5, 1.0),
                 f"GET {C.EP_CANDLES}": (30, 2.0),
                 f"GET {C.EP_TICKERS}": (18, 2.0),
+                f"GET {C.EP_INDEX_TICKERS}": (18, 2.0),
+                f"GET {C.EP_MARK_PRICE}": (18, 2.0),
+                f"GET {C.EP_FUNDING_RATE}": (18, 2.0),
+                f"GET {C.EP_FUNDING_RATE_HISTORY}": (18, 2.0),
                 f"GET {C.EP_INSTRUMENTS}": (18, 2.0),
                 f"POST {C.EP_PLACE_ALGO}": (16, 2.0),
                 f"POST {C.EP_CANCEL_ALGOS}": (16, 2.0),
@@ -183,9 +188,13 @@ class OKXPerpClient:
 
         # Cached exchange state
         self.trading_rules: Dict[str, TradingRule] = {}
+        self.spot_trading_rules: Dict[str, TradingRule] = {}
         self._contract_sizes: Dict[str, Decimal] = {}
         self._account_balances: Dict[str, Decimal] = {}
         self._account_available_balances: Dict[str, Decimal] = {}
+        self._total_eq_usd: Decimal = s_decimal_0
+        self._account_level: Optional[int] = None
+        self._spot_order_ids: set[str] = set()
         self.account_positions: Dict[str, ExchangePosition] = {}
         self._leverage_by_pair: Dict[str, int] = {}
         self._last_fills_ts_ms: Optional[int] = None
@@ -232,6 +241,38 @@ class OKXPerpClient:
 
     def get_all_balances(self) -> Dict[str, Decimal]:
         return dict(self._account_balances)
+
+    def get_total_equity_usd(self) -> Decimal:
+        """Total USD-equivalent unified account equity reported by OKX (falls back to USDT balance)."""
+        if self._total_eq_usd > s_decimal_0:
+            return self._total_eq_usd
+        return self.get_balance("USDT")
+
+    def get_spot_trading_rule(self, trading_pair: str) -> TradingRule:
+        rule = self.spot_trading_rules.get(trading_pair)
+        if rule is None:
+            raise KeyError(f"Spot trading rule unavailable for {trading_pair}")
+        return rule
+
+    def quantize_spot_price(self, trading_pair: str, price: Decimal) -> Decimal:
+        rule = self.spot_trading_rules.get(trading_pair)
+        if rule is None or rule.min_price_increment <= s_decimal_0:
+            return Decimal(str(price))
+        step = rule.min_price_increment
+        return (Decimal(str(price)) / step).to_integral_value(rounding=ROUND_DOWN) * step
+
+    def quantize_spot_amount(self, trading_pair: str, amount: Decimal) -> Decimal:
+        rule = self.spot_trading_rules.get(trading_pair)
+        amt = Decimal(str(amount))
+        if amt <= s_decimal_0:
+            return s_decimal_0
+        if rule is None or rule.min_base_amount_increment <= s_decimal_0:
+            return amt
+        step = rule.min_base_amount_increment
+        quantized = (amt / step).to_integral_value(rounding=ROUND_DOWN) * step
+        if quantized < rule.min_order_size:
+            return s_decimal_0
+        return quantized
 
     def get_leverage(self, trading_pair: str) -> int:
         return self._leverage_by_pair.get(trading_pair, 1)
@@ -492,14 +533,58 @@ class OKXPerpClient:
         self._ready_flags["trading_rules"] = bool(rules)
         return rules
 
-    async def fetch_balances(self) -> Dict[str, Decimal]:
+    async def load_spot_trading_rules(self) -> Dict[str, TradingRule]:
+        resp = await self.rest_request("GET", C.EP_INSTRUMENTS, params={"instType": "SPOT"})
+        rules: Dict[str, TradingRule] = {}
+        for item in resp.get("data") or []:
+            if item.get("instType") != "SPOT" or item.get("state") != "live":
+                continue
+            if item.get("quoteCcy") != "USDT":
+                continue
+            try:
+                pair = str(item["instId"])
+                min_sz = Decimal(str(item["minSz"]))
+                lot_sz = Decimal(str(item["lotSz"]))
+                tick_sz = Decimal(str(item["tickSz"]))
+                rules[pair] = TradingRule(
+                    trading_pair=pair,
+                    inst_id=pair,
+                    contract_size=Decimal("1"),
+                    min_order_size=min_sz,
+                    min_price_increment=tick_sz,
+                    min_base_amount_increment=lot_sz,
+                )
+            except Exception:
+                logger.exception("Error parsing OKX SPOT instrument rule: %s", item)
+        self.spot_trading_rules = rules
+        return rules
+
+    async def get_account_level(self) -> Optional[int]:
+        """Fetch OKX Unified Account level (1=Simple, 2=SingleCcy, 3=MultiCcy, 4=Portfolio)."""
+        resp = await self.rest_request("GET", C.EP_ACCOUNT_CONFIG, auth_required=True)
+        rows = resp.get("data") or []
+        if rows and rows[0].get("acctLv") is not None:
+            try:
+                lv = int(str(rows[0]["acctLv"]))
+                self._account_level = lv
+                return lv
+            except ValueError:
+                return None
+        return None
+
+    async def fetch_balances(self, *, include_all_ccys: bool = False) -> Dict[str, Decimal]:
+        params = None if include_all_ccys else {"ccy": "USDT,USDC"}
         resp = await self.rest_request(
             "GET",
             C.EP_ACCOUNT_BALANCE,
-            params={"ccy": "USDT,USDC"},
+            params=params,
             auth_required=True,
         )
         data = resp.get("data") or []
+        if data:
+            total_eq_raw = _safe_decimal(data[0].get("totalEq"), s_decimal_0)
+            if total_eq_raw > s_decimal_0:
+                self._total_eq_usd = total_eq_raw
         details = data[0].get("details", []) if data else []
         self._account_balances.clear()
         self._account_available_balances.clear()
@@ -507,6 +592,77 @@ class OKXPerpClient:
             self._update_balance_from_detail(detail)
         self._ready_flags["balances"] = True
         return dict(self._account_balances)
+
+    async def fetch_spot_tickers(self) -> Dict[str, BookTicker]:
+        """Fetch all live OKX SPOT USDT tickers."""
+        resp = await self.rest_request("GET", C.EP_TICKERS, params={"instType": "SPOT"})
+        now = time.time()
+        out: Dict[str, BookTicker] = {}
+        for row in resp.get("data") or []:
+            inst_id = str(row.get("instId") or "")
+            if not inst_id.endswith("-USDT"):
+                continue
+            bid = _safe_decimal(row.get("bidPx"))
+            ask = _safe_decimal(row.get("askPx"))
+            last = _safe_decimal(row.get("last"))
+            out[inst_id] = BookTicker(
+                trading_pair=inst_id,
+                best_bid=bid if bid > s_decimal_0 else last,
+                best_ask=ask if ask > s_decimal_0 else last,
+                best_bid_size=_safe_decimal(row.get("bidSz")),
+                best_ask_size=_safe_decimal(row.get("askSz")),
+                last_price=last if last > s_decimal_0 else None,
+                updated_at=now,
+            )
+        return out
+
+    async def fetch_swap_tickers_all(self) -> Dict[str, BookTicker]:
+        """Fetch all live OKX linear SWAP USDT tickers."""
+        resp = await self.rest_request("GET", C.EP_TICKERS, params={"instType": "SWAP"})
+        now = time.time()
+        out: Dict[str, BookTicker] = {}
+        for row in resp.get("data") or []:
+            inst_id = str(row.get("instId") or "")
+            if not inst_id.endswith("-USDT-SWAP"):
+                continue
+            pair = inst_id_to_pair(inst_id)
+            bid = _safe_decimal(row.get("bidPx"))
+            ask = _safe_decimal(row.get("askPx"))
+            last = _safe_decimal(row.get("last"))
+            out[pair] = BookTicker(
+                trading_pair=pair,
+                best_bid=bid if bid > s_decimal_0 else last,
+                best_ask=ask if ask > s_decimal_0 else last,
+                best_bid_size=_safe_decimal(row.get("bidSz")),
+                best_ask_size=_safe_decimal(row.get("askSz")),
+                last_price=last if last > s_decimal_0 else None,
+                updated_at=now,
+            )
+        return out
+
+    async def fetch_mark_and_index_premiums(self) -> Dict[str, float]:
+        """Compute live perp mark-to-index basis premium ``(mark - index) / index`` across USDT SWAPs."""
+        mark_resp, idx_resp = await asyncio.gather(
+            self.rest_request("GET", C.EP_MARK_PRICE, params={"instType": "SWAP"}),
+            self.rest_request("GET", C.EP_INDEX_TICKERS, params={"quoteCcy": "USDT"}),
+        )
+        marks: Dict[str, float] = {}
+        for row in mark_resp.get("data") or []:
+            inst_id = str(row.get("instId") or "")
+            if not inst_id.endswith("-USDT-SWAP"):
+                continue
+            mp = _safe_decimal(row.get("markPx"), s_decimal_0)
+            if mp > s_decimal_0:
+                marks[inst_id_to_pair(inst_id)] = float(mp)
+        out: Dict[str, float] = {}
+        for row in idx_resp.get("data") or []:
+            pair = str(row.get("instId") or "")
+            ip = _safe_decimal(row.get("idxPx"), s_decimal_0)
+            mp_f = marks.get(pair)
+            if mp_f is not None and ip > s_decimal_0:
+                ip_f = float(ip)
+                out[pair] = (mp_f - ip_f) / ip_f
+        return out
 
     def _update_balance_from_detail(self, detail: Dict[str, Any]) -> None:
         ccy = detail.get("ccy")
@@ -731,6 +887,108 @@ class OKXPerpClient:
                 self.order_tracker.update_state(cid, OrderState.FAILED, error=str(exc))
             raise
 
+    async def place_spot_order(
+        self,
+        *,
+        trading_pair: str,
+        side: TradeType,
+        order_type: OrderType,
+        amount: Decimal,
+        price: Optional[Decimal] = None,
+        td_mode: str = "cash",
+        client_order_id: Optional[str] = None,
+    ) -> TrackedOrder:
+        """Place an OKX v5 SPOT order (no ``-SWAP`` suffix, ``tgtCcy='base_ccy'`` on MARKET)."""
+        cid = client_order_id or make_client_order_id()
+        q_amount = self.quantize_spot_amount(trading_pair, amount)
+        if q_amount <= s_decimal_0:
+            raise ValueError(f"Spot order amount {amount} below minimum for {trading_pair}")
+
+        q_price = s_decimal_0
+        if order_type.is_limit_type():
+            if price is None or price <= s_decimal_0:
+                raise ValueError(f"Spot limit order requires positive price for {trading_pair}")
+            q_price = self.quantize_spot_price(trading_pair, price)
+
+        now = time.time()
+        tracked = TrackedOrder(
+            client_order_id=cid,
+            trading_pair=trading_pair,
+            trade_type=side,
+            order_type=order_type,
+            amount=q_amount,
+            price=q_price,
+            position_action=PositionAction.OPEN if side == TradeType.BUY else PositionAction.CLOSE,
+            leverage=1,
+            state=OrderState.PENDING_CREATE,
+            created_at=now,
+            updated_at=now,
+        )
+        self._spot_order_ids.add(cid)
+        self.order_tracker.start_tracking(tracked)
+
+        payload: Dict[str, Any] = {
+            "clOrdId": cid,
+            "tdMode": td_mode,
+            "ordType": C.ORDER_TYPE_MAP[order_type],
+            "instId": trading_pair,  # SPOT instId has NO -SWAP suffix
+            "side": "buy" if side == TradeType.BUY else "sell",
+            "sz": str(q_amount.normalize()),
+        }
+        if order_type == OrderType.MARKET:
+            # Critical OKX v5 rule: force base_ccy so BUY market sz is always base asset qty
+            payload["tgtCcy"] = "base_ccy"
+        elif order_type.is_limit_type():
+            payload["px"] = str(q_price)
+
+        try:
+            resp = await self.rest_request("POST", C.EP_PLACE_ORDER, data=payload, auth_required=True)
+            rows = resp.get("data") or []
+            if not rows or rows[0].get("sCode") != C.RET_CODE_OK:
+                err_msg = rows[0].get("sMsg") if rows else resp.get("msg", "unknown spot order error")
+                self.order_tracker.update_state(cid, OrderState.FAILED, error=str(err_msg))
+                raise OKXRequestError(
+                    f"Error submitting spot order {cid} ({trading_pair}): {err_msg}",
+                    code=str(rows[0].get("sCode")) if rows else resp.get("code"),
+                )
+            ex_ord_id = str(rows[0]["ordId"])
+            self.order_tracker.update_state(cid, OrderState.OPEN, exchange_order_id=ex_ord_id)
+            return tracked
+        except OKXAmbiguousError as exc:
+            logger.warning("Spot order %s (%s) outcome unknown (%s); querying OKX by clOrdId", cid, trading_pair, exc)
+            return await self._resolve_ambiguous_order(tracked, exc)
+        except Exception as exc:
+            if not tracked.is_done:
+                self.order_tracker.update_state(cid, OrderState.FAILED, error=str(exc))
+            raise
+
+    async def cancel_spot_order(self, trading_pair: str, client_order_id: str) -> bool:
+        """Cancel an OKX v5 SPOT order (using SPOT instId without ``-SWAP``)."""
+        tracked = self.order_tracker.get(client_order_id)
+        data: Dict[str, Any] = {"instId": trading_pair, "clOrdId": client_order_id}
+        if tracked and tracked.exchange_order_id:
+            data["ordId"] = tracked.exchange_order_id
+        if tracked and not tracked.is_done:
+            self.order_tracker.update_state(client_order_id, OrderState.PENDING_CANCEL)
+        try:
+            resp = await self.rest_request("POST", C.EP_CANCEL_ORDER, data=data, auth_required=True)
+        except OKXAmbiguousError:
+            await asyncio.sleep(self.ambiguous_retry_delay_s)
+            resp = await self.rest_request("POST", C.EP_CANCEL_ORDER, data=data, auth_required=True)
+        rows = resp.get("data") or []
+        if not rows:
+            raise IOError(f"Empty spot cancel response for {client_order_id}: {resp}")
+        s_code = str(rows[0].get("sCode", ""))
+        if s_code in (C.RET_CODE_OK, C.RET_CODE_ORDER_NOT_EXISTS, C.RET_CODE_ORDER_ALREADY_CANCELED):
+            if s_code == C.RET_CODE_ORDER_ALREADY_CANCELED:
+                self.order_tracker.update_state(client_order_id, OrderState.CANCELED)
+            elif s_code == C.RET_CODE_ORDER_NOT_EXISTS and tracked and not tracked.is_done:
+                await self.refresh_order_status(tracked)
+            else:
+                self.order_tracker.update_state(client_order_id, OrderState.CANCELED)
+            return True
+        raise IOError(f"Error cancelling spot order {client_order_id}: {rows[0]}")
+
     async def _resolve_ambiguous_order(self, tracked: TrackedOrder, cause: Exception) -> TrackedOrder:
         """Resolve an order whose submission outcome is unknown by querying it via clOrdId.
 
@@ -739,7 +997,9 @@ class OKXPerpClient:
         OKX positively confirms that the order does not exist.
         """
         cid = tracked.client_order_id
-        params = {"instId": pair_to_inst_id(tracked.trading_pair), "clOrdId": cid}
+        is_spot = cid in self._spot_order_ids
+        inst_id = tracked.trading_pair if is_spot else pair_to_inst_id(tracked.trading_pair)
+        params = {"instId": inst_id, "clOrdId": cid}
         for attempt in range(AMBIGUOUS_QUERY_ATTEMPTS):
             await asyncio.sleep(self.ambiguous_retry_delay_s * (attempt + 1))
             try:
@@ -840,8 +1100,10 @@ class OKXPerpClient:
         *,
         _try_sync_fills: bool = True,
     ) -> Optional[TrackedOrder]:
+        is_spot = order.client_order_id in self._spot_order_ids
+        inst_id = order.trading_pair if is_spot else pair_to_inst_id(order.trading_pair)
         params: Dict[str, Any] = {
-            "instId": pair_to_inst_id(order.trading_pair),
+            "instId": inst_id,
             "clOrdId": order.client_order_id,
         }
         if order.exchange_order_id:
@@ -861,7 +1123,7 @@ class OKXPerpClient:
             msg = rows[0]
             acc_raw = _safe_decimal(msg.get("accFillSz"), s_decimal_0)
             if _try_sync_fills and acc_raw > s_decimal_0:
-                acc_base = abs(self.format_size_to_amount(order.trading_pair, acc_raw))
+                acc_base = abs(acc_raw if is_spot else self.format_size_to_amount(order.trading_pair, acc_raw))
                 if acc_base > order.executed_amount_base:
                     try:
                         await self.sync_recent_fills()
@@ -1033,10 +1295,11 @@ class OKXPerpClient:
         u_time_s = int(msg.get("uTime", 0) or 0) / 1000.0
 
         # If this message carries an incremental fill (fillSz > 0 and tradeId present), apply fill first
+        is_spot = cid in self._spot_order_ids
         fill_sz_raw = msg.get("fillSz")
         trade_id = str(msg.get("tradeId") or "")
         if fill_sz_raw and trade_id and Decimal(str(fill_sz_raw)) > s_decimal_0:
-            fill_base = abs(self.format_size_to_amount(tracked.trading_pair, Decimal(str(fill_sz_raw))))
+            fill_base = abs(Decimal(str(fill_sz_raw)) if is_spot else self.format_size_to_amount(tracked.trading_pair, Decimal(str(fill_sz_raw))))
             fill_px = Decimal(str(msg.get("fillPx") or msg.get("avgPx") or "0"))
             fee_raw = msg.get("fillFee") or "0"
             fee_quote = -Decimal(str(fee_raw))
@@ -1060,7 +1323,8 @@ class OKXPerpClient:
             self.order_tracker.apply_fill(fill)
         elif msg.get("accFillSz") and Decimal(str(msg["accFillSz"])) > s_decimal_0:
             # REST order query returns cumulative accFillSz without individual tradeId.
-            acc_base = abs(self.format_size_to_amount(tracked.trading_pair, Decimal(str(msg["accFillSz"]))))
+            acc_raw = Decimal(str(msg["accFillSz"]))
+            acc_base = abs(acc_raw if is_spot else self.format_size_to_amount(tracked.trading_pair, acc_raw))
             if acc_base > tracked.executed_amount_base:
                 delta_base = acc_base - tracked.executed_amount_base
                 avg_px = Decimal(str(msg.get("avgPx") or tracked.price or "0"))
@@ -1098,7 +1362,8 @@ class OKXPerpClient:
         fill_sz_raw = msg.get("fillSz")
         if not trade_id or not fill_sz_raw:
             return False
-        fill_base = abs(self.format_size_to_amount(tracked.trading_pair, Decimal(str(fill_sz_raw))))
+        is_spot = cid in self._spot_order_ids
+        fill_base = abs(Decimal(str(fill_sz_raw)) if is_spot else self.format_size_to_amount(tracked.trading_pair, Decimal(str(fill_sz_raw))))
         fill_px = Decimal(str(msg.get("fillPx") or "0"))
         fee_quote = -Decimal(str(msg.get("fee") or "0"))
         fill = TradeFillEvent(

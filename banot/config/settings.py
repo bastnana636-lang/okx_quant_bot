@@ -47,6 +47,71 @@ class PairConfig(MeanReversionSettings):
         return parse_enum(PositionMode, value, "position_mode")
 
 
+DEFAULT_V31_WIDE_UNIVERSE: List[str] = [
+    "BTC-USDT", "ETH-USDT", "SOL-USDT", "DOGE-USDT", "XRP-USDT",
+    "ADA-USDT", "SUI-USDT", "LINK-USDT", "LTC-USDT", "AVAX-USDT", "ZEC-USDT",
+    "AAVE-USDT", "ALGO-USDT", "APT-USDT", "ARB-USDT", "ATOM-USDT",
+    "BCH-USDT", "BNB-USDT", "COMP-USDT", "CRV-USDT", "DOT-USDT",
+    "DYDX-USDT", "ETC-USDT", "FIL-USDT", "GALA-USDT", "ICP-USDT",
+    "INJ-USDT", "LDO-USDT", "MANA-USDT", "NEAR-USDT", "OP-USDT",
+    "SAND-USDT", "TRX-USDT", "UNI-USDT", "VET-USDT",
+]
+
+
+class PortfolioV31Config(BaseModel):
+    """V3.1_VT35_Fixed unified portfolio overlay & virtual sub-book configuration."""
+
+    model_config = ConfigDict(extra="forbid", validate_default=True, allow_inf_nan=False)
+
+    enabled: bool = False
+    version: str = "V3.1_VT35_Fixed"
+    virtual_books: bool = True
+    core_weight: float = Field(default=1.00, ge=0.0, le=2.0)
+    xsec_4tr_weight: float = Field(default=0.30, ge=0.0, le=2.0)
+    carry_weight: float = Field(default=0.30, ge=0.0, le=2.0)
+    tsmom_lo_weight: float = Field(default=0.20, ge=0.0, le=2.0)
+    target_vol: float = Field(default=0.35, ge=0.0, le=2.0)
+    vol_halflife_days: float = Field(default=20.0, ge=1.0, le=180.0)
+    min_vol_scale: float = Field(default=0.45, gt=0.0, le=1.0)
+    max_vol_scale: float = Field(default=1.35, ge=1.0, le=3.0)
+    max_gross_lev: float = Field(default=3.0, gt=0.0, le=10.0)
+    wide_universe: List[str] = Field(default_factory=lambda: list(DEFAULT_V31_WIDE_UNIVERSE))
+    xsec_max_univ: int = Field(default=28, ge=4, le=100)
+    xsec_top_k: int = Field(default=5, ge=1, le=20)
+    xsec_buffer_mult: float = Field(default=1.5, ge=1.0, le=4.0)
+    xsec_rebal_hours: int = Field(default=24, ge=4, le=168)
+    xsec_tranche_phases: List[int] = Field(default_factory=lambda: [0, 6, 12, 18])
+    tsmom_target_vol: float = Field(default=0.22, ge=0.01, le=2.0)
+    tsmom_max_gross_lev: float = Field(default=1.5, gt=0.0, le=5.0)
+    tsmom_rebal_hours: int = Field(default=4, ge=1, le=24)
+    tsmom_deadband: float = Field(default=0.20, ge=0.0, le=1.0)
+    carry_enabled: bool = True
+    carry_max_univ: int = Field(default=20, ge=2, le=100)
+    carry_max_pairs: int = Field(default=5, ge=1, le=20)
+    carry_enter_fr: float = Field(default=0.00015, ge=0.0, le=0.01)
+    carry_exit_fr: float = Field(default=0.00003, ge=-0.01, le=0.01)
+    carry_min_prem: float = Field(default=-0.0010, ge=-0.05, le=0.05)
+    overlay_leverage: int = Field(default=3, ge=1, le=10)
+    min_rebal_notional_usd: float = Field(default=15.0, ge=1.0)
+    maker_timeout_s: int = Field(default=12, ge=0, le=60)
+    catastrophe_stop_pct: float = Field(default=0.20, gt=0.02, lt=0.75)
+
+    @field_validator("wide_universe")
+    @classmethod
+    def _validate_wide_universe(cls, value: List[str]) -> List[str]:
+        out = list(dict.fromkeys(str(p).strip().upper() for p in value if str(p).strip()))
+        if not out:
+            raise ValueError("wide_universe cannot be empty")
+        return out
+
+    @field_validator("xsec_tranche_phases")
+    @classmethod
+    def _validate_phases(cls, value: List[int]) -> List[int]:
+        if not value:
+            raise ValueError("xsec_tranche_phases cannot be empty")
+        return [int(p) for p in value]
+
+
 class BotConfig(BaseModel):
     """Top-level multi-pair bot config loaded from conf/scripts/conf_okx_multi.yml."""
 
@@ -58,6 +123,7 @@ class BotConfig(BaseModel):
     max_controller_drawdown_quote: Optional[float] = None
     disaster_stop_multiplier: float = Field(default=1.5, ge=0.0, le=5.0)
     disaster_stop_fallback_pct: float = Field(default=0.15, gt=0.0, lt=0.8)
+    portfolio_v31: Optional[PortfolioV31Config] = None
     pairs: List[PairConfig] = Field(default_factory=list)
     config_file_name: str = "conf_okx_multi.yml"
 
@@ -68,6 +134,13 @@ class BotConfig(BaseModel):
     @property
     def trading_pairs(self) -> List[str]:
         return [p.trading_pair for p in self.pairs]
+
+    @property
+    def all_swap_pairs(self) -> List[str]:
+        base = list(self.trading_pairs)
+        if self.portfolio_v31 is not None and self.portfolio_v31.enabled:
+            return list(dict.fromkeys(base + list(self.portfolio_v31.wide_universe)))
+        return base
 
 
 def resolve_bot_config_path(config_name: str, conf_dir: Optional[Path] = None) -> Path:
@@ -112,6 +185,9 @@ def load_bot_config(config_name: str = "conf_okx_multi.yml", conf_dir: Optional[
     if len({p.trading_pair for p in pairs}) != len(pairs):
         raise ValueError("Only one controller per trading pair is supported")
 
+    raw_v31 = raw.get("portfolio_v31")
+    portfolio_v31 = PortfolioV31Config(**raw_v31) if isinstance(raw_v31, dict) else None
+
     return BotConfig(
         script_file_name=str(raw.get("script_file_name", "v2_with_controllers.py")),
         controllers_config=list(controllers_list),
@@ -119,6 +195,7 @@ def load_bot_config(config_name: str = "conf_okx_multi.yml", conf_dir: Optional[
         max_controller_drawdown_quote=raw.get("max_controller_drawdown_quote"),
         disaster_stop_multiplier=float(raw.get("disaster_stop_multiplier", 1.5)),
         disaster_stop_fallback_pct=float(raw.get("disaster_stop_fallback_pct", 0.15)),
+        portfolio_v31=portfolio_v31,
         pairs=pairs,
         config_file_name=script_path.name,
     )

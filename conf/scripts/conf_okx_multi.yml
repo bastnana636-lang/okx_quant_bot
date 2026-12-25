@@ -11,3 +11,71 @@ controllers_config:
   - conf_okx_pmm_ltc.yml
   - conf_okx_pmm_avax.yml
   - conf_okx_pmm_zec.yml
+portfolio_v31:
+  enabled: true
+  version: "V3.1_VT35_Fixed"
+  virtual_books: true
+  core_weight: 1.00
+  xsec_4tr_weight: 0.30
+  carry_weight: 0.30
+  tsmom_lo_weight: 0.20
+  target_vol: 0.35
+  vol_halflife_days: 20.0
+  min_vol_scale: 0.45
+  max_vol_scale: 1.35
+  max_gross_lev: 3.0
+  xsec_max_univ: 28
+  xsec_top_k: 5
+  xsec_buffer_mult: 1.5
+  xsec_rebal_hours: 24
+  xsec_tranche_phases: [0, 6, 12, 18]
+  tsmom_target_vol: 0.22
+  tsmom_max_gross_lev: 1.5
+  tsmom_rebal_hours: 4
+  tsmom_deadband: 0.20
+  carry_enabled: true
+  carry_max_univ: 20
+  carry_max_pairs: 5
+  carry_enter_fr: 0.00015
+  carry_exit_fr: 0.00003
+  carry_min_prem: -0.0010
+  overlay_leverage: 3
+  min_rebal_notional_usd: 15.0
+  maker_timeout_s: 12
+  catastrophe_stop_pct: 0.20
+  wide_universe:
+    - BTC-USDT
+    - ETH-USDT
+    - SOL-USDT
+    - DOGE-USDT
+    - XRP-USDT
+    - ADA-USDT
+    - SUI-USDT
+    - LINK-USDT
+    - LTC-USDT
+    - AVAX-USDT
+    - ZEC-USDT
+    - AAVE-USDT
+    - ALGO-USDT
+    - APT-USDT
+    - ARB-USDT
+    - ATOM-USDT
+    - BCH-USDT
+    - BNB-USDT
+    - COMP-USDT
+    - CRV-USDT
+    - DOT-USDT
+    - DYDX-USDT
+    - ETC-USDT
+    - FIL-USDT
+    - GALA-USDT
+    - ICP-USDT
+    - INJ-USDT
+    - LDO-USDT
+    - MANA-USDT
+    - NEAR-USDT
+    - OP-USDT
+    - SAND-USDT
+    - TRX-USDT
+    - UNI-USDT
+    - VET-USDT

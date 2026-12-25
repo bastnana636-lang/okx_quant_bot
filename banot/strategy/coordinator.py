@@ -166,10 +166,12 @@ class StrategyCoordinator:
         okx_client: OKXPerpClient,
         market_data: MarketDataStore,
         position_manager: OKXPositionManager,
+        virtual_pm: Optional[Any] = None,
     ):
         self.okx = okx_client
         self.market_data = market_data
         self.pm = position_manager
+        self.virtual_pm = virtual_pm
         self.controllers: Dict[str, PairController] = {cfg.trading_pair: PairController(cfg) for cfg in pair_configs}
         self._by_id: Dict[str, PairController] = {cfg.id: self.controllers[cfg.trading_pair] for cfg in pair_configs}
         self._last_equity_refresh_ts: float = 0.0
@@ -431,19 +433,29 @@ class StrategyCoordinator:
             int(c.processed_data.get("regime_dir", 0) or 0) != 0
             for c in self.controllers.values()
         )
-        self._has_macro_swing_open = any(
-            p.spec.mode in ("SWING", "HV_BREAKOUT")
-            for p in self.pm.active_positions.values()
-        )
+        if self.virtual_pm is not None:
+            self._has_macro_swing_open = any(
+                vp.spec.mode in ("SWING", "HV_BREAKOUT")
+                for vp in self.virtual_pm.active_positions
+            )
+        else:
+            self._has_macro_swing_open = any(
+                p.spec.mode in ("SWING", "HV_BREAKOUT")
+                for p in self.pm.active_positions.values()
+            )
 
         # Phase B1: evaluate stops & kill switches first across all pairs so freed slots are available immediately
         stopped_pairs = set()
         for ctrl in self.controllers.values():
             if ctrl.halted or ctrl.config.manual_kill_switch:
                 stopped_pairs.add(ctrl.config.trading_pair)
-                active = self.pm.get_active(ctrl.config.trading_pair)
-                if active is not None and ctrl.config.manual_kill_switch:
-                    await self.pm.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
+                if self.virtual_pm is not None and ctrl.config.manual_kill_switch:
+                    for vp in list(self.virtual_pm.get_active_for_pair(ctrl.config.trading_pair)):
+                        self.virtual_pm.stop_position(ctrl.config.trading_pair, vp.book_key, close_type=CloseType.EARLY_STOP, now=now)
+                else:
+                    active = self.pm.get_active(ctrl.config.trading_pair)
+                    if active is not None and ctrl.config.manual_kill_switch:
+                        await self.pm.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
                 continue
             if await self._evaluate_stops(ctrl, now):
                 stopped_pairs.add(ctrl.config.trading_pair)
@@ -572,11 +584,15 @@ class StrategyCoordinator:
                 elif cfg.trading_pair in self.market_data.xsec_scores and self.market_data.xsec_scores[cfg.trading_pair][0] < float(snap.candle_timestamp):
                     self.market_data.xsec_scores.pop(cfg.trading_pair, None)
 
-                # Feed live 1h and 4h ATR into OKXPositionManager for Chandelier trailing
+                # Feed live 1h and 4h ATR into position managers for Chandelier trailing
                 if snap.atr1h > s_decimal_0:
                     self.pm.live_atr1h[cfg.trading_pair] = snap.atr1h
+                    if self.virtual_pm is not None:
+                        self.virtual_pm.live_atr1h[cfg.trading_pair] = snap.atr1h
                 if snap.atr4h > s_decimal_0:
                     self.pm.live_atr4h[cfg.trading_pair] = snap.atr4h
+                    if self.virtual_pm is not None:
+                        self.virtual_pm.live_atr4h[cfg.trading_pair] = snap.atr4h
 
                 ctrl.processed_data.update(
                     {
@@ -610,6 +626,8 @@ class StrategyCoordinator:
                         ctrl.core_snapshot = core_snap
                         if core_snap.atr4h > s_decimal_0:
                             self.pm.live_atr4h[cfg.trading_pair] = core_snap.atr4h
+                            if self.virtual_pm is not None:
+                                self.virtual_pm.live_atr4h[cfg.trading_pair] = core_snap.atr4h
                         ctrl.processed_data.update(
                             {
                                 "core_trend_signal": core_snap.signal,
@@ -819,6 +837,53 @@ class StrategyCoordinator:
 
     async def _evaluate_stops(self, ctrl: PairController, now: float) -> bool:
         cfg = ctrl.config
+        if self.virtual_pm is not None:
+            stopped_any = False
+            regime_dir = ctrl.processed_data.get("regime_dir", 0)
+            for vp in list(self.virtual_pm.get_active_for_pair(cfg.trading_pair)):
+                if vp.spec.mode in ("CHOP_MR", "CHOP_B3") and regime_dir != 0:
+                    if (
+                        vp.spec.mode == "CHOP_B3"
+                        and cfg.b3_handoff_same_dir
+                        and regime_dir == -1
+                        and vp.is_trading
+                    ):
+                        ctrl.processed_data["b3_handed_off"] = True
+                        if not vp.b3_handed_off:
+                            self.virtual_pm.update_barriers(
+                                cfg.trading_pair,
+                                vp.book_key,
+                                take_profit=Decimal("0.08"),
+                                time_limit=max(int(cfg.chop_funding_time_limit), 172800),
+                                trailing_stop=TrailingStop(
+                                    activation_price=Decimal("0.015"),
+                                    trailing_delta=Decimal("0.012"),
+                                ),
+                                use_gross_pnl_triggers=True,
+                            )
+                        continue
+                    self.virtual_pm.stop_position(cfg.trading_pair, vp.book_key, close_type=CloseType.EARLY_STOP, now=now)
+                    stopped_any = True
+                elif not vp.is_trading and vp.open_filled_amount == s_decimal_0:
+                    side_int = 1 if vp.spec.side == TradeType.BUY else -1
+                    expected = (
+                        ctrl.processed_data.get("chop_funding_signal", 0)
+                        if vp.spec.mode == "CHOP_B3"
+                        else (
+                            ctrl.processed_data.get("chop_mr_signal", 0)
+                            if vp.spec.mode == "CHOP_MR"
+                            else (
+                                ctrl.processed_data.get("core_trend_signal", 0)
+                                if vp.spec.mode == "CORE_TREND"
+                                else ctrl.processed_data.get("signal", 0)
+                            )
+                        )
+                    )
+                    if expected != side_int:
+                        self.virtual_pm.stop_position(cfg.trading_pair, vp.book_key, close_type=CloseType.EXPIRED, now=now)
+                        stopped_any = True
+            return stopped_any
+
         pos = self.pm.get_active(cfg.trading_pair)
         if pos is None or not pos.is_active:
             return False
@@ -933,13 +998,17 @@ class StrategyCoordinator:
 
     def _can_enter(self, ctrl: PairController, now: float) -> bool:
         cfg = ctrl.config
-        if self.pm.get_active(cfg.trading_pair) is not None:
+        if self.virtual_pm is None and self.pm.get_active(cfg.trading_pair) is not None:
             ctrl.processed_data["reason"] = "position_or_order_in_progress"
             return False
 
         active_candle_ts = self._active_candle_ts(ctrl)
         # Allow re-attempt on same candle if previous attempt was unfilled & closed >= 5s ago
-        closed_list = self.pm.get_closed_for_pair(cfg.trading_pair)
+        closed_list = (
+            self.virtual_pm.get_closed_for_pair(cfg.trading_pair)
+            if self.virtual_pm is not None
+            else self.pm.get_closed_for_pair(cfg.trading_pair)
+        )
         if closed_list:
             last_closed = closed_list[-1]
             if (
@@ -954,10 +1023,11 @@ class StrategyCoordinator:
         if self.okx.get_leverage(cfg.trading_pair) != cfg.leverage:
             ctrl.processed_data["reason"] = "leverage_not_ready"
             return False
-        ex_pos = self.okx.get_position(cfg.trading_pair)
-        if ex_pos is not None and ex_pos.amount != s_decimal_0:
-            ctrl.processed_data["reason"] = "exchange_position_present"
-            return False
+        if self.virtual_pm is None:
+            ex_pos = self.okx.get_position(cfg.trading_pair)
+            if ex_pos is not None and ex_pos.amount != s_decimal_0:
+                ctrl.processed_data["reason"] = "exchange_position_present"
+                return False
         if now < ctrl.cooldown_until:
             ctrl.processed_data["reason"] = "cooldown"
             return False
@@ -1043,30 +1113,43 @@ class StrategyCoordinator:
                 return
 
         # Global concurrent position limits (CORE_TREND, XSEC_MOM, CHOP_MR, CHOP_B3 run in isolated slot pools)
-        core_open_pairs = {
-            p.trading_pair
-            for p in self.pm.active_positions.values()
-            if p.spec.mode == "CORE_TREND" and p.trading_pair != cfg.trading_pair
-        }
-        xsec_open_pairs = {
-            p.trading_pair
-            for p in self.pm.active_positions.values()
-            if p.spec.mode == "XSEC_MOM" and p.trading_pair != cfg.trading_pair
-        }
-        mr_open_pairs = {
-            p.trading_pair
-            for p in self.pm.active_positions.values()
-            if p.spec.mode == "CHOP_MR" and p.trading_pair != cfg.trading_pair
-        }
-        b3_open_pairs = {
-            p.trading_pair
-            for p in self.pm.active_positions.values()
-            if p.spec.mode == "CHOP_B3" and p.trading_pair != cfg.trading_pair
-        }
-        open_pairs = {p.trading_pair for p in self.okx.account_positions.values() if p.amount != s_decimal_0}
-        open_pairs |= {o.trading_pair for o in self.okx.in_flight_orders.values() if not o.is_done}
-        open_pairs |= set(self.pm.active_positions.keys())
-        other_open = (open_pairs - {cfg.trading_pair}) - core_open_pairs - xsec_open_pairs - mr_open_pairs - b3_open_pairs
+        if self.virtual_pm is not None:
+            all_v = self.virtual_pm.active_positions
+            target_bk = "SWING" if swing_sig else ("CHOP_MR" if use_chop_mr else ("CHOP_B3" if use_chop_b3 else "CORE_TREND"))
+            if self.virtual_pm.get_active(cfg.trading_pair, target_bk) is not None:
+                ctrl.processed_data["reason"] = f"vbook_{target_bk}_active"
+                return
+            core_open_pairs = {p.trading_pair for p in all_v if p.spec.mode == "CORE_TREND" and p.trading_pair != cfg.trading_pair}
+            xsec_open_pairs = set()
+            mr_open_pairs = {p.trading_pair for p in all_v if p.spec.mode == "CHOP_MR" and p.trading_pair != cfg.trading_pair}
+            b3_open_pairs = {p.trading_pair for p in all_v if p.spec.mode == "CHOP_B3" and p.trading_pair != cfg.trading_pair}
+            other_open = {p.trading_pair for p in all_v if p.spec.mode in ("SWING", "IDIO_SWING") and p.trading_pair != cfg.trading_pair}
+            open_pairs = other_open | ({cfg.trading_pair} if self.virtual_pm.get_active(cfg.trading_pair, "SWING") is not None else set())
+        else:
+            core_open_pairs = {
+                p.trading_pair
+                for p in self.pm.active_positions.values()
+                if p.spec.mode == "CORE_TREND" and p.trading_pair != cfg.trading_pair
+            }
+            xsec_open_pairs = {
+                p.trading_pair
+                for p in self.pm.active_positions.values()
+                if p.spec.mode == "XSEC_MOM" and p.trading_pair != cfg.trading_pair
+            }
+            mr_open_pairs = {
+                p.trading_pair
+                for p in self.pm.active_positions.values()
+                if p.spec.mode == "CHOP_MR" and p.trading_pair != cfg.trading_pair
+            }
+            b3_open_pairs = {
+                p.trading_pair
+                for p in self.pm.active_positions.values()
+                if p.spec.mode == "CHOP_B3" and p.trading_pair != cfg.trading_pair
+            }
+            open_pairs = {p.trading_pair for p in self.okx.account_positions.values() if p.amount != s_decimal_0}
+            open_pairs |= {o.trading_pair for o in self.okx.in_flight_orders.values() if not o.is_done}
+            open_pairs |= set(self.pm.active_positions.keys())
+            other_open = (open_pairs - {cfg.trading_pair}) - core_open_pairs - xsec_open_pairs - mr_open_pairs - b3_open_pairs
 
         if use_core_trend:
             if len(core_open_pairs) >= cfg.core_trend_max_pos:
@@ -1098,9 +1181,10 @@ class StrategyCoordinator:
                 return
         else:
             if swing_sig and getattr(ctrl.snapshot, "mode", "SWING") == "IDIO_SWING":
+                src_pos = self.virtual_pm.active_positions if self.virtual_pm is not None else self.pm.active_positions.values()
                 idio_open = sum(
                     1
-                    for p in self.pm.active_positions.values()
+                    for p in src_pos
                     if p.spec.mode == "IDIO_SWING" and p.trading_pair != cfg.trading_pair
                 )
                 if idio_open >= cfg.idio_max_positions:
@@ -1112,7 +1196,11 @@ class StrategyCoordinator:
                     return
                 unprot_other = set()
                 for op_pair in other_open:
-                    managed = self.pm.get_active(op_pair)
+                    managed = (
+                        self.virtual_pm.get_active(op_pair, "SWING")
+                        if self.virtual_pm is not None
+                        else self.pm.get_active(op_pair)
+                    )
                     if managed is not None and managed.is_tp1_protected:
                         continue
                     unprot_other.add(op_pair)
@@ -1402,7 +1490,10 @@ class StrategyCoordinator:
             refresh_time_s=cfg.executor_refresh_time,
             created_at=now,
         )
-        await self.pm.open_position(spec)
+        if self.virtual_pm is not None:
+            self.virtual_pm.open_position(spec)
+        else:
+            await self.pm.open_position(spec)
         if mode not in ("CHOP_MR", "CHOP_B3"):
             sl_f = float(stop_pct)
             px_f = float(price)
@@ -1471,7 +1562,10 @@ class StrategyCoordinator:
                 time_limit_order_type=OrderType.MARKET,
             ),
         )
-        await self.pm.open_position(spec)
+        if self.virtual_pm is not None:
+            self.virtual_pm.open_position(spec)
+        else:
+            await self.pm.open_position(spec)
         ctrl.last_entry_candle = ctrl.snapshot.candle_timestamp
         ctrl.processed_data.update({"reason": "entry_submitted", "stop_loss": stop_pct, "notional": notional})
 
@@ -1531,7 +1625,10 @@ class StrategyCoordinator:
                 time_limit_order_type=OrderType.MARKET,
             ),
         )
-        await self.pm.open_position(spec)
+        if self.virtual_pm is not None:
+            self.virtual_pm.open_position(spec)
+        else:
+            await self.pm.open_position(spec)
         ctrl.last_entry_candle = ctrl.snapshot.candle_timestamp
         ctrl.processed_data.update({"reason": "entry_submitted", "target_price": barriers.target_price, "stop_loss": barriers.stop_loss})
 

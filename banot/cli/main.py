@@ -531,6 +531,96 @@ def history(
     typer.echo(tabulate(rows, headers=["Pair", "Trades", "Buys", "Sells", "Base Vol", "Quote Vol", "Fees (USDT)"], tablefmt="github"))
 
 
+@app.command("smoke-v31")
+def smoke_v31(
+    config: str = typer.Option("conf_okx_multi.yml", "--config", help="Bot config YAML to smoke-test."),
+    demo: bool = typer.Option(False, "--demo", help="Use OKX demo environment."),
+    sample_coins: int = typer.Option(0, "--sample-coins", help="Limit 1H candle preload to N pairs (0 = all live)."),
+) -> None:
+    """Strictly read-only live OKX smoke test for V3.1_VT35_Fixed (ZERO orders, ZERO mode/lev changes)."""
+    from banot.execution.virtual_router import V31PortfolioRouter
+    from banot.market.store import MarketDataStore
+    from banot.market.wide_feed import Wide1HDataFeed
+
+    cfg = load_bot_config(config)
+    v31_cfg = cfg.portfolio_v31
+    if v31_cfg is None or not v31_cfg.enabled:
+        typer.echo("portfolio_v31 is not enabled in config.", err=True)
+        raise typer.Exit(ExitCode.ERROR)
+
+    password = _resolve_password()
+    if not password:
+        typer.echo("HBOT_PASSWORD is not set; cannot unlock keystore.", err=True)
+        raise typer.Exit(ExitCode.AUTH_ERROR)
+
+    async def _run_smoke() -> Dict[str, Any]:
+        creds = load_okx_credentials(password)
+        client = OKXPerpClient(
+            api_key=creds.api_key,
+            secret_key=creds.secret_key,
+            passphrase=creds.passphrase,
+            trading_pairs=cfg.trading_pairs,
+            domain=C.DEMO_DOMAIN if demo else C.DEFAULT_DOMAIN,
+        )
+        try:
+            await client.sync_server_time(force=True)
+            acct_lv = await client.get_account_level()
+            swap_rules = await client.load_trading_rules()
+            spot_rules = await client.load_spot_trading_rules()
+            bals = await client.fetch_balances(include_all_ccys=True)
+            positions = await client.fetch_positions()
+
+            wide_live = [p for p in v31_cfg.wide_universe if p in swap_rules]
+            wide_spot_live = [p for p in wide_live if p in spot_rules]
+            wide_missing = sorted(set(v31_cfg.wide_universe) - set(wide_live))
+            preload_list = wide_live[:sample_coins] if sample_coins > 0 else wide_live
+
+            store = MarketDataStore(client, [])
+            feed = Wide1HDataFeed(client, wide_live)
+            router = V31PortfolioRouter(v31_cfg, client, store, feed)
+            router.account_level = acct_lv
+            router.carry_active = bool(v31_cfg.carry_enabled and acct_lv is not None and acct_lv >= C.ACCT_LV_MULTI_CCY and spot_rules)
+
+            loaded_n = await feed.preload(pairs_override=preload_list, concurrency=4, include_spot_tickers=router.carry_active)
+            now_s = time.time()
+            updated = router.update_overlays(now_s)
+            eq_usd = client.get_total_equity_usd()
+            t_swap, t_spot = router.compute_scaled_targets(now_s, eq_usd)
+            summary = router.get_status_summary()
+
+            return {
+                "ok": True,
+                "read_only": True,
+                "demo": demo,
+                "version": v31_cfg.version,
+                "server_time_offset_s": round(client.auth.time_offset_s, 3),
+                "account_level": acct_lv,
+                "carry_active": router.carry_active,
+                "total_equity_usd": round(float(eq_usd), 2),
+                "nonzero_balance_ccys": sorted(k for k, v in bals.items() if v != 0),
+                "open_swap_positions": len(positions),
+                "wide_universe_requested": len(v31_cfg.wide_universe),
+                "wide_universe_swap_live": len(wide_live),
+                "wide_universe_spot_live": len(wide_spot_live),
+                "wide_universe_missing": wide_missing,
+                "preloaded_pairs_requested": len(preload_list),
+                "preloaded_pairs_ok": loaded_n,
+                "feed_ready": feed.ready,
+                "overlays_updated": updated,
+                "dry_target_swap_count": len(t_swap),
+                "dry_target_spot_count": len(t_spot),
+                "vol_target": summary["vol_target"],
+                "xsec_legs": summary["xsec_legs"],
+                "tsmom_legs": summary["tsmom_legs"],
+                "carry_pairs": summary["carry_pairs"],
+            }
+        finally:
+            await client.stop()
+
+    report = asyncio.run(_run_smoke())
+    typer.echo(json.dumps(report, indent=2))
+
+
 @app.command("validate")
 def validate(
     config: str = typer.Option("conf_okx_multi.yml", "--config", help="Bot config YAML to validate."),
@@ -544,6 +634,14 @@ def validate(
             f"tp={p.swing_tp_pct}; trail={p.swing_trail_mode}; tp1={p.tp1_pct}@{p.tp1_frac}"
         )
     typer.echo(f"Validated {len(cfg.pairs)} pair configs ({cfg.config_file_name}). No exchange orders submitted.")
+    if cfg.portfolio_v31 is not None and cfg.portfolio_v31.enabled:
+        v = cfg.portfolio_v31
+        typer.echo(
+            f"Portfolio V3.1: version={v.version}; virtual_books={v.virtual_books}; "
+            f"weights=(core={v.core_weight}, xsec_4tr={v.xsec_4tr_weight}, carry={v.carry_weight}, tsmom_lo={v.tsmom_lo_weight}); "
+            f"target_vol={v.target_vol}; max_gross_lev={v.max_gross_lev}x; "
+            f"wide_universe={len(v.wide_universe)} pairs; carry_enabled={v.carry_enabled}"
+        )
 
 
 @app.command("doctor")
@@ -574,6 +672,13 @@ def doctor(
             checks.append(["Disaster stop", "OK", f"exchange algo SL @ {cfg.disaster_stop_multiplier}x strategy SL"])
         else:
             checks.append(["Disaster stop", "WARN", "disabled (disaster_stop_multiplier=0)"])
+        if cfg.portfolio_v31 is not None and cfg.portfolio_v31.enabled:
+            v = cfg.portfolio_v31
+            checks.append([
+                "Portfolio V3.1",
+                "OK",
+                f"{v.version} vt={v.target_vol} cap={v.max_gross_lev}x wide={len(v.wide_universe)} carry={v.carry_enabled}",
+            ])
 
     pv = password_verification_path()
     conn = okx_connector_config_path()

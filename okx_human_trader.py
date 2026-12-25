@@ -927,6 +927,7 @@ def run_human_trading_simulation(
     idio_full_guards: bool = False,
     idio_max_rvol_1h: float = 0.0,
     strict_oneway: bool = False,
+    virtual_books: bool = False,
     non_emerg_maker_exit: bool = False,
     non_emerg_maker_slip: float = 0.00005,
     chop_cfg: Optional[object] = None,
@@ -2466,7 +2467,7 @@ def run_human_trading_simulation(
                     xp_pos = xsec_positions.pop(sym)
                     xp_px = next_open * (1.0 - exit_slippage) if xp_pos.side == "LONG" else next_open * (1.0 + exit_slippage)
                     chop_cum_pnl += _finalize_exit(xp_pos, xp_px, i + 1, next_dt, "XSEC_SWING_YIELD", False, False)
-                if strict_oneway and sym in core_positions:
+                if strict_oneway and (not virtual_books) and sym in core_positions:
                     cp_pos = core_positions.pop(sym)
                     cp_ne = non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage
                     cp_px = next_open * (1.0 - cp_ne) if cp_pos.side == "LONG" else next_open * (1.0 + cp_ne)
@@ -2745,7 +2746,7 @@ def run_human_trading_simulation(
                     mrg = min(target_nom / lev, swing_equity_ref * idio_max_margin_ratio, cash * 0.90)
                     if mrg < 100.0:
                         continue
-                    if strict_oneway and sym in core_positions:
+                    if strict_oneway and (not virtual_books) and sym in core_positions:
                         cp_pos = core_positions.pop(sym)
                         cp_ne = non_emerg_maker_slip if non_emerg_maker_exit else exit_slippage
                         cp_px = next_open * (1.0 - cp_ne) if cp_pos.side == "LONG" else next_open * (1.0 + cp_ne)
@@ -3056,7 +3057,7 @@ def run_human_trading_simulation(
             for sym in core_trend_symbols:
                 if sym not in data or sym in core_positions or len(core_positions) >= core_trend_max_pos:
                     continue
-                if strict_oneway and (sym in active_positions or sym in mr_positions or (chop_mgr is not None and sym in chop_mgr.positions)):
+                if strict_oneway and (not virtual_books) and (sym in active_positions or sym in mr_positions or (chop_mgr is not None and sym in chop_mgr.positions)):
                     continue
                 if (i - core_last_exit.get(sym, -(10**9))) < 48:
                     continue

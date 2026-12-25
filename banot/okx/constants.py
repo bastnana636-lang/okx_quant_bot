@@ -70,8 +70,15 @@ EP_MARK_PRICE = "/api/v5/public/mark-price"
 EP_FUNDING_RATE = "/api/v5/public/funding-rate"
 EP_FUNDING_RATE_HISTORY = "/api/v5/public/funding-rate-history"
 EP_TICKERS = "/api/v5/market/tickers"
+EP_INDEX_TICKERS = "/api/v5/market/index-tickers"
 EP_BOOKS = "/api/v5/market/books"
 EP_CANDLES = "/api/v5/market/candles"
+
+# OKX Unified Account levels (GET /api/v5/account/config -> acctLv)
+ACCT_LV_SIMPLE = 1
+ACCT_LV_SINGLE_CCY = 2
+ACCT_LV_MULTI_CCY = 3
+ACCT_LV_PORTFOLIO = 4
 
 EP_ACCOUNT_BALANCE = "/api/v5/account/balance"
 EP_ACCOUNT_CONFIG = "/api/v5/account/config"
