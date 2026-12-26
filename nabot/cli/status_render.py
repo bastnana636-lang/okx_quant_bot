@@ -1,8 +1,12 @@
 """Rich ANSI-colored terminal status renderer for ``nabot status``.
 
-Modeled after the previous Hummingbot terminal dashboard (borderless aligned tables,
-dust-folded balances, color-coded sides/regimes/PnL, and a summary row) while surfacing
-Nabot's live health telemetry and active position metadata.
+Supports two layouts automatically based on the live snapshot:
+  - **Portfolio Cockpit (V4 / V3.1)**: Full multi-sleeve overview (Exposure & Leverage
+    gauge, Downside/Full EWMA Vol-Targeting, Sleeves summary, Net Positions with
+    CORE/XSEC/CARRY attribution & target drift, Virtual Sub-Books with TP1/BE/SL floor,
+    and compact Core 5m Signals).
+  - **Legacy Single-Layer**: Preserves the original borderless terminal tables when
+    ``v31_portfolio`` is disabled.
 """
 
 from __future__ import annotations
@@ -132,6 +136,29 @@ def _fmt_pnl(value: Any) -> str:
     return f"{num:+.2f}"
 
 
+def _fmt_usd(value: Any, *, signed: bool = False, decimals: Optional[int] = None) -> str:
+    num = _to_float(value)
+    if num is None:
+        return "-"
+    if decimals is None:
+        decimals = 0 if abs(num) >= 100 else (2 if abs(num) > 0 else 0)
+    sign = ""
+    if num < 0:
+        sign = "-"
+    elif signed and num > 0:
+        sign = "+"
+    return f"{sign}${abs(num):,.{decimals}f}"
+
+
+def _fmt_pct(value: Any, *, signed: bool = True, decimals: int = 1) -> str:
+    num = _to_float(value)
+    if num is None:
+        return "-"
+    pct = num * 100.0
+    spec = f"+.{decimals}f" if signed else f".{decimals}f"
+    return f"{format(pct, spec)}%"
+
+
 def _fmt_num(value: Any, decimals: int = 2, signed: bool = False) -> str:
     num = _to_float(value)
     if num is None:
@@ -243,6 +270,46 @@ def _color_side(side: str, pal: Palette) -> str:
     return upper
 
 
+def _render_lev_bar(eff_lev: float, max_lev: float, pal: Palette, width: int = 10) -> str:
+    ratio = (eff_lev / max_lev) if max_lev > 0 else 0.0
+    filled = max(0, min(width, int(round(ratio * width))))
+    bar = "█" * filled + "░" * (width - filled)
+    txt = f"[{bar}]"
+    if ratio >= 0.90:
+        return pal.bold_red(txt)
+    if ratio >= 0.70:
+        return pal.yellow(txt)
+    return pal.green(txt)
+
+
+def _next_utc_phase_label(phases: Sequence[int], now_ts: float) -> Optional[str]:
+    clean = sorted({int(p) % 24 for p in phases})
+    if not clean:
+        return None
+    sec_of_day = int(now_ts) % 86400
+    best_wait: Optional[int] = None
+    best_hr: int = clean[0]
+    for hr in clean:
+        target_s = hr * 3600
+        wait = (target_s - sec_of_day) % 86400
+        if wait == 0:
+            wait = 86400
+        if best_wait is None or wait < best_wait:
+            best_wait = wait
+            best_hr = hr
+    if best_wait is None:
+        return None
+    return f"next {best_hr:02d}:00 UTC ({_fmt_duration(best_wait)})"
+
+
+def _next_bucket_countdown(rebal_hours: int, now_ts: float) -> Optional[str]:
+    if rebal_hours <= 0:
+        return None
+    period = int(rebal_hours) * 3600
+    rem = period - (int(now_ts) % period)
+    return _fmt_duration(rem)
+
+
 def _render_terminal_table(
     headers: Sequence[str],
     rows: Sequence[Sequence[str]],
@@ -282,7 +349,7 @@ def _render_terminal_table(
 def _render_section_header(title: str, subtitle: Optional[str], pal: Palette) -> str:
     head = pal.bold_cyan(title)
     if subtitle:
-        head += "  " + pal.dim(subtitle)
+        head += "   " + pal.dim(subtitle)
     return head
 
 
@@ -326,18 +393,705 @@ def _render_health_line(health: Dict[str, Any], pal: Palette) -> str:
     )
 
 
-def render_structured_status(
+def _format_market_regime_subtitle(market_regime: Dict[str, Any], pal: Palette) -> Optional[str]:
+    if not market_regime:
+        return None
+    parts: List[str] = []
+    btc_4h = market_regime.get("btc_4h_dir")
+    btc_1d = market_regime.get("btc_1d_bull")
+    if btc_4h is not None:
+        b4_txt = "▲ BULL" if btc_4h == 1 else ("▼ BEAR" if btc_4h == -1 else "◆ CHOP")
+        b1_part = ""
+        if btc_1d is not None:
+            b1_part = f" (1D: {'BULL' if btc_1d else 'BEAR'})"
+        parts.append(f"BTC 4H: {b4_txt}{b1_part}")
+    br_bull = _to_float(market_regime.get("breadth_bull"))
+    br_bear = _to_float(market_regime.get("breadth_bear"))
+    if br_bull is not None:
+        if br_bear is not None and br_bear > br_bull and btc_4h == -1:
+            parts.append(f"Breadth: {br_bear * 100:.0f}% bear")
+        else:
+            parts.append(f"Breadth: {br_bull * 100:.0f}% bull")
+    swing_lock = bool(market_regime.get("any_swing_regime") or market_regime.get("has_macro_swing_open"))
+    parts.append(f"SwingLock: {'ON' if swing_lock else 'OFF'}")
+    return " · ".join(parts) if parts else None
+
+
+def _render_portfolio_cockpit(
     *,
     snapshot: Dict[str, Any],
-    meta: Optional[Dict[str, Any]],
+    meta: Dict[str, Any],
     issues: Sequence[str],
     errors: Dict[str, Any],
     pal: Palette,
-    now: Optional[float] = None,
+    now_ts: float,
+    v31: Dict[str, Any],
 ) -> str:
-    """Render Nabot's live status snapshot as a colored terminal dashboard."""
-    now_ts = time.time() if now is None else now
-    meta = meta or {}
+    """Render Option A: Portfolio Cockpit dashboard for V4 / V3.1 multi-sleeve strategies."""
+    running = bool(snapshot.get("running", True))
+    name = snapshot.get("name") or meta.get("name") or "-"
+    pid = snapshot.get("pid")
+    started_at = _to_float(meta.get("started_at"))
+    updated_at = _to_float(snapshot.get("updated_at"))
+    uptime = (now_ts - started_at) if (running and started_at) else None
+    snapshot_age = max(0.0, now_ts - updated_at) if updated_at is not None else None
+
+    health = snapshot.get("health") or {}
+    balances = snapshot.get("balances") or {}
+    acct_summary = snapshot.get("account_summary") or {}
+    account_positions = snapshot.get("account_positions") or {}
+    strategy_data = snapshot.get("strategy_data") or {}
+    ctrls: Dict[str, Dict[str, Any]] = strategy_data.get("controllers") or {}
+    market_regime: Dict[str, Any] = strategy_data.get("market_regime") or {}
+
+    ver_str = str(v31.get("version") or "V4")
+    ver_upper = ver_str.upper()
+    is_v7 = ver_upper.startswith("V7")
+    is_v4 = ver_upper.startswith("V4")
+    blend_mode = str(v31.get("xsec_blend_mode") or "standard").strip().lower()
+    onchain = v31.get("onchain") if isinstance(v31.get("onchain"), dict) else None
+    acct_lv = v31.get("account_level")
+    carry_active = bool(v31.get("carry_active"))
+    wide_ready = bool(v31.get("wide_ready"))
+    wide_pairs = int(v31.get("wide_active_pairs") or 0)
+    vt = v31.get("vol_target") or {}
+    weights = v31.get("weights") or {}
+    vbooks_detail: List[Dict[str, Any]] = list(v31.get("virtual_books_detail") or [])
+    sleeve_swap: Dict[str, Dict[str, float]] = v31.get("sleeve_swap_usd") or {}
+    targets_swap: Dict[str, Any] = v31.get("targets_swap_usd") or {}
+    targets_spot: Dict[str, Any] = v31.get("targets_spot_usd") or {}
+    managed_spot_pairs: Dict[str, Any] = v31.get("managed_spot_pairs") or {}
+    managed_spot_usd: Dict[str, Any] = v31.get("managed_spot_usd") or {}
+    _raw_tr = v31.get("xsec_tranche_counts")
+    xsec_tranche_counts: Dict[str, int] = _raw_tr if isinstance(_raw_tr, dict) else {}
+    xsec_phases: List[int] = list(v31.get("xsec_tranche_phases") or [0, 6, 12, 18])
+    pending_orders = v31.get("pending_orders") or {}
+    pending_swap: Dict[str, Dict[str, Any]] = pending_orders.get("swap") or {}
+    disaster_stops_raw = v31.get("disaster_stops")
+    has_disaster_info = isinstance(disaster_stops_raw, list)
+    disaster_stops: Set[str] = set(disaster_stops_raw or [])
+
+    # Reference prices from controllers & virtual books
+    mark_by_pair: Dict[str, float] = {}
+    for info in ctrls.values():
+        pair = info.get("trading_pair")
+        ref = _to_float((info.get("custom_info") or {}).get("reference_price"))
+        if pair and ref is not None and ref > 0:
+            mark_by_pair[pair] = ref
+    for vb in vbooks_detail:
+        p = vb.get("pair")
+        mk = _to_float(vb.get("mark"))
+        if p and mk is not None and mk > 0 and p not in mark_by_pair:
+            mark_by_pair[p] = mk
+
+    # Flatten exchange positions
+    flat_positions: List[Dict[str, Any]] = []
+    for plist in account_positions.values():
+        if isinstance(plist, list):
+            flat_positions.extend(plist)
+
+    # Compute Equity, PnL, Exposure
+    total_realized = sum(
+        (_to_float((info.get("performance") or {}).get("realized_pnl_quote")) or 0.0)
+        for info in ctrls.values()
+    )
+    exch_upnl = sum((_to_float(pos.get("unrealized_pnl")) or 0.0) for pos in flat_positions)
+    total_global = total_realized + exch_upnl
+    total_margin = 0.0
+    swap_long_usd = 0.0
+    swap_short_usd = 0.0
+    for pos in flat_positions:
+        pair = pos.get("trading_pair") or ""
+        side_raw = str(pos.get("side") or "").upper()
+        amt = _to_float(pos.get("amount")) or 0.0
+        entry = _to_float(pos.get("entry_price")) or 0.0
+        lev = _to_float(pos.get("leverage")) or 1.0
+        mark = _to_float(pos.get("mark_price")) or mark_by_pair.get(pair) or entry
+        notional = amt * mark
+        if side_raw == "SHORT":
+            swap_short_usd += notional
+        else:
+            swap_long_usd += notional
+        if lev > 0 and entry > 0:
+            total_margin += amt * entry / lev
+
+    spot_long_usd = sum(abs(_to_float(v) or 0.0) for v in managed_spot_usd.values())
+    if spot_long_usd == 0.0 and targets_spot:
+        spot_long_usd = sum(abs(_to_float(v) or 0.0) for v in targets_spot.values())
+
+    total_long_usd = swap_long_usd + spot_long_usd
+    total_short_usd = swap_short_usd
+    net_usd = total_long_usd - total_short_usd
+    gross_usd = total_long_usd + total_short_usd
+
+    equity_usd = _to_float(acct_summary.get("total_equity_usd")) or _to_float(v31.get("equity_usd"))
+    if equity_usd is None or equity_usd <= 0:
+        for assets in balances.values():
+            if isinstance(assets, dict) and _to_float(assets.get("USDT")):
+                equity_usd = _to_float(assets.get("USDT"))
+                break
+    avail_usdt = _to_float(acct_summary.get("available_usdt"))
+    total_roe = (exch_upnl / total_margin * 100.0) if total_margin > 0 else None
+
+    eff_lev = _to_float(vt.get("eff_gross_lev"))
+    if (eff_lev is None or eff_lev == 0.0) and equity_usd and equity_usd > 0 and gross_usd > 0:
+        eff_lev = gross_usd / equity_usd
+    eff_lev = eff_lev or 0.0
+    max_lev = _to_float(vt.get("max_gross_lev")) or 3.5
+
+    # --- 1. Top Status Banner & Risk Telemetry ---
+    if not running:
+        badge = pal.bold_red("● STOPPED")
+    elif issues:
+        badge = pal.bold_yellow("● DEGRADED")
+    else:
+        badge = pal.bold_green("● RUNNING")
+
+    lv_part = f" (acctLv={acct_lv})" if acct_lv is not None else ""
+    right_meta = (
+        f"PID {pid or '-'} · Up {_fmt_duration(uptime)} · "
+        f"Sync {f'{snapshot_age:.0f}s ago' if snapshot_age is not None else '-'}"
+    )
+    banner = f"{badge}  {pal.bold_white(str(name))}  {pal.cyan(ver_str + lv_part)}    {pal.dim(right_meta)}"
+    divider = pal.dim("━" * max(88, min(116, _visible_len(banner) + 4)))
+
+    # Equity & PnL line
+    bal_parts = _fmt_balances_parts(balances)
+    if equity_usd is not None and equity_usd > 0:
+        eq_str = pal.bold_white(f"{equity_usd:,.2f} USDT")
+        if avail_usdt is not None:
+            eq_str += pal.dim(f" (Avail {avail_usdt:,.2f})")
+    elif bal_parts:
+        eq_str = " | ".join(f"{pal.bold_white(s)}" for _, s in bal_parts)
+    else:
+        eq_str = pal.dim("-")
+
+    pnl_head = _fmt_pnl(total_global)
+    if equity_usd and equity_usd > 0:
+        pnl_head += f" ({total_global / equity_usd * 100.0:+.2f}%)"
+    elif total_roe is not None:
+        pnl_head += f" (ROE {total_roe:+.1f}%)"
+    pnl_str = (
+        f"{_color_pnl_text(pnl_head, total_global, pal)}  "
+        f"{pal.dim('Real')} {_color_pnl_text(_fmt_pnl(total_realized), total_realized, pal)} · "
+        f"{pal.dim('Unreal')} {_color_pnl_text(_fmt_pnl(exch_upnl), exch_upnl, pal)}"
+    )
+
+    # Exposure & Leverage Gauge line
+    net_pct_str = f" ({net_usd / equity_usd * 100.0:+.1f}%)" if (equity_usd and equity_usd > 0) else ""
+    lev_bar = _render_lev_bar(eff_lev, max_lev, pal)
+    exp_line = (
+        f"Long {pal.green(_fmt_usd(total_long_usd))} · "
+        f"Short {pal.red(_fmt_usd(-total_short_usd))} · "
+        f"Net {_color_pnl_text(_fmt_usd(net_usd, signed=True) + net_pct_str, net_usd, pal)} · "
+        f"Gross {pal.bold_white(f'{eff_lev:.2f}x')}/{max_lev:.1f}x {lev_bar}"
+    )
+
+    # Vol-Targeting line
+    vt_mode = str(vt.get("mode") or "full_ewma")
+    vt_mode_lbl = (
+        "Downside EWMA" if vt_mode == "downside_ewma" else ("Full EWMA" if vt_mode == "full_ewma" else "Off")
+    )
+    est_vol = _to_float(vt.get("est_ann_vol"))
+    tgt_vol = _to_float(vt.get("target_vol")) or 0.0
+    vt_scale = _to_float(vt.get("scale")) or 1.0
+    vt_rebal_h = int(vt.get("rebal_hours") or 1)
+    est_vol_str = pal.white(f"{est_vol * 100:.1f}%") if est_vol is not None else pal.yellow("warmup")
+    tgt_vol_str = f"{tgt_vol * 100:.1f}%"
+    scale_col = pal.yellow(f"{vt_scale:.2f}x") if vt_scale < 0.85 else (pal.cyan(f"{vt_scale:.2f}x") if vt_scale > 1.05 else pal.white(f"{vt_scale:.2f}x"))
+    rebal_cd = _next_bucket_countdown(vt_rebal_h, now_ts) if vt_rebal_h > 1 else None
+    vt_next_part = pal.dim(f" (next {vt_rebal_h}h in {rebal_cd})") if rebal_cd else ""
+    vt_line = f"{pal.bold_white(vt_mode_lbl)}  Est {est_vol_str} / Tgt {tgt_vol_str} · Scale {scale_col}{vt_next_part}"
+
+    # OnChain telemetry & live CEX Veto gate state
+    onchain_line: Optional[str] = None
+    cex_gate_tag: Optional[str] = None
+    if onchain is not None:
+        oc_ready = bool(onchain.get("ready"))
+        oc_cov = int(onchain.get("assets_covered") or 0)
+        oc_adr = int(onchain.get("adr_assets") or 0)
+        oc_z3 = _to_float(onchain.get("cex_nf_z3"))
+        oc_sp7 = _to_float(onchain.get("cex_sply_7d"))
+        oc_ts = _to_float(onchain.get("last_refresh_ts"))
+        oc_err = onchain.get("last_error")
+        age_str = f" ({_fmt_duration(max(0.0, now_ts - oc_ts))} ago)" if oc_ts else ""
+        cm_txt = f"CoinMetrics {oc_cov}/21"
+        cm_str = pal.green(cm_txt) if (oc_ready and not oc_err) else pal.yellow(cm_txt)
+        z3_str = f"{oc_z3:+.2f}" if oc_z3 is not None else "n/a"
+        sp7_str = f"{oc_sp7 * 100.0:+.2f}%" if oc_sp7 is not None else "n/a"
+        z_hi = oc_z3 is not None and oc_z3 > 1.5
+        z_lo = oc_z3 is not None and oc_z3 < -1.5
+        s_hi = oc_sp7 is not None and oc_sp7 > 0.01
+        s_lo = oc_sp7 is not None and oc_sp7 < -0.01
+        if oc_z3 is None and oc_sp7 is None:
+            gate_str = pal.yellow("Gate DEGRADED (1.0x)")
+        elif z_hi or s_hi:
+            gate_str = pal.bold_yellow("Gate LONG×0.5 (inflow)")
+            cex_gate_tag = "CEX LONG×0.5"
+        elif z_lo and s_lo:
+            gate_str = pal.bold_cyan("Gate SHORT×0.5 (outflow)")
+            cex_gate_tag = "CEX SHORT×0.5"
+        else:
+            gate_str = pal.green("Gate NORMAL (1.0x)")
+        adr_str = pal.white(f"ADR {oc_adr} coins") if oc_adr > 0 else pal.dim("ADR n/a")
+        onchain_line = (
+            f"{cm_str}{pal.dim(age_str)} · "
+            f"CEX Z3 {pal.white(z3_str)} · Sply7d {pal.white(sp7_str)} · "
+            f"{gate_str} · {adr_str}"
+        )
+
+    # Health + Guards + Errors line
+    err_count = int(errors.get("count") or 0)
+    err_window = int(errors.get("window") or ERROR_SCAN_LINES)
+    err_short = pal.yellow(str(err_count)) if err_count else pal.green("0")
+    wide_str = pal.green(f"{wide_pairs}/ready") if wide_ready else pal.yellow(f"{wide_pairs}/loading")
+    health_extra = f"  ·  Wide {wide_str}"
+    if has_disaster_info:
+        managed_open = [
+            p.get("trading_pair") for p in flat_positions
+            if (p.get("trading_pair") in targets_swap) or (p.get("trading_pair") in disaster_stops)
+        ]
+        n_open_m = len(managed_open)
+        n_sl = sum(1 for pair in managed_open if pair in disaster_stops)
+        sl_txt = f"{n_sl}/{n_open_m}"
+        sl_colored = pal.green(sl_txt) if n_sl == n_open_m else pal.bold_yellow(sl_txt)
+        health_extra += f"  ·  SL Guards {sl_colored}"
+    health_extra += f"  ·  Err {err_short}"
+
+    overview_lines = [
+        banner,
+        divider,
+        f"  {pal.dim('Equity  ')}  {eq_str}   ·  {pal.dim('PnL')} {pnl_str}",
+        f"  {pal.dim('Exposure')}  {exp_line}",
+        f"  {pal.dim('VolTgt  ')}  {vt_line}",
+    ]
+    if onchain_line is not None:
+        overview_lines.append(f"  {pal.dim('OnChain ')}  {onchain_line}")
+    if health:
+        overview_lines.append(f"  {pal.dim('Health  ')}  {_render_health_line(health, pal)}{health_extra}")
+    else:
+        overview_lines.append(f"  {pal.dim('Status  ')}  Wide {wide_str}  ·  Err {err_short}")
+    if issues:
+        overview_lines.append(f"  {pal.dim('Issues  ')}  {pal.bold_yellow('; '.join(issues))}")
+
+    blocks: List[str] = ["\n".join(overview_lines)]
+
+    # --- 2. SLEEVES OVERVIEW ---
+    sleeve_rows: List[List[str]] = []
+    # Core 5m sleeve
+    core_wt = _to_float(weights.get("core"))
+    core_wt_str = f"{core_wt:.2f}" if core_wt is not None else "1.00"
+    bk_counts: Dict[str, int] = {}
+    core_vbook_upnl = 0.0
+    for vb in vbooks_detail:
+        bk = str(vb.get("book") or "SWING")
+        bk_counts[bk] = bk_counts.get(bk, 0) + 1
+        core_vbook_upnl += _to_float(vb.get("upnl")) or 0.0
+    core_map = sleeve_swap.get("core") or {}
+    core_gross = sum(abs(v) for v in core_map.values())
+    core_net = sum(core_map.values())
+    if core_gross == 0.0 and vbooks_detail:
+        for vb in vbooks_detail:
+            px = _to_float(vb.get("mark")) or _to_float(vb.get("entry")) or 0.0
+            qty = _to_float(vb.get("qty")) or 0.0
+            sgn = 1.0 if str(vb.get("side", "")).upper() == "BUY" else -1.0
+            core_gross += abs(qty * px)
+            core_net += sgn * qty * px
+    core_detail_parts = [f"{k}:{v}" for k, v in sorted(bk_counts.items())]
+    core_detail = "  ".join(core_detail_parts) if core_detail_parts else "flat (11 core pairs)"
+    if cex_gate_tag is not None:
+        core_detail += "  " + pal.bold_yellow(f"[{cex_gate_tag}]")
+    sleeve_rows.append(
+        [
+            pal.bold_white("CORE 5m"),
+            core_wt_str,
+            pal.green(f"{len(vbooks_detail)} VBooks") if vbooks_detail else pal.dim("idle"),
+            core_detail,
+            _fmt_usd(core_gross),
+            _fmt_usd(core_net, signed=True),
+            _color_pnl_text(_fmt_pnl(core_vbook_upnl), core_vbook_upnl, pal),
+        ]
+    )
+
+    # XSEC sleeve
+    xsec_wt = _to_float(weights.get("xsec"))
+    xsec_wt_str = f"{xsec_wt:.2f}" if xsec_wt is not None else "-"
+    xsec_legs = int(v31.get("xsec_legs") or 0)
+    xsec_l = v31.get("xsec_long_count")
+    xsec_s = v31.get("xsec_short_count")
+    xsec_map = sleeve_swap.get("xsec") or {}
+    xsec_gross = sum(abs(v) for v in xsec_map.values())
+    xsec_net = sum(xsec_map.values())
+    xsec_name = "XSEC_V7" if (is_v7 or blend_mode == "blend") else ("XSEC_AQR" if is_v4 else "XSEC 4tr")
+    next_ph = _next_utc_phase_label(xsec_phases, now_ts)
+    mode_prefix = "blend 7F · " if blend_mode == "blend" else ("dual · " if blend_mode == "dual" else "")
+    if xsec_l is not None and xsec_s is not None:
+        xsec_det = f"{mode_prefix}L:{xsec_l}  S:{xsec_s}" + (f"  ({next_ph})" if next_ph else "")
+    else:
+        xsec_det = f"{mode_prefix}{xsec_legs} legs" + (f"  ({next_ph})" if next_ph else "")
+    xsec_status = (
+        pal.green(f"{len(xsec_phases)} tranches")
+        if (wide_ready and xsec_legs > 0)
+        else (pal.yellow("loading") if not wide_ready else pal.dim("flat"))
+    )
+    sleeve_rows.append(
+        [
+            pal.bold_white(xsec_name),
+            xsec_wt_str,
+            xsec_status,
+            xsec_det,
+            _fmt_usd(xsec_gross),
+            _fmt_usd(xsec_net, signed=True),
+            pal.dim("-"),
+        ]
+    )
+
+    # TSMOM sleeve (only if active/configured)
+    tsmom_wt = _to_float(weights.get("tsmom")) or 0.0
+    tsmom_legs = int(v31.get("tsmom_legs") or 0)
+    if tsmom_wt > 0.0 or tsmom_legs > 0:
+        tsmom_map = sleeve_swap.get("tsmom") or {}
+        sleeve_rows.append(
+            [
+                pal.bold_white("TSMOM_LO"),
+                f"{tsmom_wt:.2f}",
+                pal.green(f"{tsmom_legs} legs") if tsmom_legs else pal.dim("flat"),
+                f"{tsmom_legs} long trend legs",
+                _fmt_usd(sum(abs(v) for v in tsmom_map.values())),
+                _fmt_usd(sum(tsmom_map.values()), signed=True),
+                pal.dim("-"),
+            ]
+        )
+
+    # CARRY sleeve
+    carry_wt = _to_float(weights.get("carry"))
+    carry_wt_str = f"{carry_wt:.2f}" if carry_wt is not None else "-"
+    carry_pairs: List[str] = list(v31.get("carry_pairs") or [])
+    carry_perp_map = sleeve_swap.get("carry") or {}
+    carry_perp_net = sum(carry_perp_map.values())
+    carry_gross = sum(abs(v) for v in carry_perp_map.values()) + spot_long_usd
+    carry_net = spot_long_usd + carry_perp_net
+    if carry_active:
+        c_status = pal.green("ON (Spot)")
+        if carry_pairs:
+            short_names = [p.replace("-USDT", "") for p in carry_pairs]
+            c_det = f"{len(carry_pairs)} pairs ({', '.join(short_names)})"
+        else:
+            c_det = "0 pairs (waiting funding >= enter)"
+    else:
+        c_status = pal.yellow("OFF")
+        c_det = f"disabled (acctLv={acct_lv} < 3)" if acct_lv is not None else "disabled"
+    sleeve_rows.append(
+        [
+            pal.bold_white("CARRY"),
+            carry_wt_str,
+            c_status,
+            c_det,
+            _fmt_usd(carry_gross),
+            _fmt_usd(carry_net, signed=True),
+            pal.dim("-"),
+        ]
+    )
+
+    regime_sub = _format_market_regime_subtitle(market_regime, pal)
+    active_sleeves_n = sum(1 for w in (core_wt or 1.0, xsec_wt or 0.0, tsmom_wt, (carry_wt or 0.0) if carry_active else 0.0) if w > 0)
+    sleeves_block = [_render_section_header(f"SLEEVES ({active_sleeves_n} active)", regime_sub, pal)]
+    sleeves_block.extend(
+        _render_terminal_table(
+            ["ENGINE", "WT", "STATUS", "LEGS / DETAIL", "GROSS($)", "NET($)", "UPNL"],
+            sleeve_rows,
+            pal,
+            right_align={1, 4, 5, 6},
+        )
+    )
+    blocks.append("\n".join(sleeves_block))
+
+    # --- 3. NET POSITIONS & ATTRIBUTION ---
+    vbooks_by_pair: Dict[str, List[Dict[str, Any]]] = {}
+    for vb in vbooks_detail:
+        p = vb.get("pair")
+        if p:
+            vbooks_by_pair.setdefault(p, []).append(vb)
+
+    def _pair_attribution(pair: str) -> str:
+        parts: List[str] = []
+        c_val = _to_float((sleeve_swap.get("core") or {}).get(pair))
+        x_val = _to_float((sleeve_swap.get("xsec") or {}).get(pair))
+        t_val = _to_float((sleeve_swap.get("tsmom") or {}).get(pair))
+        k_val = _to_float((sleeve_swap.get("carry") or {}).get(pair))
+
+        if c_val is not None and abs(c_val) >= 1.0:
+            bks = sorted({str(vb.get("book") or "SWING") for vb in vbooks_by_pair.get(pair, [])})
+            bk_tag = f":{'+'.join(bks)}" if bks else ""
+            parts.append(pal.cyan(f"CORE{bk_tag}") + f" {_fmt_usd(c_val, signed=True)}")
+        if x_val is not None and abs(x_val) >= 1.0:
+            tr_c = xsec_tranche_counts.get(pair)
+            tr_tag = f" ({tr_c}/{len(xsec_phases)}tr)" if (tr_c and not parts and (k_val is None or abs(k_val) < 1.0)) else ""
+            parts.append(pal.white("XSEC") + f" {_fmt_usd(x_val, signed=True)}{pal.dim(tr_tag)}")
+        if t_val is not None and abs(t_val) >= 1.0:
+            parts.append(pal.white("TSMOM") + f" {_fmt_usd(t_val, signed=True)}")
+        if k_val is not None and abs(k_val) >= 1.0:
+            spot_u = _to_float(managed_spot_usd.get(pair))
+            if spot_u is not None and spot_u > 0 and not parts:
+                delta_h = spot_u + k_val
+                parts.append(pal.yellow("CARRY") + f" {_fmt_usd(k_val, signed=True)}* " + pal.dim(f"(Spot +{_fmt_usd(spot_u)} Δ{_fmt_usd(delta_h, signed=True)})"))
+            else:
+                parts.append(pal.yellow("CARRY") + f" {_fmt_usd(k_val, signed=True)}*")
+
+        if not parts:
+            if pair in targets_swap:
+                parts.append(pal.cyan("V7_NET" if is_v7 else ("V4_NET" if is_v4 else "V3.1_NET")))
+            else:
+                parts.append(pal.dim("external"))
+
+        pend = pending_swap.get(pair)
+        if isinstance(pend, dict):
+            otype = "Maker" if "MAKER" in str(pend.get("order_type", "")).upper() else "MKT"
+            pside = str(pend.get("side") or "").upper()
+            age_s = _to_float(pend.get("age_s")) or 0.0
+            parts.append(pal.bold_yellow(f"[{otype} {pside} {age_s:.0f}s]"))
+        if has_disaster_info and (pair in targets_swap) and (pair not in disaster_stops):
+            parts.append(pal.red("!noSL"))
+        return " | ".join(parts)
+
+    pos_records: List[Tuple[float, List[str]]] = []
+    pos_by_pair: Dict[str, Dict[str, Any]] = {}
+    sum_abs_notional = 0.0
+    sum_signed_target = 0.0
+    sum_pos_upnl = 0.0
+
+    for pos in flat_positions:
+        pair = pos.get("trading_pair") or "-"
+        side_raw = str(pos.get("side") or "-").upper()
+        sgn = -1.0 if side_raw == "SHORT" else 1.0
+        amt = _to_float(pos.get("amount")) or 0.0
+        entry = _to_float(pos.get("entry_price")) or 0.0
+        lev = _to_float(pos.get("leverage")) or 1.0
+        upnl = _to_float(pos.get("unrealized_pnl")) or 0.0
+        mark = _to_float(pos.get("mark_price")) or mark_by_pair.get(pair) or entry
+        signed_notional = sgn * amt * mark
+        margin = (amt * entry / lev) if (lev > 0 and entry > 0) else 0.0
+        roe = (upnl / margin * 100.0) if margin > 0 else None
+        roe_txt = f"{roe:+.1f}%" if roe is not None else "-"
+
+        tgt_val = _to_float(targets_swap.get(pair))
+        if tgt_val is not None:
+            drift = signed_notional - tgt_val
+            tgt_cell = _fmt_usd(tgt_val, signed=True)
+            drift_txt = _fmt_usd(drift, signed=True)
+            drift_cell = pal.yellow(drift_txt) if abs(drift) >= 25.0 else pal.dim(drift_txt)
+            sum_signed_target += tgt_val
+        else:
+            tgt_cell = pal.dim("-")
+            drift_cell = pal.dim("-")
+
+        sum_abs_notional += abs(signed_notional)
+        sum_pos_upnl += upnl
+        entry_pos = pos_by_pair.setdefault(pair, {"sides": [], "amount": 0.0, "upnl": 0.0})
+        entry_pos["sides"].append(side_raw)
+        entry_pos["amount"] += amt
+        entry_pos["upnl"] += upnl
+
+        row = [
+            pal.bold_white(pair),
+            _color_side(side_raw, pal),
+            _fmt_usd(signed_notional, signed=False),
+            tgt_cell,
+            drift_cell,
+            _fmt_price(entry),
+            _fmt_price(mark),
+            _color_pnl_text(_fmt_pnl(upnl), upnl, pal),
+            _color_pnl_text(roe_txt, roe, pal),
+            _pair_attribution(pair),
+        ]
+        pos_records.append((abs(signed_notional), row))
+
+    pos_records.sort(key=lambda item: -item[0])
+    pos_rows = [r for _, r in pos_records]
+    if pos_rows:
+        pos_rows.append(
+            [
+                pal.bold_white(f"TOTAL ({len(pos_rows)})"),
+                pal.dim("-"),
+                pal.bold_white(_fmt_usd(sum_abs_notional)),
+                pal.dim(_fmt_usd(sum_signed_target, signed=True)) if targets_swap else pal.dim("-"),
+                pal.dim("-"),
+                pal.dim("-"),
+                pal.dim("-"),
+                _color_pnl_text(_fmt_pnl(sum_pos_upnl), sum_pos_upnl, pal),
+                _color_pnl_text(f"{total_roe:+.1f}%", total_roe, pal) if total_roe is not None else pal.dim("-"),
+                pal.dim(f"Gross {_fmt_usd(gross_usd)} · Net {_fmt_usd(net_usd, signed=True)}"),
+            ]
+        )
+
+    spot_n = len([q for q in managed_spot_pairs.values() if (_to_float(q) or 0.0) > 0])
+    pos_title = f"NET POSITIONS & ATTRIBUTION ({len(pos_records)} swap" + (f" · {spot_n} spot)" if spot_n else ")")
+    pos_block = [_render_section_header(pos_title, None, pal)]
+    pos_block.extend(
+        _render_terminal_table(
+            ["PAIR", "SIDE", "NOTIONAL($)", "TARGET($)", "DRIFT", "ENTRY", "MARK", "UPNL", "ROE%", "ATTRIBUTION"],
+            pos_rows,
+            pal,
+            right_align={2, 3, 4, 5, 6, 7, 8},
+            summary_last_row=bool(pos_records),
+        )
+    )
+    blocks.append("\n".join(pos_block))
+
+    # --- 4. VIRTUAL SUB-BOOKS ---
+    if v31.get("virtual_books", True):
+        vb_rows: List[List[str]] = []
+        for vb in vbooks_detail:
+            pair = str(vb.get("pair") or "-")
+            book = str(vb.get("book") or vb.get("mode") or "SWING")
+            side = str(vb.get("side") or "-").upper()
+            status_v = str(vb.get("status") or "ACTIVE").upper()
+            entry = _to_float(vb.get("entry"))
+            mark = _to_float(vb.get("mark")) or mark_by_pair.get(pair)
+            qty = _to_float(vb.get("qty")) or 0.0
+            orig_qty = _to_float(vb.get("orig_qty")) or qty
+            rem_pct = (qty / orig_qty * 100.0) if orig_qty > 0 else (0.0 if status_v == "OPENING" else 100.0)
+            peak_pct = _to_float(vb.get("peak_pct"))
+            sl_floor = _to_float(vb.get("sl_floor_pct"))
+            upnl_v = _to_float(vb.get("upnl"))
+            opened_at = _to_float(vb.get("opened_at"))
+            age_lbl = _fmt_duration(now_ts - opened_at) if opened_at else "-"
+
+            flags: List[str] = []
+            if status_v == "OPENING":
+                flags.append(pal.yellow("OPENING"))
+            if vb.get("tp1"):
+                flags.append(pal.green("TP1✓"))
+            if vb.get("tp2"):
+                flags.append(pal.green("TP2✓"))
+            if vb.get("soft_be"):
+                flags.append(pal.cyan("BE✓"))
+            if vb.get("b3_handoff"):
+                flags.append(pal.cyan("Handoff"))
+            flags_str = " ".join(flags) if flags else pal.dim("-")
+
+            sl_str = _fmt_pct(sl_floor, signed=True, decimals=2) if sl_floor is not None else "-"
+            sl_cell = pal.green(sl_str) if (sl_floor is not None and sl_floor >= 0) else pal.dim(sl_str)
+
+            vb_rows.append(
+                [
+                    pal.bold_white(pair),
+                    pal.cyan(book),
+                    _color_side(side, pal),
+                    _fmt_price(entry),
+                    _fmt_price(mark),
+                    f"{rem_pct:.0f}%",
+                    _color_pnl_text(_fmt_pct(peak_pct, signed=True, decimals=1), peak_pct, pal),
+                    sl_cell,
+                    _color_pnl_text(_fmt_pnl(upnl_v), upnl_v, pal),
+                    flags_str,
+                    pal.dim(age_lbl),
+                ]
+            )
+        vb_block = [_render_section_header(f"VIRTUAL SUB-BOOKS ({len(vb_rows)} active)", None, pal)]
+        vb_block.extend(
+            _render_terminal_table(
+                ["PAIR", "BOOK", "SIDE", "ENTRY", "MARK", "REM%", "PEAK%", "SL_FLOOR", "UPNL", "FLAGS", "AGE"],
+                vb_rows,
+                pal,
+                right_align={3, 4, 5, 6, 7, 8, 10},
+            )
+        )
+        blocks.append("\n".join(vb_block))
+
+    # --- 5. CORE 5m SIGNALS (compact 8-column table) ---
+    if ctrls:
+        ctrl_rows: List[List[str]] = []
+        active_sig_count = 0
+        for cid, info in ctrls.items():
+            pair_name = info.get("trading_pair") or cid
+            sig = info.get("custom_info") or {}
+            status_txt = str(info.get("status") or "RUNNING").upper()
+            pair_vbs = vbooks_by_pair.get(pair_name) or []
+
+            if pair_vbs:
+                tags: List[str] = []
+                for vb in pair_vbs:
+                    arr = "▲" if str(vb.get("side", "")).upper() == "BUY" else "▼"
+                    bk = str(vb.get("book") or "SWING")
+                    tag = f"{arr}{bk}"
+                    tags.append(pal.green(tag) if arr == "▲" else pal.red(tag))
+                vb_cell = "+".join(tags)
+            else:
+                vb_cell = pal.dim("-")
+
+            regime_txt, regime_dir, sig_active = _signal_regime_raw(sig) if sig else ("-", None, False)
+            if sig_active or pair_vbs:
+                active_sig_count += 1
+            if status_txt == "HALTED":
+                regime_cell = pal.bold_red("■ HALT")
+            elif sig_active:
+                regime_cell = pal.bold_cyan(regime_txt + "*")
+            elif regime_dir == 1:
+                regime_cell = pal.green(regime_txt)
+            elif regime_dir == -1:
+                regime_cell = pal.red(regime_txt)
+            elif regime_dir == 0:
+                regime_cell = pal.yellow(regime_txt)
+            else:
+                regime_cell = pal.dim(regime_txt)
+
+            z_raw = sig.get("chop_mr_z") if "chop_mr_z" in sig else sig.get("z_score")
+            z_num = _to_float(z_raw)
+            z_str = _fmt_num(z_raw, 2, signed=True)
+            z_cell = pal.cyan(z_str) if (z_num is not None and abs(z_num) >= 1.5) else pal.dim(z_str)
+
+            reason_raw = _truncate_plain(_signal_reason_label(sig), 28) if sig else "-"
+            reason_cell = pal.bold_cyan(reason_raw) if sig_active else pal.dim(reason_raw)
+
+            is_hl = sig_active or bool(pair_vbs)
+            ctrl_rows.append(
+                [
+                    pal.bold_white(pair_name) if is_hl else pair_name,
+                    vb_cell,
+                    regime_cell,
+                    _fmt_price(sig.get("reference_price")),
+                    _fmt_num(sig.get("rsi9"), 1),
+                    _fmt_num(sig.get("er4h"), 3),
+                    z_cell,
+                    reason_cell,
+                ]
+            )
+
+        sig_title = f"CORE 5m SIGNALS ({len(ctrls)} pairs · {active_sig_count} active)"
+        sig_block = [_render_section_header(sig_title, None, pal)]
+        sig_block.extend(
+            _render_terminal_table(
+                ["PAIR", "VBOOK", "REGIME", "MID", "RSI9", "ER4H", "CHOP_Z", "REASON"],
+                ctrl_rows,
+                pal,
+                right_align={3, 4, 5, 6},
+            )
+        )
+        blocks.append("\n".join(sig_block))
+
+    # --- 6. Recent Errors ---
+    if err_count and errors.get("messages"):
+        grouped = _dedup_error_messages(errors["messages"])
+        err_block = [_render_section_header(f"RECENT ERRORS ({err_count} in last {err_window} lines)", None, pal)]
+        for msg, cnt in grouped:
+            prefix = f"x{cnt} " if cnt > 1 else "• "
+            err_block.append(f"  {pal.red(prefix)}{msg}")
+        blocks.append("\n".join(err_block))
+
+    return "\n\n".join(blocks)
+
+
+def _render_legacy_status(
+    *,
+    snapshot: Dict[str, Any],
+    meta: Dict[str, Any],
+    issues: Sequence[str],
+    errors: Dict[str, Any],
+    pal: Palette,
+    now_ts: float,
+) -> str:
+    """Render Nabot's legacy single-layer terminal dashboard (when portfolio_v31 is disabled)."""
     running = bool(snapshot.get("running", True))
     name = snapshot.get("name") or meta.get("name") or "-"
     pid = snapshot.get("pid")
@@ -351,10 +1105,7 @@ def render_structured_status(
     balances = snapshot.get("balances") or {}
     account_positions = snapshot.get("account_positions") or {}
     ctrls: Dict[str, Dict[str, Any]] = (snapshot.get("strategy_data") or {}).get("controllers") or {}
-    v31 = snapshot.get("v31_portfolio") if isinstance(snapshot.get("v31_portfolio"), dict) else None
-    v31_swap_targets: Dict[str, Any] = (v31.get("targets_swap_usd") or {}) if v31 else {}
 
-    # Lookups from controller data
     mark_by_pair: Dict[str, float] = {}
     active_by_pair: Dict[str, Dict[str, Any]] = {}
     for info in ctrls.values():
@@ -367,7 +1118,6 @@ def render_structured_status(
         if pair and isinstance(perf.get("active"), dict):
             active_by_pair[pair] = perf["active"]
 
-    # PnL & margin rollups
     total_realized = sum(
         (_to_float((info.get("performance") or {}).get("realized_pnl_quote")) or 0.0)
         for info in ctrls.values()
@@ -396,7 +1146,6 @@ def render_structured_status(
     )
     total_roe = (exch_upnl / total_margin * 100.0) if total_margin > 0 else None
 
-    # --- Top Status Banner ---
     if not running:
         badge = pal.bold_red("● STOPPED")
     elif issues:
@@ -444,36 +1193,15 @@ def render_structured_status(
     ]
     if health:
         overview_lines.append(f"  {pal.dim('Health  ')}  {_render_health_line(health, pal)}")
-    if v31:
-        vt = v31.get("vol_target") or {}
-        ver_str = str(v31.get("version", "V3.1"))
-        is_v4 = ver_str.startswith("V4")
-        label = "V4      " if is_v4 else "V3.1    "
-        carry_txt = pal.green("ON") if v31.get("carry_active") else pal.yellow("OFF")
-        ready_txt = pal.green("ready") if v31.get("wide_ready") else pal.yellow("loading")
-        tsmom_legs = int(v31.get("tsmom_legs") or 0)
-        tsmom_part = "" if (is_v4 and tsmom_legs == 0) else f" TSMOM={tsmom_legs}"
-        vt_mode = str(vt.get("mode") or "")
-        vt_tag = " down" if vt_mode == "downside_ewma" else (" full" if vt_mode == "full_ewma" else "")
-        overview_lines.append(
-            f"  {pal.dim(label)}  {pal.bold_white(ver_str)}  ·  "
-            f"acctLv={v31.get('account_level')} carry={carry_txt}  ·  "
-            f"wide={v31.get('wide_active_pairs', 0)}/{ready_txt}  ·  "
-            f"XSEC={v31.get('xsec_legs', 0)}{tsmom_part} "
-            f"Carry={len(v31.get('carry_pairs') or [])} VBooks={v31.get('virtual_open_count', 0)}  ·  "
-            f"lev {float(vt.get('eff_gross_lev') or 0.0):.2f}x/{float(vt.get('max_gross_lev') or 3.0):.1f}x "
-            f"(scale {float(vt.get('scale') or 1.0):.2f}{vt_tag})"
-        )
     overview_lines.append(f"  {pal.dim('Errors  ')}  {err_str}")
     if issues:
         overview_lines.append(f"  {pal.dim('Issues  ')}  {pal.bold_yellow('; '.join(issues))}")
 
     blocks: List[str] = ["\n".join(overview_lines)]
 
-    # --- Positions ---
     pos_rows: List[List[str]] = []
     pos_by_pair: Dict[str, Dict[str, Any]] = {}
-    for conn, plist in sorted(account_positions.items()):
+    for _, plist in sorted(account_positions.items()):
         if not isinstance(plist, list):
             continue
         for pos in plist:
@@ -483,7 +1211,7 @@ def render_structured_status(
             entry = _to_float(pos.get("entry_price")) or 0.0
             lev = _to_float(pos.get("leverage")) or 1.0
             upnl = _to_float(pos.get("unrealized_pnl")) or 0.0
-            mark = mark_by_pair.get(pair)
+            mark = _to_float(pos.get("mark_price")) or mark_by_pair.get(pair)
             notional = amt * (mark if mark is not None else entry)
             margin = (amt * entry / lev) if (lev > 0 and entry > 0) else 0.0
             roe = (upnl / margin * 100.0) if margin > 0 else None
@@ -495,8 +1223,6 @@ def render_structured_status(
                 opened_at = _to_float(act.get("opened_at"))
                 age_lbl = _fmt_duration(now_ts - opened_at) if opened_at else "-"
                 src_cell = f"{pal.cyan(mode_lbl)} {pal.dim(age_lbl)}"
-            elif pair in v31_swap_targets:
-                src_cell = pal.cyan("V3.1_NET")
             else:
                 src_cell = pal.dim("external")
 
@@ -531,7 +1257,6 @@ def render_structured_status(
     )
     blocks.append("\n".join(pos_block))
 
-    # --- Controllers & Signals ---
     if ctrls:
         modes = {
             _signal_mode_label(info.get("custom_info") or {}, info.get("signal_mode"))
@@ -649,7 +1374,6 @@ def render_structured_status(
         )
         blocks.append("\n".join(ctrl_block))
 
-    # --- Recent Errors ---
     if err_count and errors.get("messages"):
         grouped = _dedup_error_messages(errors["messages"])
         err_block = [_render_section_header(f"RECENT ERRORS ({err_count} in last {err_window} lines)", None, pal)]
@@ -659,3 +1383,36 @@ def render_structured_status(
         blocks.append("\n".join(err_block))
 
     return "\n\n".join(blocks)
+
+
+def render_structured_status(
+    *,
+    snapshot: Dict[str, Any],
+    meta: Optional[Dict[str, Any]],
+    issues: Sequence[str],
+    errors: Dict[str, Any],
+    pal: Palette,
+    now: Optional[float] = None,
+) -> str:
+    """Render Nabot's live status snapshot as a colored terminal dashboard."""
+    now_ts = time.time() if now is None else now
+    meta_dict = meta or {}
+    v31 = snapshot.get("v31_portfolio") if isinstance(snapshot.get("v31_portfolio"), dict) else None
+    if v31 is not None:
+        return _render_portfolio_cockpit(
+            snapshot=snapshot,
+            meta=meta_dict,
+            issues=issues,
+            errors=errors,
+            pal=pal,
+            now_ts=now_ts,
+            v31=v31,
+        )
+    return _render_legacy_status(
+        snapshot=snapshot,
+        meta=meta_dict,
+        issues=issues,
+        errors=errors,
+        pal=pal,
+        now_ts=now_ts,
+    )
