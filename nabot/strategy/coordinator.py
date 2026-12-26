@@ -167,11 +167,15 @@ class StrategyCoordinator:
         market_data: MarketDataStore,
         position_manager: OKXPositionManager,
         virtual_pm: Optional[Any] = None,
+        onchain_feed: Optional[Any] = None,
+        onchain_cex_veto_enabled: bool = False,
     ):
         self.okx = okx_client
         self.market_data = market_data
         self.pm = position_manager
         self.virtual_pm = virtual_pm
+        self.onchain_feed = onchain_feed
+        self.onchain_cex_veto_enabled = bool(onchain_cex_veto_enabled)
         self.controllers: Dict[str, PairController] = {cfg.trading_pair: PairController(cfg) for cfg in pair_configs}
         self._by_id: Dict[str, PairController] = {cfg.id: self.controllers[cfg.trading_pair] for cfg in pair_configs}
         self._last_equity_refresh_ts: float = 0.0
@@ -1403,11 +1407,18 @@ class StrategyCoordinator:
                 snap = ctrl.snapshot
                 stop_pct = snap.stop_pct
                 dd_mult = self._dd_risk_mult(cfg, now)
+                oc_mult = Decimal("1")
+                if self.onchain_cex_veto_enabled and self.onchain_feed is not None:
+                    try:
+                        oc_mult = self.onchain_feed.cex_veto_multiplier(snap.mode, is_buy, now)
+                    except Exception:
+                        oc_mult = Decimal("1")
+                ctrl.processed_data["onchain_cex_mult"] = float(oc_mult)
                 cache = self.market_data.regime_cache
                 pair_corrs = cache.get("pair_corrs", {}) if isinstance(cache, dict) else {}
                 total_eq_ref = self._total_account_equity() or effective_equity
                 capped_risk = cap_swing_risk_fraction(
-                    base_eff_risk=snap.eff_risk_frac * dd_mult,
+                    base_eff_risk=snap.eff_risk_frac * dd_mult * oc_mult,
                     candidate_sign=1.0 if is_buy else -1.0,
                     candidate_corr=float(pair_corrs.get(cfg.trading_pair, 1.0 if cfg.trading_pair == "BTC-USDT" else 0.75)),
                     account_positions=self.okx.account_positions,
@@ -1697,15 +1708,30 @@ class StrategyCoordinator:
         controllers_out: Dict[str, Any] = {}
         for ctrl in self.controllers.values():
             pair = ctrl.config.trading_pair
-            active = self.pm.get_active(pair)
-            closed = self.pm.get_closed_for_pair(pair)
             mid = self.market_data.get_price_by_type(ctrl.config.connector_name, pair, PriceType.MidPrice)
             valid_mid = mid if (mid.is_finite() and mid > s_decimal_0) else s_decimal_0
 
-            realized = sum((p.realized_pnl_quote() - p.total_fees_quote for p in closed), s_decimal_0)
-            unrealized = active.unrealized_pnl_quote(valid_mid) if (active and valid_mid > s_decimal_0) else s_decimal_0
-            if active is not None:
-                realized += active.realized_pnl_quote() - active.total_fees_quote
+            if self.virtual_pm is not None:
+                active_list = self.virtual_pm.get_active_for_pair(pair)
+                closed = self.virtual_pm.get_closed_for_pair(pair)
+                realized = sum((p.realized_pnl_quote() - p.total_fees_quote for p in closed), s_decimal_0)
+                realized += sum((p.realized_pnl_quote() - p.total_fees_quote for p in active_list), s_decimal_0)
+                unrealized = (
+                    sum((p.unrealized_pnl_quote(valid_mid) for p in active_list), s_decimal_0)
+                    if valid_mid > s_decimal_0
+                    else s_decimal_0
+                )
+                active_dict = active_list[0].to_recovery_dict() if active_list else None
+                active_books = [p.to_recovery_dict() for p in active_list]
+            else:
+                active = self.pm.get_active(pair)
+                closed = self.pm.get_closed_for_pair(pair)
+                realized = sum((p.realized_pnl_quote() - p.total_fees_quote for p in closed), s_decimal_0)
+                unrealized = active.unrealized_pnl_quote(valid_mid) if (active and valid_mid > s_decimal_0) else s_decimal_0
+                if active is not None:
+                    realized += active.realized_pnl_quote() - active.total_fees_quote
+                active_dict = active.to_recovery_dict() if active else None
+                active_books = [active_dict] if active_dict is not None else []
 
             controllers_out[ctrl.config.id] = {
                 "trading_pair": pair,
@@ -1717,7 +1743,25 @@ class StrategyCoordinator:
                     "unrealized_pnl_quote": float(unrealized),
                     "global_pnl_quote": float(realized + unrealized),
                     "closed_trades": len(closed),
-                    "active": active.to_recovery_dict() if active else None,
+                    "active": active_dict,
+                    "active_books": active_books,
                 },
             }
-        return {"controllers": controllers_out}
+
+        cache = self.market_data.regime_cache if isinstance(self.market_data.regime_cache, dict) else {}
+        btc_state = cache.get("btc_state")
+        btc_4h_dir = None
+        if isinstance(btc_state, tuple) and len(btc_state) >= 2:
+            btc_4h_dir = 1 if btc_state[0] else (-1 if btc_state[1] else 0)
+        breadth = cache.get("breadth")
+        breadth_bull = float(breadth[0]) if isinstance(breadth, tuple) and len(breadth) >= 1 else None
+        breadth_bear = float(breadth[1]) if isinstance(breadth, tuple) and len(breadth) >= 2 else None
+        market_regime = {
+            "btc_4h_dir": btc_4h_dir,
+            "btc_1d_bull": cache.get("btc_1d_bull"),
+            "breadth_bull": breadth_bull,
+            "breadth_bear": breadth_bear,
+            "any_swing_regime": bool(self._any_swing_regime),
+            "has_macro_swing_open": bool(self._has_macro_swing_open),
+        }
+        return {"controllers": controllers_out, "market_regime": market_regime}

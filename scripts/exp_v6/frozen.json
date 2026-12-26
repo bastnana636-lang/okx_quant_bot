@@ -1,0 +1,52 @@
+{
+  "pick": "oc_cex_veto",
+  "eligible": [],
+  "specs": {
+    "base": {
+      "core": "base"
+    },
+    "oc_cex_veto": {
+      "core": "oc_cex_veto"
+    },
+    "oc_core_oi_all": {
+      "core": "oc_core_oi_all"
+    },
+    "combo_full_noeco_35x": {
+      "core": "oc_core_oi_all",
+      "x": "xsec_oc_dual",
+      "xw": 0.65,
+      "oc_vt": true,
+      "cap": 3.5
+    },
+    "combo_full_35x": {
+      "core": "oc_core_both",
+      "x": "xsec_oc_dual",
+      "xw": 0.65,
+      "ev": "oc_eco_rot",
+      "ew": 0.25,
+      "oc_vt": true,
+      "cap": 3.5
+    },
+    "combo_return_45x": {
+      "core": "oc_stab_short",
+      "x": "xsec_oc_dual",
+      "xw": 0.8,
+      "cw": 1.25,
+      "car": 0.6,
+      "ev": "oc_eco_rot",
+      "ew": 0.25,
+      "oc_vt": true,
+      "tv": 0.42,
+      "cap": 4.5
+    }
+  },
+  "sleeve_corr_vs_base": {
+    "aqr": 0.207,
+    "xsec_oc_add": 0.18,
+    "xsec_oc_dual": 0.152,
+    "xsec_oc_pure": -0.044,
+    "oc_cex_ev": -0.015,
+    "oc_eco_rot": -0.119,
+    "carry": 0.004
+  }
+}

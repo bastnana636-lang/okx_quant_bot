@@ -1,0 +1,14 @@
+{
+  "records": 23,
+  "unique_paths": 23,
+  "n_days": 1005,
+  "pick": "oc_cex_veto",
+  "7": {
+    "annual_log_difference": 0.00536,
+    "adjusted_p": 0.994
+  },
+  "28": {
+    "annual_log_difference": 0.00536,
+    "adjusted_p": 0.9945
+  }
+}

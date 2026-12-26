@@ -57,7 +57,38 @@ SUPPORTED_XSEC_FACTORS = frozenset({
     "basis_24",
     "neg_max14d",
     "low_idiovol",
+    "adr_act",
 })
+
+SUPPORTED_XSEC_BLEND_MODES = frozenset({"standard", "dual", "blend"})
+
+
+def _apply_dual_projection(w_t: np.ndarray, beta_row: np.ndarray) -> np.ndarray:
+    """Project active non-zero weights to dollar-neutral AND BTC-beta-neutral, preserving gross."""
+    mask = np.abs(w_t) > 1e-12
+    if int(mask.sum()) <= 2:
+        return w_t
+    b = beta_row[mask].astype(np.float64)
+    u = w_t[mask].astype(np.float64)
+    gross = float(np.abs(u).sum())
+    if gross <= 1e-12:
+        return w_t
+    u = u - np.mean(u)
+    b = b - np.mean(b)
+    denom = float(b @ b)
+    if denom > 1e-12:
+        u = u - b * (float(b @ u) / denom)
+    new_gross = float(np.abs(u).sum())
+    if new_gross > 1e-12:
+        out = np.zeros_like(w_t, dtype=np.float64)
+        out[mask] = u * (gross / new_gross)
+        return out
+    return w_t
+
+
+def _equal_group_weights(fw: Dict[str, float]) -> Dict[str, float]:
+    """Match V7 eqg branch: scale fund_* and basis_* weights to 1/3 each."""
+    return {k: (1.0 / 3.0 if k.startswith(("fund", "basis")) else v) for k, v in fw.items()}
 
 
 class Xsec4TrancheEngine:
@@ -73,6 +104,7 @@ class Xsec4TrancheEngine:
         phases: Sequence[int] = (0, 6, 12, 18),
         gross_lev: float = 1.0,
         factor_weights: Optional[Dict[str, float]] = None,
+        blend_mode: str = "standard",
     ) -> None:
         self.max_univ = int(max_univ)
         self.top_k = max(1, int(top_k))
@@ -80,6 +112,9 @@ class Xsec4TrancheEngine:
         self.rebal_hours = max(1, int(rebal_hours))
         self.phases: Tuple[int, ...] = tuple(int(p) for p in phases)
         self.gross_lev = float(gross_lev)
+        self.blend_mode = str(blend_mode).strip().lower()
+        if self.blend_mode not in SUPPORTED_XSEC_BLEND_MODES:
+            raise ValueError(f"Unsupported blend_mode '{blend_mode}' (allowed: {sorted(SUPPORTED_XSEC_BLEND_MODES)})")
         if factor_weights is None:
             self.factor_weights: Dict[str, float] = dict(DEFAULT_LEGACY_XSEC_FACTORS)
         else:
@@ -98,12 +133,26 @@ class Xsec4TrancheEngine:
         self._last_hour_processed: Dict[int, Optional[int]] = {p: None for p in self.phases}
         self._avg_weights: Dict[str, float] = {}
 
+        # Secondary equal-group branch used ONLY when blend_mode == "blend"
+        self._eqg_engine: Optional[Xsec4TrancheEngine] = None
+        if self.blend_mode == "blend":
+            self._eqg_engine = Xsec4TrancheEngine(
+                max_univ=self.max_univ,
+                top_k=self.top_k,
+                buffer_mult=self.buffer_mult,
+                rebal_hours=self.rebal_hours,
+                phases=self.phases,
+                gross_lev=self.gross_lev,
+                factor_weights=_equal_group_weights(self.factor_weights),
+                blend_mode="standard",
+            )
+
     def _config_sig(self) -> str:
         fw_items = ",".join(f"{k}:{self.factor_weights[k]:.6g}" for k in sorted(self.factor_weights.keys()))
         ph_str = ",".join(str(p) for p in self.phases)
         return (
             f"u={self.max_univ}|k={self.top_k}|b={self.buffer_mult:.4g}|"
-            f"r={self.rebal_hours}|p={ph_str}|fw={fw_items}"
+            f"r={self.rebal_hours}|p={ph_str}|m={self.blend_mode}|fw={fw_items}"
         )
 
     @property
@@ -186,6 +235,9 @@ class Xsec4TrancheEngine:
         keep_old = same_sign & (np.abs(w_t - last_vec) < 0.25 * np.maximum(np.abs(last_vec), 1e-6))
         w_t = np.where(keep_old, last_vec, w_t)
 
+        if self.blend_mode in ("dual", "blend"):
+            w_t = _apply_dual_projection(w_t, beta_row)
+
         self._last_w[ph] = {cols[j]: float(w_t[j]) for j in range(n_c) if abs(w_t[j]) > 1e-12}
 
     def update(self, panel: Dict[str, Any], *, allowed_pairs: Optional[Sequence[str]] = None) -> Dict[str, float]:
@@ -253,6 +305,12 @@ class Xsec4TrancheEngine:
                 raw_f = -eps.rolling(336, min_periods=120).max()
             elif fk == "low_idiovol":
                 raw_f = -np.log(eps_std_336)
+            elif fk == "adr_act":
+                adr_raw = panel.get("adr_act_14d")
+                if isinstance(adr_raw, pd.DataFrame) and len(adr_raw) > 0:
+                    raw_f = adr_raw.reindex(index=idx, columns=cols)
+                else:
+                    raw_f = pd.DataFrame(np.nan, index=idx, columns=cols)
             else:
                 raise ValueError(f"Unsupported XSEC factor: {fk}")
             z_f = _zscore_rows(raw_f.where(elig))
@@ -285,11 +343,19 @@ class Xsec4TrancheEngine:
         for ph in self.phases:
             for pair, w in self._last_w[ph].items():
                 combined[pair] = combined.get(pair, 0.0) + w / n_ph
-        self._avg_weights = {p: w for p, w in combined.items() if abs(w) > 1e-12}
+        primary_avg = {p: w for p, w in combined.items() if abs(w) > 1e-12}
+
+        if self._eqg_engine is not None:
+            eqg_avg = self._eqg_engine.update(panel, allowed_pairs=allowed_pairs)
+            all_keys = set(primary_avg.keys()) | set(eqg_avg.keys())
+            blended = {p: 0.5 * primary_avg.get(p, 0.0) + 0.5 * eqg_avg.get(p, 0.0) for p in all_keys}
+            self._avg_weights = {p: w for p, w in blended.items() if abs(w) > 1e-12}
+        else:
+            self._avg_weights = primary_avg
         return dict(self._avg_weights)
 
     def export_state(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "config_sig": self._config_sig(),
             "cur_long": {str(p): sorted(v) for p, v in self._cur_long.items()},
             "cur_short": {str(p): sorted(v) for p, v in self._cur_short.items()},
@@ -297,6 +363,9 @@ class Xsec4TrancheEngine:
             "last_hour_processed": {str(p): v for p, v in self._last_hour_processed.items()},
             "avg_weights": dict(self._avg_weights),
         }
+        if self._eqg_engine is not None:
+            out["eqg_state"] = self._eqg_engine.export_state()
+        return out
 
     def import_state(self, state: Dict[str, Any]) -> None:
         if not state:
@@ -320,6 +389,8 @@ class Xsec4TrancheEngine:
             if ks in (state.get("last_hour_processed") or {}):
                 val = state["last_hour_processed"][ks]
                 self._last_hour_processed[ph] = int(val) if val is not None else None
+        if self._eqg_engine is not None and isinstance(state.get("eqg_state"), dict):
+            self._eqg_engine.import_state(state["eqg_state"])
         if isinstance(state.get("avg_weights"), dict):
             self._avg_weights = {str(k): float(v) for k, v in state["avg_weights"].items()}
 

@@ -1,0 +1,19 @@
+{
+  "records": 8,
+  "unique_paths": 8,
+  "n_days": 1005,
+  "pick": "v7_cex_adr_add65",
+  "eligible": [
+    "v7_cex_adr_add65",
+    "v7_oi_cex_adr_add65",
+    "v7_cex_adr_add"
+  ],
+  "7": {
+    "annual_log_difference": 0.00775,
+    "adjusted_p": 0.7921
+  },
+  "28": {
+    "annual_log_difference": 0.00775,
+    "adjusted_p": 0.7941
+  }
+}

@@ -26,6 +26,7 @@ from nabot.config.secrets import load_okx_credentials
 from nabot.config.settings import BotConfig, load_bot_config
 from nabot.execution.position_manager import OKXPositionManager
 from nabot.execution.virtual_router import V31PortfolioRouter
+from nabot.market.onchain_feed import OnChainDataFeed
 from nabot.market.store import MarketDataStore
 from nabot.market.wide_feed import Wide1HDataFeed
 from nabot.okx import constants as C
@@ -175,9 +176,12 @@ class TradingEngine:
         )
         self.v31_feed: Optional[Wide1HDataFeed] = None
         self.v31_router: Optional[V31PortfolioRouter] = None
+        self.onchain_feed: Optional[OnChainDataFeed] = None
         v31_cfg = bot_config.portfolio_v31
         virtual_pm = None
         if v31_cfg is not None and v31_cfg.enabled:
+            if v31_cfg.onchain_enabled:
+                self.onchain_feed = OnChainDataFeed()
             self.v31_feed = Wide1HDataFeed(self.okx, v31_cfg.wide_universe)
             self.v31_router = V31PortfolioRouter(
                 v31_cfg,
@@ -187,6 +191,7 @@ class TradingEngine:
                 ledger=self.ledger,
                 alerts=self.alerts,
                 on_virtual_closed=lambda vp: self._on_virtual_closed(vp),
+                onchain_feed=self.onchain_feed,
             )
             if v31_cfg.virtual_books:
                 virtual_pm = self.v31_router.virtual_pm
@@ -197,6 +202,8 @@ class TradingEngine:
             self.market_data,
             self.position_manager,
             virtual_pm=virtual_pm,
+            onchain_feed=self.onchain_feed,
+            onchain_cex_veto_enabled=bool(v31_cfg.onchain_cex_veto_enabled) if (v31_cfg is not None and v31_cfg.enabled) else False,
         )
         def _on_pos_closed(pos) -> None:
             self.coordinator.notify_position_closed(pos)
@@ -204,7 +211,9 @@ class TradingEngine:
 
         self.position_manager._on_position_closed = _on_pos_closed
         self._v31_preload_task: Optional[asyncio.Task[None]] = None
+        self._onchain_refresh_task: Optional[asyncio.Task[None]] = None
         self._last_v31_refresh: float = 0.0
+        self._last_onchain_refresh: float = 0.0
 
         self._stop_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
@@ -321,6 +330,12 @@ class TradingEngine:
                 name="nabot-v31-preload",
             )
             self._last_v31_refresh = time.time()
+        if self.onchain_feed is not None:
+            self._onchain_refresh_task = asyncio.create_task(
+                self.onchain_feed.refresh(),
+                name="nabot-onchain-refresh",
+            )
+            self._last_onchain_refresh = time.time()
         self._load_drawdown_state()
         self._load_cooldown_state()
         if self.v31_router is None or not self.v31_router.cfg.virtual_books:
@@ -480,6 +495,7 @@ class TradingEngine:
                         "side": pos.position_side.name,
                         "amount": abs(float(pos.amount)),
                         "entry_price": float(pos.entry_price),
+                        "mark_price": float(pos.mark_price) if pos.mark_price > 0 else None,
                         "unrealized_pnl": float(pos.unrealized_pnl),
                         "leverage": float(pos.leverage),
                     }
@@ -506,6 +522,10 @@ class TradingEngine:
         }
         if running:
             snapshot["balances"] = balances
+            snapshot["account_summary"] = {
+                "total_equity_usd": float(self.okx.get_total_equity_usd()),
+                "available_usdt": float(self.okx.get_available_balance("USDT")),
+            }
             snapshot["account_positions"] = {self.okx.name: positions}
             snapshot["strategy_data"] = self.coordinator.get_structured_status()
             if self.v31_router is not None:
@@ -729,6 +749,15 @@ class TradingEngine:
                                 self._v31_preload_task = asyncio.create_task(
                                     self.v31_feed.refresh_latest(include_spot_tickers=self.v31_router.carry_active),
                                     name="nabot-v31-refresh",
+                                )
+                    if self.onchain_feed is not None and self.v31_router is not None:
+                        refresh_s = float(self.v31_router.cfg.onchain_refresh_hours) * 3600.0
+                        if (now - self._last_onchain_refresh) >= refresh_s:
+                            if self._onchain_refresh_task is None or self._onchain_refresh_task.done():
+                                self._last_onchain_refresh = now
+                                self._onchain_refresh_task = asyncio.create_task(
+                                    self.onchain_feed.refresh(),
+                                    name="nabot-onchain-refresh",
                                 )
                     await self._check_drawdown_limits()
                     await self._maybe_reconcile(now)

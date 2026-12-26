@@ -590,6 +590,7 @@ class V31PortfolioRouter:
         ledger: Optional[LedgerDB] = None,
         alerts: Optional[AlertDispatcher] = None,
         on_virtual_closed: Optional[Callable[[VirtualPosition], None]] = None,
+        onchain_feed: Optional[Any] = None,
     ) -> None:
         self.cfg = cfg
         self.okx = okx_client
@@ -597,6 +598,7 @@ class V31PortfolioRouter:
         self.wide_feed = wide_feed
         self.ledger = ledger
         self.alerts = alerts
+        self.onchain_feed = onchain_feed
 
         self.virtual_pm = VirtualPositionManager(market_data, on_position_closed=on_virtual_closed)
         self.xsec_engine = Xsec4TrancheEngine(
@@ -606,6 +608,7 @@ class V31PortfolioRouter:
             rebal_hours=cfg.xsec_rebal_hours,
             phases=cfg.xsec_tranche_phases,
             factor_weights=cfg.xsec_factor_weights,
+            blend_mode=cfg.xsec_blend_mode,
         )
         self.tsmom_engine = TsmomLongOnlyEngine(
             allowed_pairs=CORE_11_PAIRS,
@@ -643,6 +646,8 @@ class V31PortfolioRouter:
         self._last_reconcile_ts: float = 0.0
         self._last_targets_swap: Dict[str, float] = {}
         self._last_targets_spot: Dict[str, float] = {}
+        self._last_sleeve_swap_usd: Dict[str, Dict[str, float]] = {}
+        self._last_equity_usd: float = 0.0
         self._last_raw_gross_lev: float = 0.0
         self._last_eff_gross_lev: float = 0.0
 
@@ -765,6 +770,8 @@ class V31PortfolioRouter:
         latest_h = int((idx[-1] - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(hours=1))
         if self._last_overlay_hour == latest_h:
             return False
+        if self.onchain_feed is not None and "adr_act" in self.xsec_engine.factor_weights:
+            panel["adr_act_14d"] = self.onchain_feed.adr_act_14d_matrix(idx, list(panel["ret"].columns))
         self.xsec_engine.update(panel)
         if self.cfg.tsmom_lo_weight > 0.0:
             self.tsmom_engine.update(panel)
@@ -785,6 +792,10 @@ class V31PortfolioRouter:
 
         swap_notional: Dict[str, float] = {}
         spot_notional: Dict[str, float] = {}
+        core_raw: Dict[str, float] = {}
+        xsec_raw: Dict[str, float] = {}
+        tsmom_raw: Dict[str, float] = {}
+        carry_raw: Dict[str, float] = {}
 
         # 1. Core 5m virtual sub-books (converted to signed USD notional using ref price)
         core_w = float(self.cfg.core_weight)
@@ -792,19 +803,25 @@ class V31PortfolioRouter:
             for pair, qty in self.virtual_pm.net_target_quantities().items():
                 px = self._ref_swap_price(pair)
                 if px is not None and px > s_decimal_0:
-                    swap_notional[pair] = swap_notional.get(pair, 0.0) + float(qty * px) * core_w
+                    val = float(qty * px) * core_w
+                    core_raw[pair] = core_raw.get(pair, 0.0) + val
+                    swap_notional[pair] = swap_notional.get(pair, 0.0) + val
 
         # 2. XSEC 4-tranche (weight 0.30)
         xsec_w = float(self.cfg.xsec_4tr_weight)
         if xsec_w > 0.0:
             for pair, wt in self.xsec_engine.current_weights.items():
-                swap_notional[pair] = swap_notional.get(pair, 0.0) + wt * xsec_w * eq_f
+                val = wt * xsec_w * eq_f
+                xsec_raw[pair] = xsec_raw.get(pair, 0.0) + val
+                swap_notional[pair] = swap_notional.get(pair, 0.0) + val
 
         # 3. TSMOM long-only (weight 0.20)
         tsm_w = float(self.cfg.tsmom_lo_weight)
         if tsm_w > 0.0:
             for pair, wt in self.tsmom_engine.current_weights.items():
-                swap_notional[pair] = swap_notional.get(pair, 0.0) + wt * tsm_w * eq_f
+                val = wt * tsm_w * eq_f
+                tsmom_raw[pair] = tsmom_raw.get(pair, 0.0) + val
+                swap_notional[pair] = swap_notional.get(pair, 0.0) + val
 
         # 4. Delta-Neutral Carry (weight 0.30; Spot Long + Perp Short ONLY when carry_active)
         car_w = float(self.cfg.carry_weight) if self.carry_active else 0.0
@@ -813,12 +830,15 @@ class V31PortfolioRouter:
             for pair, wt in spot_wt_map.items():
                 spot_notional[pair] = spot_notional.get(pair, 0.0) + wt * car_w * eq_f
             for pair, wt in perp_wt_map.items():
-                swap_notional[pair] = swap_notional.get(pair, 0.0) + wt * car_w * eq_f
+                val = wt * car_w * eq_f
+                carry_raw[pair] = carry_raw.get(pair, 0.0) + val
+                swap_notional[pair] = swap_notional.get(pair, 0.0) + val
 
         # Compute raw gross leverage across SWAP + SPOT
         raw_gross_usd = sum(abs(v) for v in swap_notional.values()) + sum(abs(v) for v in spot_notional.values())
         raw_gross_lev = raw_gross_usd / eq_f
         scale = self.vol_target.compute_scale(raw_gross_lev, now_s=now_s)
+        self._last_equity_usd = eq_f
         self._last_raw_gross_lev = raw_gross_lev
         self._last_eff_gross_lev = raw_gross_lev * scale
 
@@ -838,6 +858,12 @@ class V31PortfolioRouter:
 
         self._last_targets_swap = {p: round(float(v * scale), 2) for p, v in swap_notional.items() if abs(v * scale) >= 1.0}
         self._last_targets_spot = {p: round(float(v * scale), 2) for p, v in spot_notional.items() if abs(v * scale) >= 1.0}
+        self._last_sleeve_swap_usd = {
+            "core": {p: round(float(v * scale), 2) for p, v in core_raw.items() if abs(v * scale) >= 1.0},
+            "xsec": {p: round(float(v * scale), 2) for p, v in xsec_raw.items() if abs(v * scale) >= 1.0},
+            "tsmom": {p: round(float(v * scale), 2) for p, v in tsmom_raw.items() if abs(v * scale) >= 1.0},
+            "carry": {p: round(float(v * scale), 2) for p, v in carry_raw.items() if abs(v * scale) >= 1.0},
+        }
         return target_swap_qty, target_spot_qty
 
     async def on_tick(self, now: float) -> None:
@@ -1084,7 +1110,61 @@ class V31PortfolioRouter:
                 logger.warning("V3.1 catastrophe stop failed for %s: %s", pair, exc)
 
     def get_status_summary(self) -> Dict[str, Any]:
+        now_s = time.time()
         spot_w, _ = self.carry_engine.current_weights()
+        vbooks_detail: List[Dict[str, Any]] = []
+        for vp in self.virtual_pm.books.values():
+            mark_px = self._ref_swap_price(vp.trading_pair)
+            upnl_val = float(vp.unrealized_pnl_quote(mark_px)) if (mark_px is not None and mark_px > s_decimal_0) else 0.0
+            orig_q = vp.filled_amount if vp.filled_amount > s_decimal_0 else vp.spec.amount
+            vbooks_detail.append(
+                {
+                    "pair": vp.trading_pair,
+                    "book": vp.book_key,
+                    "mode": vp.spec.mode,
+                    "side": vp.spec.side.name,
+                    "status": vp.status.value,
+                    "qty": float(vp.remaining_amount),
+                    "orig_qty": float(orig_q),
+                    "entry": float(vp.entry_price),
+                    "mark": float(mark_px) if mark_px is not None else None,
+                    "upnl": round(upnl_val, 4),
+                    "realized": round(float(vp.realized_quote), 4),
+                    "peak_pct": float(vp.peak_gross_pnl_pct) if vp.peak_gross_pnl_pct is not None else None,
+                    "sl_floor_pct": float(vp.effective_sl_floor_pct) if vp.effective_sl_floor_pct is not None else None,
+                    "tp1": vp.tp1_done,
+                    "tp2": vp.tp2_partial_done,
+                    "soft_be": vp.soft_be_triggered,
+                    "b3_handoff": vp.b3_handed_off,
+                    "opened_at": vp.opened_at or vp.created_at,
+                }
+            )
+        xsec_weights = self.xsec_engine.current_weights
+        xsec_tranche_counts = {
+            p: sum(1 for ph_w in self.xsec_engine._last_w.values() if p in ph_w)
+            for p in xsec_weights
+        }
+        managed_spot_usd: Dict[str, float] = {}
+        for p, q in self.managed_spot_qty.items():
+            px = self._ref_spot_price(p)
+            if px is not None and px > s_decimal_0:
+                managed_spot_usd[p] = round(float(q * px), 2)
+        pending_swap = {
+            p: {
+                "side": pno.order.trade_type.name,
+                "order_type": pno.order.order_type.name,
+                "age_s": round(max(0.0, now_s - pno.placed_at), 1),
+            }
+            for p, pno in self.pending_swap_orders.items()
+        }
+        pending_spot = {
+            p: {
+                "side": pno.order.trade_type.name,
+                "order_type": pno.order.order_type.name,
+                "age_s": round(max(0.0, now_s - pno.placed_at), 1),
+            }
+            for p, pno in self.pending_spot_orders.items()
+        }
         return {
             "version": self.cfg.version,
             "virtual_books": self.cfg.virtual_books,
@@ -1092,33 +1172,41 @@ class V31PortfolioRouter:
             "carry_active": self.carry_active,
             "wide_active_pairs": len(self.wide_feed.active_pairs),
             "wide_ready": self.wide_feed.ready,
+            "equity_usd": round(self._last_equity_usd, 2) if self._last_equity_usd > 0 else None,
+            "weights": {
+                "core": self.cfg.core_weight,
+                "xsec": self.cfg.xsec_4tr_weight,
+                "tsmom": self.cfg.tsmom_lo_weight,
+                "carry": self.cfg.carry_weight,
+            },
             "virtual_open_count": len(self.virtual_pm.books),
-            "virtual_books_detail": [
-                {
-                    "pair": vp.trading_pair,
-                    "book": vp.book_key,
-                    "side": vp.spec.side.name,
-                    "status": vp.status.value,
-                    "qty": float(vp.remaining_amount),
-                    "entry": float(vp.entry_price),
-                    "tp1": vp.tp1_done,
-                    "tp2": vp.tp2_partial_done,
-                }
-                for vp in self.virtual_pm.books.values()
-            ],
-            "xsec_legs": len(self.xsec_engine.current_weights),
+            "virtual_books_detail": vbooks_detail,
+            "xsec_legs": len(xsec_weights),
+            "xsec_long_count": sum(1 for w in xsec_weights.values() if w > 0),
+            "xsec_short_count": sum(1 for w in xsec_weights.values() if w < 0),
+            "xsec_tranche_counts": xsec_tranche_counts,
+            "xsec_tranche_phases": list(self.cfg.xsec_tranche_phases),
+            "xsec_blend_mode": self.cfg.xsec_blend_mode,
+            "onchain": self.onchain_feed.get_status(now_s) if self.onchain_feed is not None else None,
             "tsmom_legs": len(self.tsmom_engine.current_weights),
             "carry_pairs": sorted(spot_w.keys()) if self.carry_active else [],
             "managed_spot_pairs": {p: float(q) for p, q in self.managed_spot_qty.items()},
+            "managed_spot_usd": managed_spot_usd,
+            "pending_orders": {"swap": pending_swap, "spot": pending_spot},
+            "disaster_stops": sorted(self.disaster_algos.keys()),
             "vol_target": {
                 "mode": self.cfg.vol_target_mode,
                 "target_vol": self.cfg.target_vol,
+                "rebal_hours": self.cfg.vol_rebal_hours,
+                "min_scale": self.cfg.min_vol_scale,
+                "max_scale": self.cfg.max_vol_scale,
                 "est_ann_vol": self.vol_target.last_est_ann_vol,
                 "scale": round(self.vol_target.last_scale, 3),
                 "max_gross_lev": self.cfg.max_gross_lev,
                 "raw_gross_lev": round(self._last_raw_gross_lev, 3),
                 "eff_gross_lev": round(self._last_eff_gross_lev, 3),
             },
+            "sleeve_swap_usd": {k: dict(v) for k, v in self._last_sleeve_swap_usd.items()},
             "targets_swap_usd": dict(self._last_targets_swap),
             "targets_spot_usd": dict(self._last_targets_spot),
         }

@@ -84,6 +84,10 @@ class PortfolioV31Config(BaseModel):
     xsec_rebal_hours: int = Field(default=24, ge=4, le=168)
     xsec_tranche_phases: List[int] = Field(default_factory=lambda: [0, 6, 12, 18])
     xsec_factor_weights: Optional[Dict[str, float]] = None
+    xsec_blend_mode: str = Field(default="standard")
+    onchain_enabled: bool = Field(default=False)
+    onchain_cex_veto_enabled: bool = Field(default=False)
+    onchain_refresh_hours: int = Field(default=6, ge=1, le=24)
     tsmom_target_vol: float = Field(default=0.22, ge=0.01, le=2.0)
     tsmom_max_gross_lev: float = Field(default=1.5, gt=0.0, le=5.0)
     tsmom_rebal_hours: int = Field(default=4, ge=1, le=24)
@@ -114,12 +118,21 @@ class PortfolioV31Config(BaseModel):
             raise ValueError("xsec_tranche_phases cannot be empty")
         return [int(p) for p in value]
 
+    @field_validator("xsec_blend_mode")
+    @classmethod
+    def _validate_xsec_blend_mode(cls, value: str) -> str:
+        val = str(value).strip().lower()
+        allowed = {"standard", "dual", "blend"}
+        if val not in allowed:
+            raise ValueError(f"Unsupported xsec_blend_mode '{value}' (allowed: {sorted(allowed)})")
+        return val
+
     @field_validator("xsec_factor_weights")
     @classmethod
     def _validate_xsec_factor_weights(cls, value: Optional[Dict[str, float]]) -> Optional[Dict[str, float]]:
         if value is None:
             return None
-        allowed = {"mom_120", "rev_12", "fund_24", "fund_72", "basis_24", "neg_max14d", "low_idiovol"}
+        allowed = {"mom_120", "rev_12", "fund_24", "fund_72", "basis_24", "neg_max14d", "low_idiovol", "adr_act"}
         cleaned: Dict[str, float] = {}
         for k, v in value.items():
             ks = str(k).strip()

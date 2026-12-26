@@ -13,10 +13,10 @@ controllers_config:
   - conf_okx_pmm_zec.yml
 portfolio_v31:
   enabled: true
-  version: "V4_Balanced_Champion"
+  version: "V7_CEX_ADR_Blend65"
   virtual_books: true
   core_weight: 1.00
-  xsec_4tr_weight: 0.55
+  xsec_4tr_weight: 0.65
   carry_weight: 0.50
   tsmom_lo_weight: 0.00
   vol_target_mode: "downside_ewma"
@@ -31,6 +31,7 @@ portfolio_v31:
   xsec_buffer_mult: 2.2
   xsec_rebal_hours: 24
   xsec_tranche_phases: [0, 6, 12, 18]
+  xsec_blend_mode: "blend"
   xsec_factor_weights:
     mom_120: 1.0
     fund_72: 0.5
@@ -38,6 +39,10 @@ portfolio_v31:
     basis_24: 0.5
     neg_max14d: 0.5
     low_idiovol: 0.5
+    adr_act: 0.5
+  onchain_enabled: true
+  onchain_cex_veto_enabled: true
+  onchain_refresh_hours: 6
   tsmom_target_vol: 0.22
   tsmom_max_gross_lev: 1.5
   tsmom_rebal_hours: 4

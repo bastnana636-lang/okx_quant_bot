@@ -1,0 +1,13 @@
+candidate,core,window,trades,win_pct,mean_bp,win_bp,loss_bp,net_core_usdt
+base,base,bear,278,36.69,-11.61,213.67,-142.18,-3103.12
+base,base,main,656,50.0,35.43,212.82,-141.97,246275.29
+oc_cex_veto,oc_cex_veto,bear,278,36.69,-11.61,213.68,-142.18,-3017.0
+oc_cex_veto,oc_cex_veto,main,657,49.92,35.14,212.82,-142.0,248337.63
+oc_core_oi_all,oc_core_oi_all,bear,278,36.69,-11.61,213.67,-142.17,-2941.98
+oc_core_oi_all,oc_core_oi_all,main,655,50.08,35.49,212.82,-142.39,193050.78
+combo_full_noeco_35x,oc_core_oi_all,bear,278,36.69,-11.61,213.67,-142.17,-2941.98
+combo_full_noeco_35x,oc_core_oi_all,main,655,50.08,35.49,212.82,-142.39,193050.78
+combo_full_35x,oc_core_both,bear,278,36.69,-11.59,213.68,-142.14,-3008.53
+combo_full_35x,oc_core_both,main,658,49.85,34.94,212.82,-141.86,194183.9
+combo_return_45x,oc_stab_short,bear,278,36.69,-11.59,213.68,-142.14,-3094.97
+combo_return_45x,oc_stab_short,main,657,49.92,35.14,212.82,-142.0,193123.67

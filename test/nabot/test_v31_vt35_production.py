@@ -100,10 +100,10 @@ def test_production_config_v31_vt35_fixed():
     assert cfg.portfolio_v31 is not None
     v = cfg.portfolio_v31
     assert v.enabled is True
-    assert v.version == "V4_Balanced_Champion"
+    assert v.version == "V7_CEX_ADR_Blend65"
     assert v.virtual_books is True
     assert v.core_weight == 1.00
-    assert v.xsec_4tr_weight == 0.55
+    assert v.xsec_4tr_weight == 0.65
     assert v.carry_weight == 0.50
     assert v.tsmom_lo_weight == 0.00
     assert v.vol_target_mode == "downside_ewma"
@@ -113,6 +113,7 @@ def test_production_config_v31_vt35_fixed():
     assert v.max_gross_lev == 3.5
     assert v.xsec_buffer_mult == 2.2
     assert v.xsec_tranche_phases == [0, 6, 12, 18]
+    assert v.xsec_blend_mode == "blend"
     assert v.xsec_factor_weights == {
         "mom_120": 1.0,
         "fund_72": 0.5,
@@ -120,7 +121,11 @@ def test_production_config_v31_vt35_fixed():
         "basis_24": 0.5,
         "neg_max14d": 0.5,
         "low_idiovol": 0.5,
+        "adr_act": 0.5,
     }
+    assert v.onchain_enabled is True
+    assert v.onchain_cex_veto_enabled is True
+    assert v.onchain_refresh_hours == 6
     assert v.overlay_leverage == 5
     assert len(v.wide_universe) == 35
     assert len(cfg.all_swap_pairs) == 35
@@ -139,7 +144,7 @@ def test_cli_validate_shows_v31():
     runner = CliRunner()
     res = runner.invoke(cli_app, ["validate", "--config", "conf_okx_multi.yml"])
     assert res.exit_code == 0, res.output
-    assert "V4_Balanced_Champion" in res.output
+    assert "V7_CEX_ADR_Blend65" in res.output
     assert "vt_mode=downside_ewma" in res.output
     assert "target_vol=0.32" in res.output
     assert "max_gross_lev=3.5x" in res.output
