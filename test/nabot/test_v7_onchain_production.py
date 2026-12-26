@@ -191,3 +191,68 @@ def test_config_validation_for_v7():
         assert False, "expected ValueError"
     except Exception:
         pass
+
+
+def test_okx_format_decimal_plain_avoids_scientific_notation():
+    from nabot.okx.client import _format_decimal_plain
+
+    assert _format_decimal_plain(Decimal("20")) == "20"
+    assert _format_decimal_plain(Decimal("20").normalize()) == "20"
+    assert _format_decimal_plain(Decimal("1250").normalize()) == "1250"
+    assert _format_decimal_plain(Decimal("0.0100")) == "0.01"
+    assert _format_decimal_plain(Decimal("0.0000010")) == "0.000001"
+    assert _format_decimal_plain(Decimal("0.000")) == "0"
+    for v in (Decimal("20"), Decimal("100"), Decimal("1250"), Decimal("10000")):
+        out = _format_decimal_plain(v)
+        assert "E" not in out and "e" not in out
+
+
+def test_router_adopts_existing_disaster_stops_without_recreating():
+    from unittest.mock import AsyncMock
+    from nabot.execution.virtual_router import V31PortfolioRouter
+    from nabot.market.store import MarketDataStore
+    from nabot.market.wide_feed import Wide1HDataFeed
+    from nabot.okx.client import OKXPerpClient
+    from nabot.types import ExchangePosition, PositionSide, TradingRule
+
+    okx = OKXPerpClient(api_key="k", secret_key="s", passphrase="p", trading_pairs=["ATOM-USDT", "TRX-USDT", "AVAX-USDT"])
+    for p, ct in [("ATOM-USDT", Decimal("1")), ("TRX-USDT", Decimal("1000")), ("AVAX-USDT", Decimal("1"))]:
+        okx._contract_sizes[p] = ct
+        okx.trading_rules[p] = TradingRule(
+            trading_pair=p,
+            inst_id=f"{p}-SWAP",
+            contract_size=ct,
+            min_order_size=ct,
+            min_price_increment=Decimal("0.0001"),
+            min_base_amount_increment=ct,
+        )
+    okx.account_positions = {
+        "ATOM-USDT:NET": ExchangePosition(trading_pair="ATOM-USDT", position_side=PositionSide.LONG, amount=Decimal("5"), entry_price=Decimal("0.95"), unrealized_pnl=Decimal("0"), leverage=Decimal("5")),
+        "TRX-USDT:NET": ExchangePosition(trading_pair="TRX-USDT", position_side=PositionSide.LONG, amount=Decimal("250"), entry_price=Decimal("0.28"), unrealized_pnl=Decimal("0"), leverage=Decimal("5")),
+        "AVAX-USDT:NET": ExchangePosition(trading_pair="AVAX-USDT", position_side=PositionSide.SHORT, amount=Decimal("-3"), entry_price=Decimal("5.74"), unrealized_pnl=Decimal("0"), leverage=Decimal("5")),
+    }
+    okx.fetch_pending_disaster_stops = AsyncMock(return_value=[
+        {"algo_id": "111", "trading_pair": "ATOM-USDT", "trigger_price": Decimal("0.80"), "is_nabot": False},
+        {"algo_id": "222", "trading_pair": "TRX-USDT", "trigger_price": Decimal("0.23"), "is_nabot": True},
+        {"algo_id": "333", "trading_pair": "LINK-USDT", "trigger_price": Decimal("6.50"), "is_nabot": True},  # orphan
+    ])
+    okx.cancel_algo_orders = AsyncMock()
+    okx.place_disaster_stop = AsyncMock(return_value="444")
+
+    cfg = PortfolioV31Config(enabled=True, wide_universe=["ATOM-USDT", "TRX-USDT", "AVAX-USDT", "LINK-USDT"])
+    router = V31PortfolioRouter(cfg, okx, MarketDataStore(okx, []), Wide1HDataFeed(okx, cfg.wide_universe))
+    asyncio.run(router._sync_catastrophe_stops())
+
+    # Adopted ATOM (external) and TRX (nabot), cancelled orphaned LINK (nabot), placed AVAX (new)
+    assert router.disaster_algos["ATOM-USDT"][0] == "external:111"
+    assert router.disaster_algos["TRX-USDT"][0] == "222"
+    assert router.disaster_algos["AVAX-USDT"][0] == "444"
+    okx.cancel_algo_orders.assert_awaited_once_with([("LINK-USDT", "333")])
+    okx.place_disaster_stop.assert_awaited_once()
+
+    # Closing ATOM clears it locally WITHOUT calling cancel on OKX (external stop)
+    okx.account_positions.pop("ATOM-USDT:NET")
+    okx.cancel_algo_orders.reset_mock()
+    asyncio.run(router._sync_catastrophe_stops())
+    assert "ATOM-USDT" not in router.disaster_algos
+    okx.cancel_algo_orders.assert_not_awaited()

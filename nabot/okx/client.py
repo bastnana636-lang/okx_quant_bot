@@ -73,6 +73,17 @@ def inst_id_to_pair(inst_id: str) -> str:
     return inst_id.removesuffix("-SWAP")
 
 
+def _format_decimal_plain(value: Decimal) -> str:
+    """Format a Decimal without scientific notation (e.g. 20 -> '20', 1250 -> '1250', 0.0100 -> '0.01').
+
+    OKX v5 rejects scientific notation like '2E+1' or '1.25E+3' with 'Parameter sz error'.
+    """
+    txt = format(Decimal(str(value)).normalize(), "f")
+    if "." in txt:
+        txt = txt.rstrip("0").rstrip(".")
+    return txt or "0"
+
+
 def is_valid_linear_swap(instrument: Dict[str, Any]) -> bool:
     return (
         instrument.get("instType") == "SWAP"
@@ -852,10 +863,10 @@ class OKXPerpClient:
             "ordType": C.ORDER_TYPE_MAP[order_type],
             "instId": pair_to_inst_id(trading_pair),
             "side": "buy" if side == TradeType.BUY else "sell",
-            "sz": str(self.format_amount_to_size(trading_pair, q_amount)),
+            "sz": _format_decimal_plain(self.format_amount_to_size(trading_pair, q_amount)),
         }
         if order_type.is_limit_type():
-            payload["px"] = str(q_price)
+            payload["px"] = _format_decimal_plain(q_price)
         if self.position_mode == PositionMode.HEDGE:
             if position_action == PositionAction.OPEN:
                 payload["posSide"] = "long" if side == TradeType.BUY else "short"
@@ -935,13 +946,13 @@ class OKXPerpClient:
             "ordType": C.ORDER_TYPE_MAP[order_type],
             "instId": trading_pair,  # SPOT instId has NO -SWAP suffix
             "side": "buy" if side == TradeType.BUY else "sell",
-            "sz": str(q_amount.normalize()),
+            "sz": _format_decimal_plain(q_amount),
         }
         if order_type == OrderType.MARKET:
             # Critical OKX v5 rule: force base_ccy so BUY market sz is always base asset qty
             payload["tgtCcy"] = "base_ccy"
         elif order_type.is_limit_type():
-            payload["px"] = str(q_price)
+            payload["px"] = _format_decimal_plain(q_price)
 
         try:
             resp = await self.rest_request("POST", C.EP_PLACE_ORDER, data=payload, auth_required=True)
@@ -1204,7 +1215,7 @@ class OKXPerpClient:
             "tdMode": "cross",
             "side": close_side,
             "ordType": "conditional",
-            "slTriggerPx": str(px),
+            "slTriggerPx": format(px, "f"),
             "slOrdPx": "-1",
             "slTriggerPxType": "mark",
             "closeFraction": "1",
@@ -1231,8 +1242,18 @@ class OKXPerpClient:
         for idx in range(0, len(items), 10):
             await self.rest_request("POST", C.EP_CANCEL_ALGOS, data=items[idx : idx + 10], auth_required=True)
 
-    async def fetch_pending_disaster_stops(self) -> List[Dict[str, Any]]:
-        """Return pending conditional algo orders created by nabot (``algoClOrdId`` prefix)."""
+    async def fetch_pending_disaster_stops(
+        self,
+        *,
+        include_all_close_fraction: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Return pending conditional algo orders on OKX SWAP.
+
+        By default returns only nabot-owned stops (matching ``DISASTER_ALGO_PREFIX``).
+        When ``include_all_close_fraction=True``, also includes external full-position
+        (``closeFraction == '1'``) conditional orders with ``is_nabot=False`` so routers
+        can adopt them and avoid OKX's 'only place 1 TP/SL order' rejection loop.
+        """
         resp = await self.rest_request(
             "GET",
             C.EP_ALGO_PENDING,
@@ -1241,13 +1262,17 @@ class OKXPerpClient:
         )
         out = []
         for row in resp.get("data") or []:
-            if str(row.get("algoClOrdId") or "").startswith(C.DISASTER_ALGO_PREFIX):
+            cl_id = str(row.get("algoClOrdId") or "")
+            is_nabot = cl_id.startswith(C.DISASTER_ALGO_PREFIX)
+            is_full_close = str(row.get("closeFraction") or "") == "1"
+            if is_nabot or (include_all_close_fraction and is_full_close):
                 out.append(
                     {
                         "algo_id": str(row.get("algoId")),
                         "trading_pair": inst_id_to_pair(str(row.get("instId") or "")),
                         "trigger_price": Decimal(str(row.get("slTriggerPx") or "0")),
-                        "algo_client_id": str(row.get("algoClOrdId")),
+                        "algo_client_id": cl_id,
+                        "is_nabot": is_nabot,
                     }
                 )
         return out
