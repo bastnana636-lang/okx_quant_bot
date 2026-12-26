@@ -1,16 +1,18 @@
-# nabot — OKX 多引擎永续合约量化交易系统
+# nabot — OKX 多引擎组合量化交易系统
 
-基于纯 Python 自研轻量引擎 **Nabot Native 2.0** 打造的本地 OKX 永续合约多币种量化交易系统（**零 Hummingbot 依赖、零 Cython / C++ 编译、无需 Docker Desktop**，直接运行于本机 Python `.venv`）。采用严格零未来函数（Zero Lookahead）的因果时序设计，实盘默认以 **4H 多周期结构 + BTC 共振 + 11 币种全市场广度过滤** 的双向顺势波段引擎（`human_swing`）为核心，并在非单边震荡期正交叠加 **局部均值回归 (`CHOP_MR`)** 与 **资金费率极值逆向 Carry (`CHOP_B3`)** 引擎；配套全真历史回测模拟器、macOS/Windows 原生安装包与完整单元测试套件。
+基于纯 Python 自研轻量引擎 **Nabot Native 2.0** 打造的本地 / 服务器 OKX 永续合约多币种量化交易系统（**零 Hummingbot 依赖、零 Cython / C++ 编译、无需 Docker Desktop**，直接运行于本机 Python `.venv`）。
+
+系统采用严格零未来函数（Zero Lookahead）的因果时序设计，当前实盘默认运行 **`V4_Balanced_Champion`** 多引擎组合架构：以 **Core 11 币种 5m 多策略引擎** 为底座，通过 **虚拟子账本与统一净额路由** 正交叠加 **35 币种 AQR 6 因子 4 分批截面策略 (`XSEC_4TR`)** 与 **Delta 中性期现套利 (`Carry`)**，并由 **Downside EWMA 波动率目标 (`VT32`, 硬杠杆上限 `3.5x`)** 统一控盘；配套全真历史因果回测模拟器、Linux `systemd` 部署脚本、macOS/Windows 原生安装包与完整单元测试套件。
 
 ---
 
 ## 目录
 
-- [核心特性与策略引擎](#核心特性与策略引擎)
+- [核心架构与策略引擎 (`V4_Balanced_Champion`)](#核心架构与策略引擎-v4_balanced_champion)
 - [项目结构](#项目结构)
 - [支持交易对与实盘默认配置](#支持交易对与实盘默认配置)
 - [快速开始](#快速开始)
-- [常用命令 (Makefile 与原生启动器)](#常用命令-makefile-与原生启动器)
+- [常用命令 (Makefile / CLI / 原生启动器)](#常用命令-makefile--cli--原生启动器)
 - [本地因果回测 (`okx_human_trader.py`)](#本地因果回测-okx_human_traderpy)
 - [风控与执行保护机制](#风控与执行保护机制)
 - [单元测试](#单元测试)
@@ -18,27 +20,46 @@
 
 ---
 
-## 核心特性与策略引擎
+## 核心架构与策略引擎 (`V4_Balanced_Champion`)
 
-实盘核心控制器 [`PMMSimpleController`](controllers/market_making/pmm_simple.py) 支持三种信号模式（`signal_mode`: `human_swing`、`reversion`、`momentum`）。当前 [`conf/scripts/conf_okx_multi.yml`](conf/scripts/conf_okx_multi.yml) 与 11 个品种配置全部默认运行 **`human_swing` 多引擎正交组合**：
+实盘编排由 [`conf/scripts/conf_okx_multi.yml`](conf/scripts/conf_okx_multi.yml) 与 11 个 Core 品种配置驱动，在 [`nabot/strategy/coordinator.py`](nabot/strategy/coordinator.py) 与 [`nabot/execution/virtual_router.py`](nabot/execution/virtual_router.py) 中分为两层协同运行：
 
-1. **主引擎：多周期共振双向波段 (`SWING` / `human_swing`)**
-   - **因果多周期体制过滤**：仅读取已收盘的高周期 K 线（`4h`、`1h`、`15m`、`5m`），跨控制器共享缓存市场状态。做多需同时满足本币种 `4H Close > EMA20 > EMA50` 且 `EMA20` 上行、BTC 4H 同向共振（`require_btc_4h: true`）、11 币种全市场广度 `>= 60%`（`Close_1h > EMA20_1h` 且 `Close_4h > EMA20_4h`）及 12h 截面中位收益为正（做空反之）。
-   - **5m 顺势回踩动能入场**：在趋势体制放行后，捕捉 5m K 线在 `EMA144 / EMA288` 趋势排列下回踩 `EMA12 / EMA36` 企稳收阳（或承压收阴）、配合 `MACD` 柱线与 `RSI(9)` 动能的信号，通过 `LIMIT_MAKER` 挂单入场（可选 `max_dist_e144_atr15` 防追尾过滤，C5 实盘默认设为 `0` 关闭，避免误杀慢牛与深回踩趋势单）。
-   - **等风险定仓、相关性风险预算与动态降仓**：单笔风险预算为可用权益的 `1.5%`（`risk_frac: 0.015`），单笔保证金按纯权益 `20%` 比例动态放大（取消固定 `$2,500` 上限，释放复利空间）；启用 7 天 BTC 相关性单因子风险预算（`max_open_risk_pct: 0.032`、`corr_risk_budget: true`）与净值曲线自适应降仓（当回撤 `>= 8%` 且低于 `30d` 权益均线时自动降仓至 `0.50x`，恢复后自动回升）；当 4H 72h 路径效率 `er4h < 0.22` 时自动半仓缩容（`0.5x`）。
-   - **自适应 ATR 止损与两阶梯复合离场 (`分批 TP1 + 1h Chandelier`)**：15m Wilder ATR(14) 止损 `max(2.0 * ATR_15m, 0.8%)`（上限 `15%`）；达 `+2.0%` 时限价平掉 `50%` 仓位锁利并将尾仓止损上移至 `+0.5%`，同时解锁 `1.5 * ATR_1h` 结构追踪（`chand_1h_live`，底线 `+0.5%`）；最终目标止盈 `+8.0%`，最长持仓 `72 小时`（`259,200s`）（可选前置 `SoftBE` 默认关闭以避免回踩扫损）。
+### 一、Core 11 多策略底座（5m / 15m / 1h / 4h）
 
-2. **震荡引擎 A：局部均值回归 (`CHOP_MR`)**
-   - 严格隔离于非单边震荡窗口（`regime_dir == 0`、BTC 4H 非单边、且本币种与 BTC 的 `4H ER < 0.18`）。
-   - 基于 96 根 5m K 线滚动 Z-Score 与 `EMA288` 过滤：做多 `-4.0 <= Z <= -1.8` 且 `Close > EMA288`；做空 `2.5 <= Z <= 4.0` 且 `Close < EMA288`。
-   - 独立小仓低杠杆隔离（默认 `3x` 杠杆、单笔保证金上限 `min(权益 5%, 800 USDT)`、`5.0 * ATR_15m` 止损并限制在 `1.5% ~ 8%`、最长持仓 `8 小时`）；一旦趋势体制恢复（`regime_dir != 0`），立即主动平仓让位。
+核心信号模块位于 [`controllers/market_making/human_swing.py`](controllers/market_making/human_swing.py)（默认 `signal_mode: human_swing`，亦保留 `reversion` 与 `momentum` 备用模式）：
 
-3. **震荡引擎 B：资金费率极值逆向 Carry (`CHOP_B3`)**
-   - 仅在非单边震荡期触发（`regime_dir == 0`、BTC 4H 非单边、`er4h < 0.25`）。
-   - 结合 OKX 实时资金费率与近 90 期历史费率滚动 Z-Score，当正费率拥挤且短线超买衰竭时（`fr >= 0.00015` 或 `fr >= 0.00008` 且 `fr_z >= 1.4`，同时满足 `Close > EMA144`、`RSI(9) >= 58` 且收阴线）做空逆向 Carry（仅做空，止盈 `3.0%`、`4.0 * ATR_15m` 止损范围 `1.5% ~ 6%`、最长持仓 `24 小时`；趋势恢复即主动清仓）。
+1. **主波段引擎 (`SWING` / `human_swing`)**
+   - **因果多周期体制过滤**：仅读取已收盘的高周期 K 线（`4h`、`1h`、`15m`、`5m`）。做多需满足本币种 `4H Close > EMA20 > EMA50` 且 `EMA20` 上行、BTC 4H 同向共振（`require_btc_4h: true`）、11 币种全市场广度 `>= 60%`、12h 截面中位收益同向及体制存续 `>= 4h`（广度 `>= 85%` 时豁免）；亦支持 BTC 独立强趋势模式（`btc_solo_trend: true`）。
+   - **5m 顺势回踩动能入场**：在趋势体制放行后捕捉 5m K 线顺势回踩 `EMA12 / EMA36` 企稳信号，结合 `MACD` 与 `RSI(9)` 动能过滤；并根据 4H 路径效率（`er4h < 0.22` 半仓）、资金费率拥挤度（`swing_crowd_fr_thresh: 0.0001` 半仓）、逆宏观多头、欧盘时段及低波环境动态缩容。
+   - **三段阶梯止盈与结构追踪**：15m Wilder ATR(14) 止损 `max(2.0 * ATR_15m, 0.8%)`（上限 `15%`）；**TP1 `+2.0%` 平 `40%`** 并锁损 `+0.5%`、解锁 `1.5 * ATR_1h` 实时结构追踪（`chand_1h_live`，底线 `+0.5%`）；**TP2 `+4.5%` 平 `30%`** 并锁损 `+1.5%`；终极止盈 `50%`，最长持仓 `72 小时`（`259,200s`）。
 
-4. **兼容备用模式 (`reversion` / `momentum`)**
-   - 控制器亦保留基础 Z-Score 均值回归（`reversion`，支持 `take_profit_quote` 现金止盈与 `fixed_unrealized_tp_quote` 固定未实现止盈）及短线动量（`momentum`）模式，可在 `conf/controllers/*.yml` 中通过修改 `signal_mode` 切换。
+2. **特质突破引擎 (`IDIO_SWING`)**
+   - 默认启用（`enable_idio_swing: true`），捕捉单币种 12h 强相对收益与放量突破（`idio_trigger_mode: breakout`、`idio_breakout_bars: 144`、`idio_er_min: 0.35`、`idio_rs12_min: 0.020`、`idio_rvol_min: 1.25`），单笔风险 `0.75%`，最多并发 `2` 个标的。
+
+3. **4H 核心趋势引擎 (`CORE_TREND`)**
+   - 默认启用（`enable_core_trend: true`、`core_long_only: true`），以 `3x` 低杠杆与 `0.8%` 单笔风险捕捉中长线 4H 趋势（`3.0x ATR` 止损、最长持仓 `14 天`、最多 `4` 个仓位），并支持向高确定性主波段让位（`core_yield_to_swing: true`）。
+
+4. **震荡均值回归 (`CHOP_MR`) 与资金费率逆向 Carry (`CHOP_B3`)**
+   - 仅在非单边震荡期（`regime_dir == 0` 且 BTC 4H 非单边）触发：`CHOP_MR` 基于 5m 滚动 Z-Score 双向回归（`chop_mr_allow_short: true`、独立保证金比例 `8%`、净边际成本过滤 `>= 30 bps`）；`CHOP_B3` 结合实时与历史资金费率 Z-Score 做空极值正费率拥挤。
+   - **C_V4 交接与确认离场**：趋势恢复时支持同向仓位无损交接（`chop_mr_same_dir_handoff: true`、`b3_handoff_same_dir: true`），逆向仓位则在趋势体制确认后离场（`chop_mr_confirmed_regime_exit: true`、`chop_b3_confirmed_regime_exit: true`）。
+
+### 二、V4 组合叠加层与统一净额路由 (`portfolio_v31`)
+
+由 [`nabot/strategy/v31_overlays.py`](nabot/strategy/v31_overlays.py)、[`nabot/market/wide_feed.py`](nabot/market/wide_feed.py) 与 [`nabot/execution/virtual_router.py`](nabot/execution/virtual_router.py) 实现：
+
+1. **虚拟子账本与净额撮合 (`virtual_books: true`)**
+   - Core 5m 各子策略与 1H 叠加层在各自的虚拟子账本中独立计算目标敞口，由 `V31PortfolioRouter` 汇总后**仅向 OKX 发送净 Delta 订单**，消除多策略对敲与冗余手续费。非紧急调仓优先 Maker 挂单（`maker_timeout_s: 12` 超时转市价），硬止损直接市价执行。
+
+2. **AQR 6 因子 4 分批截面策略 (`XSEC_4TR`, 权重 `0.55`)**
+   - 覆盖 35 币种宽标的池（有效池上限 `28` 个），在每日 `00 / 06 / 12 / 18 UTC` 分四批调仓（`xsec_top_k: 5`、`xsec_buffer_mult: 2.2`），保持美元中性与 BTC Beta 中性。
+   - 6 因子权重：`mom_120 (1.0)`、`fund_72 (0.5)`、`fund_24 (0.5)`、`basis_24 (0.5)`、`neg_max14d (0.5)`、`low_idiovol (0.5)`。
+
+3. **Delta 中性期现套利 (`Carry`, 权重 `0.50`)**
+   - 现货做多 + 永续做空赚取正资金费率（`carry_enter_fr: 0.00015`、`carry_exit_fr: 0.00003`、`carry_min_prem: -0.0010`，最多 `5` 对）；内置 OKX 账户模式校验（要求 `acctLv >= 3` 跨币种保证金模式方可开仓）。
+   - 另内置 3 速 `TSMOM` 长多趋势模块，当前 `V4_Balanced_Champion` 配置中权重设为 `0.00`（可按需启用）。
+
+4. **Downside EWMA 波动率目标与总杠杆封顶**
+   - 每 4 小时基于 `20 天` 半衰期下行 EWMA 波动率动态调节全局缩放系数（`target_vol: 0.32`、区间 `0.45x ~ 1.50x`），硬总杠杆上限 **`3.5x`**（`max_gross_lev: 3.5`），叠加层统一使用 `5x` 账户杠杆并配置 `20%` 灾难止损线（`catastrophe_stop_pct: 0.20`）。
 
 ---
 
@@ -48,45 +69,51 @@
 quant_okx_trader/
 ├── nabot/                        # 纯 Python 轻量级核心交易引擎（0 Cython）
 │   ├── types.py                  # 核心枚举与不可变领域模型
-│   ├── config/                   # Pydantic v2 配置与本地加密密钥库（兼容既有 keystore）
-│   ├── okx/                      # OKX v5 永续合约 REST/WS 客户端、鉴权、限流与订单追踪
-│   ├── market/                   # 单路 Business WS 复用 45 条 K 线（含 BTC 1D）+ Public WS BBO/Mark/资金费率
-│   ├── execution/                # 策略原生 OKXPositionManager（C7 三段止盈 + 4H 吊灯 + SQLite 重启恢复）
-│   ├── strategy/                 # StrategyCoordinator（原封不动接入 human_swing/regime/chop）
-│   ├── storage/                  # 精简 SQLAlchemy 账本（兼容既有 sqlite 历史库）
-│   ├── runtime/                  # 标准 asyncio 1s 守护引擎、status.json 快照与滚动日志
-│   └── cli/                      # 精简 Typer CLI（start/stop/status/logs/balance/history/validate/doctor/setup）
+│   ├── config/                   # Pydantic v2 配置（含 PortfolioV31Config）与本地加密密钥库
+│   ├── okx/                      # OKX v5 永续/现货 REST & WS 客户端、鉴权、限流与订单追踪
+│   ├── market/                   # Business/Public WS 喂价 + Wide1HDataFeed (35 币种 1H 宽标的池)
+│   ├── execution/                # OKXPositionManager (三段止盈/追踪) + V31PortfolioRouter (虚拟子账本净额路由)
+│   ├── strategy/                 # StrategyCoordinator (Core 5m) + v31_overlays.py (XSEC/TSMOM/Carry/EWMA VT)
+│   ├── storage/                  # 精简 SQLAlchemy 账本（SQLite 持久化与重启恢复）
+│   ├── runtime/                  # 1s asyncio 守护引擎、status.json 快照、告警分发与 systemd 集成
+│   └── cli/                      # Typer CLI (start/run/stop/status/logs/balance/history/validate/doctor/smoke-v31)
 ├── bin/                          # CLI 入口 (nabot, hbot, hbot-host)
 ├── certs/                        # 证书目录 (受 .gitignore 保护)
 ├── conf/                         # 策略与运行时配置
 │   ├── .gitignore                # 保护加密凭据与密码校验文件
 │   ├── connectors/               # 交易所连接器凭据 (初始化后生成 okx_perpetual.yml)
-│   ├── controllers/              # 11 个 OKX 永续交易对控制器配置 (conf_okx_pmm_*.yml)
-│   └── scripts/                  # 多控制器编排入口 (conf_okx_multi.yml)
+│   ├── controllers/              # 11 个 Core OKX 永续控制器配置 (conf_okx_pmm_*.yml)
+│   └── scripts/                  # 组合编排入口 (conf_okx_multi.yml，含 portfolio_v31 与 wide_universe)
 ├── controllers/                  # 无状态因果信号与定仓模块
 │   └── market_making/
-│       ├── human_swing.py        # C7 5支柱 (SWING / IDIO 12h突破 / 4H CORE_TREND / CHOP_MR / CHOP_B3) 因果信号与定仓
+│       ├── human_swing.py        # Core 5 支柱 (SWING / IDIO / CORE_TREND / CHOP_MR / CHOP_B3) 因果信号与定仓
 │       ├── mean_reversion.py     # MeanReversionSettings 参数校验与基础均值回归计算
 │       └── momentum.py           # 动量突破信号与定仓
-├── data/                         # 运行时数据 (sqlite、bot 快照) 及本地历史 K 线缓存 (okx_candles/)
-├── docs/                         # 架构与重构计划文档 (DE_HUMMINGBOT_PLAN.md)
-├── logs/                         # 策略运行日志
-├── native/                       # 原生跨平台启动器与安装包脚本 (nabot)
+├── data/                         # 运行时 SQLite、净值/状态快照及本地历史 K 线缓存 (okx_candles/)
+├── deploy/                       # Linux 服务器运维与 systemd 部署脚本
+│   ├── nabot.service             # systemd 守护单元模板（支持 LoadCredential 注入密钥）
+│   ├── heartbeat.sh              # 进程与快照健康巡检脚本
+│   ├── backup-sqlite.sh          # SQLite 在线备份脚本
+│   └── cutover-from-hummingbot.sh # 从旧版容器迁移至原生 systemd 的切换脚本
+├── docs/                         # 架构演进与去 Hummingbot 计划文档 (DE_HUMMINGBOT_PLAN.md)
+├── logs/                         # 滚动运行日志
+├── native/                       # 原生跨平台启动器与安装包脚本
 │   ├── launcher.py               # macOS / Windows 统一本地启动入口 (无需 Docker)
 │   ├── macos/                    # macOS DMG 构建脚本与交互式菜单 (build_dmg.sh, menu.sh)
 │   └── windows/                  # Windows NSIS 安装脚本与快捷命令 (installer.nsi, *.cmd)
-├── scripts/                      # 运维与启动校验脚本
+├── scripts/                      # 运维、校验与数据拉取脚本
 │   ├── ensure_setup.py           # 首次运行交互写入本机密码、代理与加密 OKX API
 │   ├── write_okx_keys.py         # 在本地加密写入 OKX API 密钥
-│   ├── validate_mean_reversion.py # 只读校验控制器配置、参数边界与离场 Schema
+│   ├── validate_mean_reversion.py # 只读校验控制器与组合配置合法性
 │   ├── wait_for_bot_ready.py     # 轮询连接器、K 线喂价与杠杆设置就绪状态
+│   ├── download_all_candles.py   # 全量无重合 5m K 线与历史资金费率下载器
 │   └── hbot_control.sh           # 幂等停止与状态检查脚本
-├── setup/                        # 纯 Python 依赖清单 (requirements.txt)
+├── setup/                        # 纯 Python 依赖清单 (requirements.txt, requirements-prod.txt)
 ├── test/                         # 单元测试套件 (test/nabot/ 与 test/strategy_unit/)
 ├── okx_human_trader.py           # 多引擎全真因果回测模拟器 (含手续费/滑点/资金费/强平建模)
 ├── regime_engine.py              # 无未来函数 4H 结构 + BTC 共振 + 多币种广度研判引擎
 ├── chop_strategies.py            # 因果 CHOP_B3 资金费率逆向 Carry 组合管理模块
-├── Makefile                      # 本地环境安装、编译扩展与运维统一命令入口
+├── Makefile                      # 本地/生产环境安装、校验、测试与运维命令入口
 └── start.cmd                     # Windows 源码一键启动脚本
 ```
 
@@ -94,41 +121,43 @@ quant_okx_trader/
 
 ## 支持交易对与实盘默认配置
 
-默认通过 `conf/scripts/conf_okx_multi.yml` 并发调度 **11 组 OKX 永续合约**（全部为 `ONEWAY` 单向持仓，`signal_mode: human_swing`，并启用 `chop_mr_enabled: true` 与 `chop_funding_enabled: true`）：
+### Core 11 永续合约配置 (`conf/controllers/conf_okx_pmm_*.yml`)
 
-| 交易对 | 控制器配置 | 最大名义上限 (USDT) | 杠杆 | 单笔风险 (`risk_frac`) | 止盈与离场架构 | ATR 止损倍数 |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **BTC-USDT** | `conf_okx_pmm_btc.yml` | 300,000 | 15x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **ETH-USDT** | `conf_okx_pmm_eth.yml` | 300,000 | 15x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **SOL-USDT** | `conf_okx_pmm_sol.yml` | 200,000 | 10x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **DOGE-USDT** | `conf_okx_pmm_doge.yml` | 200,000 | 10x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **XRP-USDT** | `conf_okx_pmm_xrp.yml` | 200,000 | 10x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **ADA-USDT** | `conf_okx_pmm_ada.yml` | 200,000 | 10x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **SUI-USDT** | `conf_okx_pmm_sui.yml` | 200,000 | 10x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **LINK-USDT** | `conf_okx_pmm_link.yml` | 200,000 | 10x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **LTC-USDT** | `conf_okx_pmm_ltc.yml` | 200,000 | 10x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **AVAX-USDT** | `conf_okx_pmm_avax.yml` | 200,000 | 10x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
-| **ZEC-USDT** | `conf_okx_pmm_zec.yml` | 200,000 | 10x | 1.5% | TP1 2%(50%->+0.5%) / 1h Chandelier / TP2 8% | 2.0x (15m ATR, 0.8%~15%) |
+全部默认 `ONEWAY` 单向持仓、`signal_mode: human_swing`，统一启用 `IDIO_SWING`、`CORE_TREND`、`CHOP_MR` 与 `CHOP_B3`：
 
-其它统一核心参数（位于 `conf/controllers/conf_okx_pmm_*.yml`）：
-- **仓位与风险预算**：`max_positions: 3`、`margin_ratio: 0.20`、`max_margin_cap: null`（纯权益比例）、`max_open_risk_pct: 0.032`、`corr_risk_budget: true`、`dd_derisk_thresh: 0.08`、`dd_derisk_scale: 0.50`、`eq_ma_days: 30`、`long_only: false`
-- **冷却与时效**：`executor_refresh_time: 300`（5 分钟未成交重报）、`cooldown_time: 3600`、`stop_loss_cooldown_time: 3600`、`time_limit: 259200`（72h）
-- **广度与阶梯离场细节**：`min_breadth_frac: 0.60`、`er4h_soft_thresh: 0.22`、`er4h_soft_scale: 0.50`、`max_dist_e144_atr15: 0`、`soft_be_trig_pct: 0.0`、`soft_be_lock_atr15_mult: -99.0`、`tp1_frac: 0.50`、`tp1_pct: 0.020`、`tp1_be_lock_pct: 0.005`、`swing_trail_mode: chand_1h_live`、`trail_arm_mode: tp1`、`trail_atr_pb_mult: 1.5`、`trail_floor_pct: 0.005`
+| 交易对 | 控制器配置 | 最大名义上限 (USDT) | 默认杠杆 | 单笔风险 (`risk_frac`) | 止盈架构 | ATR 止损倍数 |
+| :--- | :--- | :---: | :---: | :---: | :--- | :---: |
+| **BTC-USDT** | `conf_okx_pmm_btc.yml` | 300,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **ETH-USDT** | `conf_okx_pmm_eth.yml` | 300,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **SOL-USDT** | `conf_okx_pmm_sol.yml` | 200,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **DOGE-USDT** | `conf_okx_pmm_doge.yml` | 200,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **XRP-USDT** | `conf_okx_pmm_xrp.yml` | 200,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **ADA-USDT** | `conf_okx_pmm_ada.yml` | 200,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **SUI-USDT** | `conf_okx_pmm_sui.yml` | 200,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **LINK-USDT** | `conf_okx_pmm_link.yml` | 200,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **LTC-USDT** | `conf_okx_pmm_ltc.yml` | 200,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **AVAX-USDT** | `conf_okx_pmm_avax.yml` | 200,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
+| **ZEC-USDT** | `conf_okx_pmm_zec.yml` | 200,000 | 5x | 1.5% | TP1 2.0%(40%) / TP2 4.5%(30%) / 1h Chandelier / 50% | 2.0x (15m ATR, 0.8%~15%) |
 
-> 修改 `conf/controllers/` 下的实盘配置后，需要执行 `make stop && make start`（或通过启动器停止并重启）才会重新加载生效。
+### 统一核心与组合参数
+- **Core 仓位与风控**：`margin_ratio: 0.30`、`max_margin_cap: null`、`max_positions: 3`（TP1 锁利槽位可回收，总上限 `max_total_swing_positions: 6`）、`max_open_risk_pct: 0.032`、`corr_risk_budget: true`、`daily_loss_limit: 0.02`、`unprot_2nd_scale: 0.60`、`unprot_3rd_scale: 0.40`、`dd_derisk_thresh: 0.08`、`dd_derisk_scale: 0.50`、`eq_ma_days: 30`、`long_only: false`。
+- **冷却与时效**：`executor_refresh_time: 300`（5 分钟未成交重报）、`cooldown_time: 3600`（1h）、`stop_loss_cooldown_time: 43200`（12h）、`time_limit: 259200`（72h）。
+- **宽标的池 (`wide_universe`, 35 币种)**：除上述 Core 11 外，还包括 `AAVE, ALGO, APT, ARB, ATOM, BCH, BNB, COMP, CRV, DOT, DYDX, ETC, FIL, GALA, ICP, INJ, LDO, MANA, NEAR, OP, SAND, TRX, UNI, VET`（均对 `USDT`），供 `XSEC_4TR` 与 `Carry` 叠加层使用。
+
+> 修改 `conf/controllers/` 或 `conf/scripts/conf_okx_multi.yml` 后，需执行 `make stop && make start`（或重启 systemd 服务 / 启动器）使新配置生效。
 
 ---
 
 ## 快速开始
 
-### 方式一：原生安装包
+### 方式一：原生安装包（macOS / Windows）
 
 从 [Releases](https://github.com/bastnana636-lang/okx_quant_bot/releases/latest) 下载对应安装包：
 
-- **macOS 12+（Apple Silicon / Universal）**：下载 `nabot-*-macOS-Universal.dmg`，打开后将 `nabot` 拖入“应用程序”并启动（打开终端交互菜单，支持启动、停止、查看状态、实时日志与更新 API 凭据）。
-- **Windows 10/11 x64**：下载 `nabot-*-Windows-x64-Setup.exe`，安装后可通过桌面或开始菜单中的快捷方式操作。
+- **macOS 12+（Apple Silicon / Universal）**：下载 `nabot-*-macOS-Universal.dmg`，拖入“应用程序”并启动（打开终端交互菜单，支持启动、停止、查看状态、实时日志与更新 API 凭据）。
+- **Windows 10/11 x64**：下载 `nabot-*-Windows-x64-Setup.exe`，安装后通过桌面或开始菜单快捷方式操作。
 
-无需安装 Docker Desktop。本机配置与运行时数据独立保存在用户目录，升级或卸载不会自动删除：
+本机配置与运行时数据独立保存在用户目录，升级或卸载不会自动删除：
 
 | 平台 | 本机数据目录 |
 | :--- | :--- |
@@ -139,21 +168,24 @@ quant_okx_trader/
 
 ### 方式二：从源码直接运行（推荐）
 
-#### 1. 安装纯 Python 环境（无需 C++ 编译工具链）
-- 仅需本机安装 Python 3.10+（推荐 Python 3.12；推荐安装 `uv` 加速环境创建），**无需 Xcode Command Line Tools / MSVC / Cython**。
-- 准备 OKX API Key、Secret Key 与 Passphrase（需开启合约读取与交易权限）。
-- 若需代理访问 OKX，请填写本机代理地址（例如 `http://127.0.0.1:7897`）；留空表示直连。
+#### 1. 安装纯 Python 环境
+- 仅需 Python 3.10+（推荐 Python 3.12；安装 `uv` 可显著加速环境创建），**无需 Xcode Command Line Tools / MSVC / Cython**。
+- 准备 OKX API Key、Secret Key 与 Passphrase（需开启合约读取与交易权限；若启用 `Carry` 需账户处于跨币种保证金模式 `acctLv >= 3`）。
+- 如需代理访问 OKX，准备本机 HTTP 代理地址（例如 `http://127.0.0.1:7897`）；留空表示直连。
 
 ```bash
-# 创建 .venv 并安装纯 Python 依赖
+# 开发 / 完整环境（含回测与测试依赖）
 make install
+
+# 生产最小依赖环境（服务器推荐）
+make install-prod
 
 # 可选：将 nabot / hbot 命令链接到 PATH
 make link-cli
 ```
 
 #### 2. 首次配置与启动
-在仓库根目录执行对应平台的启动命令：
+在仓库根目录执行对应平台启动命令：
 
 ```powershell
 # Windows 10/11
@@ -161,11 +193,11 @@ make link-cli
 ```
 
 ```bash
-# macOS / Linux (使用原生启动器)
-python3 native/launcher.py start
-
-# 或使用 Makefile (Linux / macOS)
+# macOS / Linux (Makefile)
 make start
+
+# 或使用原生启动器
+python3 native/launcher.py start
 ```
 
 首次运行将在终端交互收集一次配置（后续启动自动读取，不会重复询问）：
@@ -173,7 +205,7 @@ make start
 2. OKX API Key、Secret Key、Passphrase；
 3. 可选本地 HTTP 代理（写入 `OKX_HTTP_PROXY`）。
 
-本机生成的敏感文件及路径均已加入 `.gitignore` / `conf/.gitignore`：
+本机生成的敏感文件均已加入 `.gitignore` / `conf/.gitignore`：
 
 | 内容 | 存储位置 |
 | :--- | :--- |
@@ -182,11 +214,11 @@ make start
 | 加密后的 OKX API 凭据 | `conf/connectors/okx_perpetual.yml` |
 
 #### 3. 启动自动化流程
-配置完成后，启动器 / `make start` 会自动执行：
-1. 导出本机密码与代理环境变量；
-2. 运行 `python -m scripts.validate_mean_reversion --config conf_okx_multi.yml` 校验所有控制器配置与参数合法性；
-3. 执行 `python -m nabot.cli.main start conf_okx_multi.yml --replace` 在本地后台拉起纯 Python `asyncio` 策略引擎（加 `--demo` 可切换至 OKX 模拟盘）；
-4. 运行 `python -m scripts.wait_for_bot_ready --config conf_okx_multi.yml` 轮询各品种 K 线、OKX 账户 WebSocket 与杠杆配置就绪状态。
+`make start` / 启动器会自动完成：
+1. 加载本机密码与代理环境变量；
+2. 运行 `python -m scripts.validate_mean_reversion --config conf_okx_multi.yml` 校验全部控制器与组合参数；
+3. 执行 `python -m nabot.cli.main start conf_okx_multi.yml --replace` 后台拉起纯 Python `asyncio` 守护引擎（加 `--demo` 可切换至 OKX 模拟盘）；
+4. 运行 `python -m scripts.wait_for_bot_ready --config conf_okx_multi.yml` 轮询 Core 11 与宽标的池 K 线、OKX 账户 WS 及杠杆就绪状态。
 
 如需更换已保存的 OKX API 凭据：
 
@@ -198,33 +230,47 @@ python3 scripts/ensure_setup.py --replace-keys
 
 ---
 
-## 常用命令 (Makefile 与原生启动器)
+### 方式三：Linux 服务器 `systemd` 部署
 
-| Makefile 命令 | 原生启动器等价命令 | 说明 |
+仓库 `deploy/` 目录提供生产级 Linux 守护与巡检模板：
+- **`deploy/nabot.service`**：`systemd` 单元模板，支持通过 `LoadCredential` 从 `/etc/nabot/password` 安全注入密钥库密码、从 `/etc/nabot/env` 加载告警 Webhook 等环境变量；
+- **`deploy/heartbeat.sh`**：配合 cron/timer 巡检进程存活与 `status.json` 新鲜度；
+- **`deploy/backup-sqlite.sh`**：在线热备运行时 SQLite 账本。
+
+---
+
+## 常用命令 (Makefile / CLI / 原生启动器)
+
+| Makefile 命令 | 原生启动器 / CLI 等价命令 | 说明 |
 | :--- | :--- | :--- |
-| `make install` | — | 创建 `.venv`、安装精简依赖并编译本机 Cython 扩展 |
-| `make build-ext` | — | 仅重新编译本地 `.pyx` Cython 扩展 |
-| `make start` | `python3 native/launcher.py start` | 首次完成本机配置，校验参数并本地启动策略，等待数据就绪 |
+| `make install` | — | 创建 `.venv` 并安装纯 Python 完整依赖（无 Cython 编译） |
+| `make install-prod` | — | 仅安装生产运行所需的最小依赖 (`setup/requirements-prod.txt`) |
+| `make start` | `python3 native/launcher.py start` | 完成本机配置、校验参数、后台启动引擎并等待就绪 |
 | `make stop` | `python3 native/launcher.py stop` | 优雅停止策略（幂等处理，不强行撤销交易所保护单） |
-| `make status` | `python3 native/launcher.py status` | 终端打印各交易对实时信号、持仓与盈亏状态 |
-| `make logs` | `python3 native/launcher.py logs` | 实时跟踪策略进程输出日志 |
-| `make wait-ready` | — | 手动检查各交易对 K 线订阅与 OKX 连接就绪进度（可通过 `READY_TIMEOUT=120` 调整超时） |
-| `make test` | — | 使用 `coverage` 运行完整测试集（策略单测 + OKX 连接器 + V2 控制器/执行器 + CLI） |
+| `make status` | `python3 native/launcher.py status` | 终端渲染 Core 11 信号、虚拟子账本与 V4 组合持仓/盈亏 |
+| `make logs` | `python3 native/launcher.py logs` | 实时跟踪策略进程滚动日志 |
+| `make wait-ready` | — | 手动等待 K 线订阅与 OKX 连接就绪（支持 `READY_TIMEOUT=120`） |
+| `make validate` | `nabot validate` | 只读校验所有控制器与组合配置合法性 |
+| `make doctor` | `nabot doctor` | 运行环境、配置、密钥库与连通性自检 |
+| `make test` | — | 使用 `coverage` 运行完整单元测试套件 (`test/nabot/` + `test/strategy_unit/`) |
 | `make link-cli` | — | 将 `bin/hbot-host` 软链接到 `PATH`，在终端直接使用 `nabot` / `hbot` |
+| — | `nabot balance` / `nabot history` | 查询 OKX 账户实时余额与本地账本历史成交 |
+| — | `nabot smoke-v31` | 对 V3.1/V4 宽标的池与叠加层执行联调冒烟检查 |
+| — | `nabot reset-drawdown` | 手动重置净值回撤降仓状态 |
 | — | `python3 native/launcher.py replace-keys` | 重新输入并加密覆盖本机 OKX API 凭据 |
 
 ---
 
 ## 本地因果回测 (`okx_human_trader.py`)
 
-仓库根目录提供了与实盘核心信号高度对齐的 **无未来函数全真回测引擎**（[`okx_human_trader.py`](okx_human_trader.py) + [`regime_engine.py`](regime_engine.py) + [`chop_strategies.py`](chop_strategies.py)）：
+仓库根目录提供与实盘 Core 信号高度对齐的 **无未来函数全真回测引擎**（[`okx_human_trader.py`](okx_human_trader.py) + [`regime_engine.py`](regime_engine.py) + [`chop_strategies.py`](chop_strategies.py)）：
 - 严格遵循第 $i$ 根 5m K 线收盘计算信号、第 $i+1$ 根开盘撮合成交；
-- 默认按实盘摩擦建模：Maker 入场 `0.02%`（零滑点）、主动止损/追踪/时间离场按 Taker `0.05% + 0.02%` 滑点、目标止盈按 Maker `0.02%`、每 8 小时结算资金费率（支持读取历史真实资金费率 CSV）、逐仓强平线校验，并内置单日回撤熔断（`--daily-loss-limit`）、同向未浮盈并发降仓与横截面候选排序（`--signal-ranking`）。
+- 按实盘摩擦建模：Maker 入场 `0.02%`（零滑点）、主动止损/追踪/时间离场按 Taker `0.05% + 0.02%` 滑点、目标止盈按 Maker `0.02%`、每 8 小时结算真实历史资金费率、逐仓强平线校验，并内置单日回撤熔断（`--daily-loss-limit`）、同向未浮盈并发降仓与横截面候选排序（`--signal-ranking`）。
 
 常用回测示例：
 
 ```bash
-# 重新下载全量无重合 5m K线与历史资金费率（默认从 2023-05-05 至今，并清理旧重叠切片）
+# 重新下载全量无重合 5m K 线与历史资金费率（默认从 2023-05-05 至今，并清理旧重叠切片）
 python3 scripts/download_all_candles.py
 
 # 使用预设周期（可选：all, 2years, prev_year, 1year, 6months, last_month；默认 all）
@@ -246,23 +292,23 @@ python3 okx_human_trader.py --period 1year --no-fetch --no-chop-b3
 
 ## 风控与执行保护机制
 
-1. **禁止同向叠加与外部仓位保护**：开仓前检查活跃执行器、控制器内部持仓以及交易所账户实时持仓（`connector.account_positions`），存在未完成订单或已有持仓时严格禁止重复开仓；全市场同时最多持有 `max_positions`（默认 3）个标的。
-2. **挂单价差与点差保护**：下单前检查盘口买一/卖一价有效性与实时点差（`max_bid_ask_spread_pct: 0.002`），按交易规则量化价格与数量并确保 Post-Only 挂单不会直接吃单穿盘。
-3. **未成交订单超时刷新**：入场挂单超出 `executor_refresh_time`（`human_swing` 模式默认 `300s`）或信号方向翻转时，自动撤销空单释放额度；已部分成交的仓位不会按空单逻辑误撤。
-4. **震荡策略趋势让位机制**：一旦 `4H + BTC + 全市场广度` 重新确认单边趋势（`regime_dir != 0`），运行中的 `CHOP_MR` 与 `CHOP_B3` 执行器会立即收到平仓指令主动退出。
-5. **Kill Switch 支持**：任一控制器配置 `manual_kill_switch: true` 时，`v2_with_controllers.py` 会停止该控制器并平掉其活跃执行器。
+1. **组合级波动率目标与总杠杆封顶**：`EwmaVolTargetController` 每 4 小时基于 20 天下行 EWMA 波动率动态缩放组合敞口（目标波动率 `32%`），并强制限制总名义杠杆不超过 `3.5x`，叠加 `20%` 灾难止损线。
+2. **相关性风险预算与单日回撤熔断**：Core 引擎启用 7 天 BTC 相关性单因子风险预算（`max_open_risk_pct: 0.032`）、未保护并发仓位递减缩放（第 2/3 笔分别按 `0.60x / 0.40x`）、单日回撤熔断（`daily_loss_limit: 0.02`）以及净值曲线自适应降仓（回撤 `>= 8%` 且低于 30 日均线时自动降仓至 `0.50x`）。
+3. **账户实盘状态同步与账户模式门控**：启动及运行期间持续与 OKX 账户持仓、挂单和 SQLite 账本对账；`Carry` 模块在下单前强制检查 `acctLv >= 3`（跨币种保证金），未满足时自动跳过并告警。
+4. **盘口点差保护与 Maker 优先执行**：下单前校验盘口有效性与点差上限（`max_bid_ask_spread_pct: 0.002`），按合约最小步长量化价格与张数；非紧急离场与净额调仓优先 Maker 挂单 `12s` 超时回退市价，硬止损直接市价执行。
+5. **未成交订单超时刷新与 Kill Switch**：Core 挂单超过 `executor_refresh_time`（默认 `300s`）或信号翻转时自动撤单释放额度；任一控制器设置 `manual_kill_switch: true` 时，`StrategyCoordinator` 会停止该品种开仓并触发清理。
 
 ---
 
 ## 单元测试
 
-`test/strategy_unit/` 提供了针对执行策略、因果无未来函数校验、体制引擎、`CHOP_MR / CHOP_B3`、配置边界、原生启动器及生命周期管理的独立单元测试套件；运行 `make test` 则会覆盖全量策略单测、OKX 永续连接器、Strategy V2 控制器/执行器与 `nabot` CLI 测试：
+测试套件分为 `test/nabot/`（纯 Python 引擎基础、OKX 客户端与宽标的池喂价、持仓管理与虚拟路由、C12-F2 与 V3.1/V4 生产组合回归、运维加固与 CLI）与 `test/strategy_unit/`（因果无未来函数校验、体制引擎、`CHOP_MR / CHOP_B3`、执行策略与原生启动器）：
 
 ```bash
-# 快速运行策略单元测试
-.venv/bin/python -m pytest -q test/strategy_unit
+# 快速运行全部单元测试
+.venv/bin/python -m pytest -q test/nabot test/strategy_unit
 
-# 运行完整测试套件（含连接器与 CLI）
+# 运行完整测试套件并收集覆盖率
 make test
 ```
 
@@ -271,5 +317,5 @@ make test
 ## 安全提示
 
 - **API 凭证隔离**：OKX API 经密钥库密码加密后保存在 `conf/connectors/okx_perpetual.yml`，密钥库密码与代理配置保存在 `.compose.env`，两者均被 Git 忽略。**切勿手动提交或泄露这两个文件**。
-- **本机密码等效于启动钥匙**：`.compose.env` 中的 `HBOT_PASSWORD` 用于免交互启动策略进程，请确保本机文件权限安全（`ensure_setup.py` 默认设置为 `0600`）。
-- **实盘前验证**：在调整杠杆、风险比例（`risk_frac`）或启用/关闭子引擎前，建议先通过 `okx_human_trader.py` 回测并与小额名义本金实盘观察验证。
+- **本机密码等效于启动钥匙**：`.compose.env` 中的 `HBOT_PASSWORD`（或服务器上的 `/etc/nabot/password`）用于免交互启动策略进程，请确保文件权限为 `0600`。
+- **实盘前验证**：调整杠杆、组合权重、波动率目标或子引擎开关前，建议先运行 `make validate`、`nabot smoke-v31` 与回测验证，并在 `--demo` 模拟盘或小资金下观察运行。
