@@ -34,6 +34,7 @@ class HumanSwingSnapshot:
     atr4h: Decimal = Decimal("0")
     mode: str = "SWING"  # "SWING" or "IDIO_SWING"
     is_solo: bool = False
+    regime_confirmed: bool = False
 
     @property
     def closed_z_score(self) -> Decimal:
@@ -801,6 +802,7 @@ def human_swing_snapshot(
         atr4h=Decimal(f"{atr4h:.8f}"),
         mode=snap_mode,
         is_solo=is_solo_entry,
+        regime_confirmed=(regime_dir != 0 and not fresh_blocked),
     )
 
 

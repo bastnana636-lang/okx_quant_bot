@@ -446,16 +446,23 @@ def render_structured_status(
         overview_lines.append(f"  {pal.dim('Health  ')}  {_render_health_line(health, pal)}")
     if v31:
         vt = v31.get("vol_target") or {}
+        ver_str = str(v31.get("version", "V3.1"))
+        is_v4 = ver_str.startswith("V4")
+        label = "V4      " if is_v4 else "V3.1    "
         carry_txt = pal.green("ON") if v31.get("carry_active") else pal.yellow("OFF")
         ready_txt = pal.green("ready") if v31.get("wide_ready") else pal.yellow("loading")
+        tsmom_legs = int(v31.get("tsmom_legs") or 0)
+        tsmom_part = "" if (is_v4 and tsmom_legs == 0) else f" TSMOM={tsmom_legs}"
+        vt_mode = str(vt.get("mode") or "")
+        vt_tag = " down" if vt_mode == "downside_ewma" else (" full" if vt_mode == "full_ewma" else "")
         overview_lines.append(
-            f"  {pal.dim('V3.1    ')}  {pal.bold_white(str(v31.get('version', 'V3.1')))}  ·  "
+            f"  {pal.dim(label)}  {pal.bold_white(ver_str)}  ·  "
             f"acctLv={v31.get('account_level')} carry={carry_txt}  ·  "
             f"wide={v31.get('wide_active_pairs', 0)}/{ready_txt}  ·  "
-            f"XSEC={v31.get('xsec_legs', 0)} TSMOM={v31.get('tsmom_legs', 0)} "
+            f"XSEC={v31.get('xsec_legs', 0)}{tsmom_part} "
             f"Carry={len(v31.get('carry_pairs') or [])} VBooks={v31.get('virtual_open_count', 0)}  ·  "
             f"lev {float(vt.get('eff_gross_lev') or 0.0):.2f}x/{float(vt.get('max_gross_lev') or 3.0):.1f}x "
-            f"(scale {float(vt.get('scale') or 1.0):.2f})"
+            f"(scale {float(vt.get('scale') or 1.0):.2f}{vt_tag})"
         )
     overview_lines.append(f"  {pal.dim('Errors  ')}  {err_str}")
     if issues:

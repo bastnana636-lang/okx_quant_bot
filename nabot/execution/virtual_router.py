@@ -605,6 +605,7 @@ class V31PortfolioRouter:
             buffer_mult=cfg.xsec_buffer_mult,
             rebal_hours=cfg.xsec_rebal_hours,
             phases=cfg.xsec_tranche_phases,
+            factor_weights=cfg.xsec_factor_weights,
         )
         self.tsmom_engine = TsmomLongOnlyEngine(
             allowed_pairs=CORE_11_PAIRS,
@@ -621,11 +622,13 @@ class V31PortfolioRouter:
             min_prem=cfg.carry_min_prem,
         )
         self.vol_target = EwmaVolTargetController(
+            mode=cfg.vol_target_mode,
             target_vol=cfg.target_vol,
             halflife_days=cfg.vol_halflife_days,
             min_scale=cfg.min_vol_scale,
             max_scale=cfg.max_vol_scale,
             max_gross_lev=cfg.max_gross_lev,
+            rebal_hours=cfg.vol_rebal_hours,
         )
 
         self.carry_active: bool = False
@@ -763,7 +766,10 @@ class V31PortfolioRouter:
         if self._last_overlay_hour == latest_h:
             return False
         self.xsec_engine.update(panel)
-        self.tsmom_engine.update(panel)
+        if self.cfg.tsmom_lo_weight > 0.0:
+            self.tsmom_engine.update(panel)
+        else:
+            self.tsmom_engine._cur_w.clear()
         if self.carry_active:
             elig = self._eligible_carry_pairs()
             if elig:
@@ -812,7 +818,7 @@ class V31PortfolioRouter:
         # Compute raw gross leverage across SWAP + SPOT
         raw_gross_usd = sum(abs(v) for v in swap_notional.values()) + sum(abs(v) for v in spot_notional.values())
         raw_gross_lev = raw_gross_usd / eq_f
-        scale = self.vol_target.compute_scale(raw_gross_lev)
+        scale = self.vol_target.compute_scale(raw_gross_lev, now_s=now_s)
         self._last_raw_gross_lev = raw_gross_lev
         self._last_eff_gross_lev = raw_gross_lev * scale
 
@@ -1105,6 +1111,7 @@ class V31PortfolioRouter:
             "carry_pairs": sorted(spot_w.keys()) if self.carry_active else [],
             "managed_spot_pairs": {p: float(q) for p, q in self.managed_spot_qty.items()},
             "vol_target": {
+                "mode": self.cfg.vol_target_mode,
                 "target_vol": self.cfg.target_vol,
                 "est_ann_vol": self.vol_target.last_est_ann_vol,
                 "scale": round(self.vol_target.last_scale, 3),

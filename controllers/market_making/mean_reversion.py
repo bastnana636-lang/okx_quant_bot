@@ -168,6 +168,11 @@ class MeanReversionSettings(BaseModel):
     core_yield_to_swing: bool = False
     non_emerg_maker_exit_timeout_s: int = Field(default=0, ge=0, le=60)
 
+    # Champion V4 extensions (default-OFF for backward compatibility; enabled in conf/controllers/*.yml)
+    chop_mr_same_dir_handoff: bool = False
+    chop_mr_confirmed_regime_exit: bool = False
+    chop_b3_confirmed_regime_exit: bool = False
+
     @field_validator("chop_mr_max_margin_cap", mode="before")
     @classmethod
     def _validate_chop_max_margin_cap(cls, value):

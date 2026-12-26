@@ -12,11 +12,14 @@ Components:
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 CORE_11_PAIRS: Tuple[str, ...] = (
     "BTC-USDT", "ETH-USDT", "SOL-USDT", "DOGE-USDT", "XRP-USDT",
@@ -40,6 +43,23 @@ def _utc_hours_from_index(idx: pd.DatetimeIndex) -> np.ndarray:
     return ((idx - epoch) // pd.Timedelta(hours=1)).to_numpy(dtype=np.int64)
 
 
+DEFAULT_LEGACY_XSEC_FACTORS: Dict[str, float] = {
+    "mom_120": 1.0,
+    "rev_12": 1.0,
+    "fund_24": 1.0,
+}
+
+SUPPORTED_XSEC_FACTORS = frozenset({
+    "mom_120",
+    "rev_12",
+    "fund_24",
+    "fund_72",
+    "basis_24",
+    "neg_max14d",
+    "low_idiovol",
+})
+
+
 class Xsec4TrancheEngine:
     """4-tranche staggered (00/06/12/18 UTC) BTC-beta- & dollar-neutral cross-sectional engine."""
 
@@ -52,6 +72,7 @@ class Xsec4TrancheEngine:
         rebal_hours: int = 24,
         phases: Sequence[int] = (0, 6, 12, 18),
         gross_lev: float = 1.0,
+        factor_weights: Optional[Dict[str, float]] = None,
     ) -> None:
         self.max_univ = int(max_univ)
         self.top_k = max(1, int(top_k))
@@ -59,6 +80,16 @@ class Xsec4TrancheEngine:
         self.rebal_hours = max(1, int(rebal_hours))
         self.phases: Tuple[int, ...] = tuple(int(p) for p in phases)
         self.gross_lev = float(gross_lev)
+        if factor_weights is None:
+            self.factor_weights: Dict[str, float] = dict(DEFAULT_LEGACY_XSEC_FACTORS)
+        else:
+            cleaned = {str(k): float(v) for k, v in factor_weights.items() if float(v) > 0.0}
+            if not cleaned:
+                raise ValueError("factor_weights must contain at least one positive weight")
+            unknown = sorted(set(cleaned.keys()) - SUPPORTED_XSEC_FACTORS)
+            if unknown:
+                raise ValueError(f"Unsupported XSEC factor(s): {unknown}")
+            self.factor_weights = cleaned
 
         # Per-tranche live state
         self._cur_long: Dict[int, Set[str]] = {p: set() for p in self.phases}
@@ -66,6 +97,18 @@ class Xsec4TrancheEngine:
         self._last_w: Dict[int, Dict[str, float]] = {p: {} for p in self.phases}
         self._last_hour_processed: Dict[int, Optional[int]] = {p: None for p in self.phases}
         self._avg_weights: Dict[str, float] = {}
+
+    def _config_sig(self) -> str:
+        fw_items = ",".join(f"{k}:{self.factor_weights[k]:.6g}" for k in sorted(self.factor_weights.keys()))
+        ph_str = ",".join(str(p) for p in self.phases)
+        return (
+            f"u={self.max_univ}|k={self.top_k}|b={self.buffer_mult:.4g}|"
+            f"r={self.rebal_hours}|p={ph_str}|fw={fw_items}"
+        )
+
+    @property
+    def _is_legacy_factors(self) -> bool:
+        return self.factor_weights == DEFAULT_LEGACY_XSEC_FACTORS
 
     @property
     def current_weights(self) -> Dict[str, float]:
@@ -175,13 +218,10 @@ class Xsec4TrancheEngine:
 
         eps = R.sub(beta_df.mul(r_btc, axis=0))
         eps_std_120 = eps.rolling(120, min_periods=72).std(ddof=0).clip(lower=1e-5)
+        eps_std_336 = eps.rolling(336, min_periods=120).std(ddof=0).clip(lower=1e-5)
         vol_14d = R.rolling(336, min_periods=120).std(ddof=0).clip(lower=1e-4)
         qv_30d = QV.rolling(720, min_periods=720).mean()
         valid_liq = qv_30d.notna() & vol_14d.notna() & eps_std_120.notna()
-
-        f_res_mom = eps.rolling(120, min_periods=72).sum() / (eps_std_120 * np.sqrt(120.0))
-        f_res_rev = -(eps.rolling(12, min_periods=8).sum() / (eps_std_120 * np.sqrt(12.0)))
-        f_carry = -FR.rolling(24, min_periods=12).mean() * 1e4
 
         if allowed_pairs is None:
             rk_liq = qv_30d.rank(axis=1, ascending=False, method="first")
@@ -189,10 +229,35 @@ class Xsec4TrancheEngine:
         else:
             elig = valid_liq
 
-        z_mom = _zscore_rows(f_res_mom.where(elig))
-        z_rev = _zscore_rows(f_res_rev.where(elig))
-        z_car = _zscore_rows(f_carry.where(elig))
-        score = ((z_mom.fillna(0.0) + z_rev.fillna(0.0) + z_car.fillna(0.0)) / 3.0).where(elig)
+        prem_raw = panel.get("prem")
+        PR = (
+            prem_raw[cols]
+            if (isinstance(prem_raw, pd.DataFrame) and all(c in prem_raw.columns for c in cols))
+            else pd.DataFrame(np.nan, index=idx, columns=cols)
+        )
+
+        w_tot = sum(abs(v) for v in self.factor_weights.values())
+        score_acc = pd.DataFrame(0.0, index=idx, columns=cols)
+        for fk, wt in self.factor_weights.items():
+            if fk == "mom_120":
+                raw_f = eps.rolling(120, min_periods=72).sum() / (eps_std_120 * np.sqrt(120.0))
+            elif fk == "rev_12":
+                raw_f = -(eps.rolling(12, min_periods=8).sum() / (eps_std_120 * np.sqrt(12.0)))
+            elif fk == "fund_24":
+                raw_f = -FR.rolling(24, min_periods=12).mean() * 1e4
+            elif fk == "fund_72":
+                raw_f = -FR.rolling(72, min_periods=24).mean() * 1e4
+            elif fk == "basis_24":
+                raw_f = -PR.rolling(24, min_periods=12).mean() * 1e4
+            elif fk == "neg_max14d":
+                raw_f = -eps.rolling(336, min_periods=120).max()
+            elif fk == "low_idiovol":
+                raw_f = -np.log(eps_std_336)
+            else:
+                raise ValueError(f"Unsupported XSEC factor: {fk}")
+            z_f = _zscore_rows(raw_f.where(elig))
+            score_acc = score_acc + z_f.fillna(0.0) * (wt / w_tot)
+        score = score_acc.where(elig)
 
         score_v = score.to_numpy(dtype=np.float64)
         vol_v = vol_14d.to_numpy(dtype=np.float64)
@@ -225,6 +290,7 @@ class Xsec4TrancheEngine:
 
     def export_state(self) -> Dict[str, Any]:
         return {
+            "config_sig": self._config_sig(),
             "cur_long": {str(p): sorted(v) for p, v in self._cur_long.items()},
             "cur_short": {str(p): sorted(v) for p, v in self._cur_short.items()},
             "last_w": {str(p): dict(v) for p, v in self._last_w.items()},
@@ -234,6 +300,14 @@ class Xsec4TrancheEngine:
 
     def import_state(self, state: Dict[str, Any]) -> None:
         if not state:
+            return
+        cur_sig = self._config_sig()
+        saved_sig = state.get("config_sig")
+        if (saved_sig is not None and saved_sig != cur_sig) or (saved_sig is None and not self._is_legacy_factors):
+            logger.info(
+                "Xsec4TrancheEngine config changed (saved=%s -> cur=%s); discarding stale tranche state for clean replay",
+                saved_sig, cur_sig,
+            )
             return
         for ph in self.phases:
             ks = str(ph)
@@ -463,28 +537,36 @@ class DeltaNeutralCarryEngine:
 
 
 class EwmaVolTargetController:
-    """Strictly causal 20d-halflife EWMA portfolio volatility targeting with hard gross leverage cap."""
+    """Strictly causal EWMA / Downside Semi-Vol portfolio volatility targeting with hard gross cap."""
 
     def __init__(
         self,
         *,
+        mode: str = "full_ewma",
         target_vol: float = 0.35,
         halflife_days: float = 20.0,
         min_scale: float = 0.45,
         max_scale: float = 1.35,
         max_gross_lev: float = 3.0,
+        rebal_hours: int = 1,
         min_periods: int = 72,
         max_history: int = 2000,
     ) -> None:
+        if mode not in ("full_ewma", "downside_ewma", "none"):
+            raise ValueError(f"Unsupported vol_target mode: {mode}")
+        self.mode = str(mode)
         self.target_vol = float(target_vol)
         self.halflife_hours = max(24.0, float(halflife_days) * 24.0)
         self.min_scale = float(min_scale)
         self.max_scale = float(max_scale)
         self.max_gross_lev = float(max_gross_lev)
+        self.rebal_hours = max(1, int(rebal_hours))
         self.min_periods = int(min_periods)
         self._history: Deque[Tuple[int, float]] = deque(maxlen=max_history)
         self._last_scale: float = 1.0
         self._last_est_ann_vol: Optional[float] = None
+        self._cached_vol_scale: float = 1.0
+        self._last_vol_scale_bucket: Optional[int] = None
 
     def record_hourly_equity(self, now_s: float, equity_usd: float) -> bool:
         """Record one equity observation per UTC hour. Returns True if newly recorded or updated."""
@@ -500,7 +582,9 @@ class EwmaVolTargetController:
         return True
 
     def estimate_annualized_vol(self) -> Optional[float]:
-        """Compute strictly lagged EWMA annualized vol from completed prior hourly returns."""
+        """Compute strictly lagged EWMA annualized vol (or downside semi-vol) from completed hourly returns."""
+        if self.mode == "none":
+            return None
         if len(self._history) < self.min_periods + 1:
             return None
         eq_vals = np.array([e for _, e in self._history], dtype=np.float64)
@@ -508,25 +592,41 @@ class EwmaVolTargetController:
         rets = np.diff(eq_vals) / np.maximum(eq_vals[:-1], 1e-9)
         if len(rets) < self.min_periods:
             return None
-        # Exact pandas-equivalent EWMA of squared returns with halflife = hl_hours
-        ret_sq = pd.Series(rets ** 2, dtype=np.float64)
-        ewma_var = ret_sq.ewm(halflife=self.halflife_hours, min_periods=self.min_periods).mean().iloc[-1]
+        if self.mode == "downside_ewma":
+            # Downside-only semi-variance: 2 * E[min(r, 0)^2] matches variance under symmetry, never punishes upside
+            neg_sq = pd.Series(np.minimum(rets, 0.0) ** 2, dtype=np.float64)
+            ewma_var = 2.0 * neg_sq.ewm(halflife=self.halflife_hours, min_periods=self.min_periods).mean().iloc[-1]
+        else:
+            ret_sq = pd.Series(rets ** 2, dtype=np.float64)
+            ewma_var = ret_sq.ewm(halflife=self.halflife_hours, min_periods=self.min_periods).mean().iloc[-1]
         if not np.isfinite(ewma_var):
             return None
         ann_vol = float(np.sqrt(max(ewma_var, 1e-10) * 8760.0))
         self._last_est_ann_vol = ann_vol
         return ann_vol
 
-    def compute_scale(self, raw_gross_lev: float) -> float:
+    def compute_scale(self, raw_gross_lev: float, now_s: Optional[float] = None) -> float:
         """Return causal multiplier clamped to ``[min_scale, max_scale]`` AND ``max_gross_lev / raw_gross_lev``."""
-        if self.target_vol > 0.0:
-            est_vol = self.estimate_annualized_vol()
-            if est_vol is not None:
-                raw_scale = float(np.clip(self.target_vol / est_vol, self.min_scale, self.max_scale))
-            else:
-                raw_scale = 1.0
-        else:
+        if self.mode == "none" or self.target_vol <= 0.0:
             raw_scale = 1.0
+        elif self.rebal_hours > 1 and now_s is not None:
+            bucket = int(now_s) // (self.rebal_hours * 3600)
+            if self._last_vol_scale_bucket != bucket:
+                est_vol = self.estimate_annualized_vol()
+                self._cached_vol_scale = (
+                    float(np.clip(self.target_vol / est_vol, self.min_scale, self.max_scale))
+                    if est_vol is not None
+                    else 1.0
+                )
+                self._last_vol_scale_bucket = bucket
+            raw_scale = self._cached_vol_scale
+        else:
+            est_vol = self.estimate_annualized_vol()
+            raw_scale = (
+                float(np.clip(self.target_vol / est_vol, self.min_scale, self.max_scale))
+                if est_vol is not None
+                else 1.0
+            )
 
         if raw_gross_lev > 1e-9 and self.max_gross_lev > 0.0:
             lev_cap_mult = min(1.0, self.max_gross_lev / raw_gross_lev)
@@ -547,9 +647,12 @@ class EwmaVolTargetController:
 
     def export_state(self) -> Dict[str, Any]:
         return {
+            "mode": self.mode,
             "history": [[int(t), float(e)] for t, e in self._history],
             "last_scale": float(self._last_scale),
             "last_est_ann_vol": self._last_est_ann_vol,
+            "cached_vol_scale": float(self._cached_vol_scale),
+            "last_vol_scale_bucket": self._last_vol_scale_bucket,
         }
 
     def import_state(self, state: Dict[str, Any]) -> None:
@@ -565,7 +668,22 @@ class EwmaVolTargetController:
                         self._history.append((t_i, e_f))
                 except (TypeError, ValueError):
                     continue
+        saved_mode = state.get("mode", "full_ewma")
+        if saved_mode != self.mode:
+            logger.info(
+                "EwmaVolTargetController mode changed (saved=%s -> cur=%s); preserving %d equity samples and resetting cached scale",
+                saved_mode, self.mode, len(self._history),
+            )
+            self._cached_vol_scale = 1.0
+            self._last_vol_scale_bucket = None
+            self._last_est_ann_vol = None
+            self._last_scale = 1.0
+            return
         if state.get("last_scale") is not None:
             self._last_scale = float(state["last_scale"])
         if state.get("last_est_ann_vol") is not None:
             self._last_est_ann_vol = float(state["last_est_ann_vol"])
+        if state.get("cached_vol_scale") is not None:
+            self._cached_vol_scale = float(state["cached_vol_scale"])
+        if state.get("last_vol_scale_bucket") is not None:
+            self._last_vol_scale_bucket = int(state["last_vol_scale_bucket"])

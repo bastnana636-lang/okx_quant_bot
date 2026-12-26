@@ -100,30 +100,49 @@ def test_production_config_v31_vt35_fixed():
     assert cfg.portfolio_v31 is not None
     v = cfg.portfolio_v31
     assert v.enabled is True
-    assert v.version == "V3.1_VT35_Fixed"
+    assert v.version == "V4_Balanced_Champion"
     assert v.virtual_books is True
     assert v.core_weight == 1.00
-    assert v.xsec_4tr_weight == 0.30
-    assert v.carry_weight == 0.30
-    assert v.tsmom_lo_weight == 0.20
-    assert v.target_vol == 0.35
-    assert v.max_gross_lev == 3.0
+    assert v.xsec_4tr_weight == 0.55
+    assert v.carry_weight == 0.50
+    assert v.tsmom_lo_weight == 0.00
+    assert v.vol_target_mode == "downside_ewma"
+    assert v.vol_rebal_hours == 4
+    assert v.target_vol == 0.32
+    assert v.max_vol_scale == 1.50
+    assert v.max_gross_lev == 3.5
+    assert v.xsec_buffer_mult == 2.2
     assert v.xsec_tranche_phases == [0, 6, 12, 18]
+    assert v.xsec_factor_weights == {
+        "mom_120": 1.0,
+        "fund_72": 0.5,
+        "fund_24": 0.5,
+        "basis_24": 0.5,
+        "neg_max14d": 0.5,
+        "low_idiovol": 0.5,
+    }
+    assert v.overlay_leverage == 5
     assert len(v.wide_universe) == 35
     assert len(cfg.all_swap_pairs) == 35
     for p in cfg.pairs:
         assert p.chop_mr_margin_ratio == Decimal("0.08")
         assert p.chop_mr_allow_short is True
         assert p.core_yield_to_swing is True  # backward-compat preserved
+        assert p.core_trend_risk_pct == Decimal("0.008")
+        assert p.core_trend_max_pos == 4
+        assert p.chop_mr_same_dir_handoff is True
+        assert p.chop_mr_confirmed_regime_exit is True
+        assert p.chop_b3_confirmed_regime_exit is True
 
 
 def test_cli_validate_shows_v31():
     runner = CliRunner()
     res = runner.invoke(cli_app, ["validate", "--config", "conf_okx_multi.yml"])
     assert res.exit_code == 0, res.output
-    assert "V3.1_VT35_Fixed" in res.output
-    assert "target_vol=0.35" in res.output
-    assert "max_gross_lev=3.0x" in res.output
+    assert "V4_Balanced_Champion" in res.output
+    assert "vt_mode=downside_ewma" in res.output
+    assert "target_vol=0.32" in res.output
+    assert "max_gross_lev=3.5x" in res.output
 
 
 @pytest.mark.asyncio
@@ -399,4 +418,231 @@ def test_wide_feed_ready_guards_partial_preload():
     # Preload finished with >=80% pairs loaded -> READY
     feed._preload_in_progress = False
     assert feed.ready is True
+
+
+def test_xsec_aqr_6factor_parity_against_research_engine():
+    """Verify production Xsec4TrancheEngine(AQR 6-factor, buf=2.2) matches exp_v4 research engine."""
+    exp_v4_dir = str(ROOT / "scripts" / "exp_v4")
+    if exp_v4_dir not in sys.path:
+        sys.path.insert(0, exp_v4_dir)
+    from run_round5_new_alphas_is import build_round5_xsec_fbank
+    from run_round6_synthesis_is import run_xsec_aqr_tranches
+
+    aqr_fw = {
+        "mom_120": 1.0,
+        "fund_72": 0.5,
+        "fund_24": 0.5,
+        "basis_24": 0.5,
+        "neg_max14d": 0.5,
+        "low_idiovol": 0.5,
+    }
+    panel_prod = _synthetic_panel(800)
+    coins_short = [p.replace("-USDT", "") for p in panel_prod["close"].columns]
+    panel_res = {
+        k: (v.rename(columns=lambda x: x.replace("-USDT", "")) if isinstance(v, pd.DataFrame) else v)
+        for k, v in panel_prod.items()
+    }
+    panel_res["ntrades"] = pd.DataFrame(100.0, index=panel_res["index"], columns=coins_short)
+    panel_res["taker_imb"] = pd.DataFrame(0.0, index=panel_res["index"], columns=coins_short)
+    panel_res["fund_settle"] = pd.DataFrame(0.0, index=panel_res["index"], columns=coins_short)
+
+    fb5 = build_round5_xsec_fbank(panel_res, allowed_coins=coins_short, max_univ=len(coins_short))
+    _, e_res, _ = run_xsec_aqr_tranches(
+        panel_res,
+        fb5,
+        factor_weights=aqr_fw,
+        top_k=3,
+        buffer_mult=2.2,
+        rebal_hours=24,
+        phases=(0, 6, 12, 18),
+        gross_lev=1.0,
+        fee_bps_per_side=3.0,
+        date_range=None,
+    )
+    w_res = {
+        col.replace("-USDT-SWAP", "-USDT"): float(val)
+        for col, val in e_res.iloc[-1].items()
+        if abs(float(val)) > 1e-12
+    }
+
+    panel_prod_sig = {
+        k: (v.iloc[:-1] if isinstance(v, pd.DataFrame) else (v[:-1] if isinstance(v, pd.DatetimeIndex) else v))
+        for k, v in panel_prod.items()
+    }
+    prod = Xsec4TrancheEngine(
+        max_univ=len(coins_short),
+        top_k=3,
+        buffer_mult=2.2,
+        rebal_hours=24,
+        phases=(0, 6, 12, 18),
+        factor_weights=aqr_fw,
+    )
+    w_prod = prod.update(panel_prod_sig, allowed_pairs=list(panel_prod["close"].columns))
+    all_p = set(w_prod.keys()) | set(w_res.keys())
+    assert len(all_p) > 0
+    max_diff = max(abs(w_prod.get(p, 0.0) - w_res.get(p, 0.0)) for p in all_p)
+    assert max_diff < 1e-6, f"Parity mismatch vs exp_v4 AQR XSEC: max_diff={max_diff}"
+
+
+def test_downside_ewma_vol_target_4h_bucket_and_mode_switch():
+    """Verify downside semi-vol ignores upside spikes, buckets 4H, keeps hard cap & research-parity <=1.0x cap."""
+    vt_pos = EwmaVolTargetController(
+        mode="downside_ewma", target_vol=0.32, halflife_days=20.0,
+        min_scale=0.45, max_scale=1.50, max_gross_lev=3.5, rebal_hours=4,
+    )
+    eq = 10000.0
+    t0 = 1_750_000_000 // 14400 * 14400
+    for h in range(120):
+        eq *= 1.03 if h % 2 == 0 else 1.00  # Pure positive spikes only!
+        vt_pos.record_hourly_equity(t0 + h * 3600, eq)
+    # No downside variance -> raw cached scale hits max_scale (1.50), while parity lev_cap_mult clamps applied scale to 1.0
+    assert abs(vt_pos.compute_scale(1.0, now_s=t0 + 120 * 3600) - 1.00) < 1e-6
+    assert abs(vt_pos._cached_vol_scale - 1.50) < 1e-6
+    # Hard leverage cap (3.5x) still clamps immediately inside the same 4H bucket!
+    assert abs(vt_pos.compute_scale(5.0, now_s=t0 + 120 * 3600 + 60) - 0.70) < 1e-6
+
+    # Feed negative spikes -> scale drops on next 4H bucket, NOT mid-bucket
+    vt_neg = EwmaVolTargetController(
+        mode="downside_ewma", target_vol=0.32, halflife_days=20.0,
+        min_scale=0.45, max_scale=1.50, max_gross_lev=3.5, rebal_hours=4,
+    )
+    eq_n = 10000.0
+    for h in range(100):
+        eq_n *= 1.00
+        vt_neg.record_hourly_equity(t0 + h * 3600, eq_n)
+    bucket_start = t0 + 100 * 3600
+    assert abs(vt_neg.compute_scale(1.0, now_s=bucket_start) - 1.00) < 1e-6
+    assert abs(vt_neg._cached_vol_scale - 1.50) < 1e-6
+    for h in range(100, 108):
+        eq_n *= 0.96 if h % 2 == 0 else 1.00
+        vt_neg.record_hourly_equity(t0 + h * 3600, eq_n)
+    # Same 4H bucket -> cached scale remains 1.50 (applied scale 1.00)
+    assert abs(vt_neg.compute_scale(1.0, now_s=bucket_start + 3600) - 1.00) < 1e-6
+    assert abs(vt_neg._cached_vol_scale - 1.50) < 1e-6
+    # Next 4H bucket -> downside brake kicks in and lowers scale toward min_scale
+    s_down = vt_neg.compute_scale(1.0, now_s=bucket_start + 8 * 3600)
+    assert s_down < 0.60
+
+    # Mode switch preserves history while resetting cached scale
+    exported = vt_neg.export_state()
+    vt_full = EwmaVolTargetController(
+        mode="full_ewma", target_vol=0.35, min_scale=0.45, max_scale=1.35, max_gross_lev=3.0, rebal_hours=4,
+    )
+    vt_full.import_state(exported)
+    assert len(vt_full._history) == len(vt_neg._history)
+    assert vt_full._last_vol_scale_bucket is None
+    assert vt_full._cached_vol_scale == 1.0
+
+
+def test_xsec_config_sig_invalidates_stale_v31_state():
+    """Upgrading from V3.1 legacy state (no config_sig) to V4 AQR must discard stale tranche state."""
+    legacy = Xsec4TrancheEngine(max_univ=28, top_k=5, buffer_mult=1.5)
+    legacy._avg_weights = {"BTC-USDT": 0.25, "ETH-USDT": -0.25}
+    legacy._last_hour_processed[0] = 480000
+    stale_state = legacy.export_state()
+    stale_state.pop("config_sig", None)  # simulate pre-upgrade V3.1 SQLite snapshot
+
+    v4_aqr = Xsec4TrancheEngine(
+        max_univ=28, top_k=5, buffer_mult=2.2,
+        factor_weights={"mom_120": 1.0, "fund_72": 0.5, "fund_24": 0.5, "basis_24": 0.5, "neg_max14d": 0.5, "low_idiovol": 0.5},
+    )
+    v4_aqr.import_state(stale_state)
+    assert v4_aqr.current_weights == {}
+    assert all(v is None for v in v4_aqr._last_hour_processed.values())
+
+    # Same-config roundtrip still restores normally
+    v4_aqr._avg_weights = {"SOL-USDT": 0.12}
+    v4_aqr._last_hour_processed[0] = 480010
+    v4_copy = Xsec4TrancheEngine(
+        max_univ=28, top_k=5, buffer_mult=2.2,
+        factor_weights={"mom_120": 1.0, "fund_72": 0.5, "fund_24": 0.5, "basis_24": 0.5, "neg_max14d": 0.5, "low_idiovol": 0.5},
+    )
+    v4_copy.import_state(v4_aqr.export_state())
+    assert v4_copy.current_weights == {"SOL-USDT": 0.12}
+    assert v4_copy._last_hour_processed[0] == 480010
+
+
+@pytest.mark.asyncio
+async def test_c_v4_chop_mr_handoff_and_confirmed_regime_exits():
+    """Verify V4 CHOP_MR same-dir handoff BE lock (+0.2% at >= +0.4%) and confirmed adverse exits."""
+    from nabot.config.settings import PairConfig
+    from nabot.strategy.coordinator import StrategyCoordinator
+
+    c = _make_client(("BTC-USDT", "ETH-USDT"), acct_lv=3)
+    md = MarketDataStore(c, [])
+    md.tickers["BTC-USDT"] = BookTicker("BTC-USDT", Decimal("100500"), Decimal("100510"), last_price=Decimal("100505"))
+    md.tickers["ETH-USDT"] = BookTicker("ETH-USDT", Decimal("2999"), Decimal("3001"), last_price=Decimal("3000"))
+    vpm = VirtualPositionManager(md)
+    cfg_btc = PairConfig(
+        id="btc", trading_pair="BTC-USDT",
+        chop_mr_same_dir_handoff=True, chop_mr_confirmed_regime_exit=True, chop_b3_confirmed_regime_exit=True,
+    )
+    cfg_eth = PairConfig(
+        id="eth", trading_pair="ETH-USDT",
+        chop_mr_same_dir_handoff=True, chop_mr_confirmed_regime_exit=True, chop_b3_confirmed_regime_exit=True,
+    )
+    coord = StrategyCoordinator([cfg_btc, cfg_eth], c, md, MagicMock(), virtual_pm=vpm)
+
+    tb = TripleBarrierConfig(stop_loss=Decimal("0.04"), take_profit=Decimal("0.05"))
+    # Open filled LONG CHOP_MR on BTC @ 100000; live mid is 100505 (+0.505% >= +0.4%)
+    vp_mr = vpm.open_position(PositionSpec("btc", "BTC-USDT", TradeType.BUY, Decimal("0.01"), Decimal("100000"), 3, tb, mode="CHOP_MR"))
+    vp_mr.status = vpm.books[("BTC-USDT", "CHOP_MR")].status = vp_mr.status.__class__.ACTIVE
+    vp_mr.filled_amount = vp_mr.remaining_amount = Decimal("0.01")
+
+    ctrl_btc = coord.controllers["BTC-USDT"]
+    # 1. Same-dir regime (+1): keep open and lock +0.2% BE floor
+    ctrl_btc.processed_data.update({"regime_dir": 1, "regime_confirmed": True})
+    assert await coord._evaluate_stops(ctrl_btc, time.time()) is False
+    assert vpm.get_active("BTC-USDT", "CHOP_MR") is not None
+    assert vp_mr.soft_be_triggered is True
+    assert vp_mr.effective_sl_floor_pct == Decimal("0.002")
+
+    # 2. Adverse regime (-1) but UNCONFIRMED: do NOT exit
+    ctrl_btc.processed_data.update({"regime_dir": -1, "regime_confirmed": False})
+    assert await coord._evaluate_stops(ctrl_btc, time.time()) is False
+    assert vpm.get_active("BTC-USDT", "CHOP_MR") is not None
+
+    # 3. Adverse regime (-1) and CONFIRMED: exit
+    ctrl_btc.processed_data.update({"regime_dir": -1, "regime_confirmed": True})
+    assert await coord._evaluate_stops(ctrl_btc, time.time()) is True
+    assert vpm.get_active("BTC-USDT", "CHOP_MR") is None
+
+    # 4. CHOP_B3 short on ETH: adverse bull (+1) unconfirmed stays open, confirmed exits
+    vp_b3 = vpm.open_position(PositionSpec("eth", "ETH-USDT", TradeType.SELL, Decimal("0.5"), Decimal("3000"), 3, tb, mode="CHOP_B3"))
+    vp_b3.status = vp_b3.status.__class__.ACTIVE
+    vp_b3.filled_amount = vp_b3.remaining_amount = Decimal("0.5")
+    ctrl_eth = coord.controllers["ETH-USDT"]
+    ctrl_eth.processed_data.update({"regime_dir": 1, "regime_confirmed": False})
+    assert await coord._evaluate_stops(ctrl_eth, time.time()) is False
+    assert vpm.get_active("ETH-USDT", "CHOP_B3") is not None
+    ctrl_eth.processed_data.update({"regime_dir": 1, "regime_confirmed": True})
+    assert await coord._evaluate_stops(ctrl_eth, time.time()) is True
+    assert vpm.get_active("ETH-USDT", "CHOP_B3") is None
+
+
+@pytest.mark.asyncio
+async def test_wide_feed_basis_1h_history_backfill():
+    """Verify _fetch_premium_1h_history computes (mark - index) / index and merges into build_panel()['prem']."""
+    c = _make_client(pairs=("BTC-USDT",), acct_lv=3)
+    ts0_s = 1_750_000_000 // 3600 * 3600
+    ts0_ms = str(ts0_s * 1000)
+
+    async def fake_rest(method, endpoint, *, params=None, data=None, auth_required=False, retries=None):
+        if endpoint == C.EP_MARK_PRICE_CANDLES:
+            return {"code": "0", "data": [[ts0_ms, "100", "101", "99", "100.5", "1"]]}
+        if endpoint == C.EP_INDEX_CANDLES:
+            return {"code": "0", "data": [[ts0_ms, "100", "101", "99", "100.0", "1"]]}
+        return {"code": "0", "data": []}
+
+    c.rest_request = fake_rest
+    feed = Wide1HDataFeed(c, ["BTC-USDT"])
+    feed.active_pairs = ["BTC-USDT"]
+    pmap = await feed._fetch_premium_1h_history("BTC-USDT", limit=48)
+    assert ts0_s in pmap
+    assert abs(pmap[ts0_s] - 0.005) < 1e-9
+
+    feed._merge_premiums("BTC-USDT", pmap)
+    feed._bars["BTC-USDT"] = {ts0_s: (100.0, 101.0, 99.0, 100.0, 10.0, 1000.0)}
+    panel = feed.build_panel(now_s=ts0_s + 3601.0)
+    assert abs(float(panel["prem"]["BTC-USDT"].iloc[-1]) - 0.005) < 1e-9
 

@@ -218,9 +218,9 @@ def test_active_configs_use_champion_c7_policy_and_15x_10x_leverage():
         assert runtime.enable_core_trend is (
             runtime.trading_pair in {"BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT", "SUI-USDT"}
         )
-        assert runtime.core_trend_risk_pct == D("0.004")
+        assert runtime.core_trend_risk_pct == D("0.008")
         assert runtime.core_trend_leverage == 3
-        assert runtime.core_trend_max_pos == 2
+        assert runtime.core_trend_max_pos == 4
         assert runtime.core_trend_atr_mult == D("3.0")
         assert runtime.core_trend_time_limit == 1209600
 

@@ -135,6 +135,57 @@ class Wide1HDataFeed:
             for k in sorted(buf.keys())[: len(buf) - 400]:
                 buf.pop(k, None)
 
+    async def _fetch_premium_1h_history(self, pair: str, limit: int = 48) -> Dict[int, float]:
+        """Fetch historical 1H mark/index candles and compute causal basis premium ``(mark - index) / index``."""
+        req_limit = str(min(100, max(1, int(limit))))
+        mark_resp, idx_resp = await asyncio.gather(
+            self.okx.rest_request(
+                "GET",
+                C.EP_MARK_PRICE_CANDLES,
+                params={"instId": pair_to_inst_id(pair), "bar": "1H", "limit": req_limit},
+            ),
+            self.okx.rest_request(
+                "GET",
+                C.EP_INDEX_CANDLES,
+                params={"instId": pair, "bar": "1H", "limit": req_limit},
+            ),
+        )
+        mark_map: Dict[int, float] = {}
+        for r in mark_resp.get("data") or []:
+            if len(r) < 5:
+                continue
+            mc = float(r[4])
+            if mc <= 0.0 or not np.isfinite(mc):
+                continue
+            ts_s = (int(float(r[0])) // 1000 // FUNDING_ROUND_S) * FUNDING_ROUND_S
+            mark_map[ts_s] = mc
+        idx_map: Dict[int, float] = {}
+        for r in idx_resp.get("data") or []:
+            if len(r) < 5:
+                continue
+            ic = float(r[4])
+            if ic <= 0.0 or not np.isfinite(ic):
+                continue
+            ts_s = (int(float(r[0])) // 1000 // FUNDING_ROUND_S) * FUNDING_ROUND_S
+            idx_map[ts_s] = ic
+        out: Dict[int, float] = {}
+        for ts_s, mc in mark_map.items():
+            ic = idx_map.get(ts_s)
+            if ic is not None and ic > 0.0:
+                prem = (mc - ic) / ic
+                if np.isfinite(prem):
+                    out[ts_s] = float(prem)
+        return out
+
+    def _merge_premiums(self, pair: str, pmap: Dict[int, float]) -> None:
+        if not pmap:
+            return
+        buf = self._premiums.setdefault(pair, {})
+        buf.update(pmap)
+        if len(buf) > 240:
+            for k in sorted(buf.keys())[: len(buf) - 240]:
+                buf.pop(k, None)
+
     def record_premium_snapshot(self, now_s: float, premiums: Dict[str, float]) -> None:
         hour_ts = (int(now_s) // FUNDING_ROUND_S) * FUNDING_ROUND_S
         for pair, val in premiums.items():
@@ -174,6 +225,11 @@ class Wide1HDataFeed:
                         self._merge_funding(pair, fmap)
                     except Exception as exc:
                         logger.debug("Wide1HDataFeed preload funding failed for %s: %s", pair, exc)
+                    try:
+                        pmap = await self._fetch_premium_1h_history(pair, limit=48)
+                        self._merge_premiums(pair, pmap)
+                    except Exception as exc:
+                        logger.debug("Wide1HDataFeed preload basis failed for %s: %s", pair, exc)
 
             await asyncio.gather(*(_load_one(p) for p in self.active_pairs))
             await self.refresh_tickers_and_premiums(include_spot_tickers=include_spot_tickers)
@@ -219,6 +275,11 @@ class Wide1HDataFeed:
                     self._merge_funding(pair, fmap)
                 except Exception as exc:
                     logger.debug("Wide1HDataFeed refresh funding failed for %s: %s", pair, exc)
+                try:
+                    pmap = await self._fetch_premium_1h_history(pair, limit=6)
+                    self._merge_premiums(pair, pmap)
+                except Exception as exc:
+                    logger.debug("Wide1HDataFeed refresh basis failed for %s: %s", pair, exc)
 
         await asyncio.gather(*(_upd(p) for p in self.active_pairs))
         await self.refresh_tickers_and_premiums(include_spot_tickers=include_spot_tickers)

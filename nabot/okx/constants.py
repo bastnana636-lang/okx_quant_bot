@@ -73,6 +73,8 @@ EP_TICKERS = "/api/v5/market/tickers"
 EP_INDEX_TICKERS = "/api/v5/market/index-tickers"
 EP_BOOKS = "/api/v5/market/books"
 EP_CANDLES = "/api/v5/market/candles"
+EP_MARK_PRICE_CANDLES = "/api/v5/market/mark-price-candles"
+EP_INDEX_CANDLES = "/api/v5/market/index-candles"
 
 # OKX Unified Account levels (GET /api/v5/account/config -> acctLv)
 ACCT_LV_SIMPLE = 1

@@ -93,9 +93,9 @@ idio_trigger_mode: breakout
 idio_breakout_bars: 144
 idio_max_positions: 2
 enable_core_trend: true
-core_trend_risk_pct: 0.004
+core_trend_risk_pct: 0.008
 core_trend_leverage: 3
-core_trend_max_pos: 2
+core_trend_max_pos: 4
 core_trend_atr_mult: 3.0
 core_trend_time_limit: 1209600
 eu_session_scale: 0.50
@@ -126,3 +126,6 @@ core_yield_to_swing: true
 non_emerg_maker_exit_timeout_s: 12
 chop_mr_margin_ratio: 0.08
 chop_mr_allow_short: true
+chop_mr_same_dir_handoff: true
+chop_mr_confirmed_regime_exit: true
+chop_b3_confirmed_regime_exit: true

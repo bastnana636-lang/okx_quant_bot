@@ -639,7 +639,7 @@ def validate(
         typer.echo(
             f"Portfolio V3.1: version={v.version}; virtual_books={v.virtual_books}; "
             f"weights=(core={v.core_weight}, xsec_4tr={v.xsec_4tr_weight}, carry={v.carry_weight}, tsmom_lo={v.tsmom_lo_weight}); "
-            f"target_vol={v.target_vol}; max_gross_lev={v.max_gross_lev}x; "
+            f"vt_mode={v.vol_target_mode}; target_vol={v.target_vol}; max_gross_lev={v.max_gross_lev}x; "
             f"wide_universe={len(v.wide_universe)} pairs; carry_enabled={v.carry_enabled}"
         )
 
@@ -677,7 +677,7 @@ def doctor(
             checks.append([
                 "Portfolio V3.1",
                 "OK",
-                f"{v.version} vt={v.target_vol} cap={v.max_gross_lev}x wide={len(v.wide_universe)} carry={v.carry_enabled}",
+                f"{v.version} vt_mode={v.vol_target_mode} vt={v.target_vol} cap={v.max_gross_lev}x wide={len(v.wide_universe)} carry={v.carry_enabled}",
             ])
 
     pv = password_verification_path()

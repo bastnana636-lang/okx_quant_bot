@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -70,6 +70,8 @@ class PortfolioV31Config(BaseModel):
     xsec_4tr_weight: float = Field(default=0.30, ge=0.0, le=2.0)
     carry_weight: float = Field(default=0.30, ge=0.0, le=2.0)
     tsmom_lo_weight: float = Field(default=0.20, ge=0.0, le=2.0)
+    vol_target_mode: Literal["full_ewma", "downside_ewma", "none"] = "full_ewma"
+    vol_rebal_hours: int = Field(default=1, ge=1, le=24)
     target_vol: float = Field(default=0.35, ge=0.0, le=2.0)
     vol_halflife_days: float = Field(default=20.0, ge=1.0, le=180.0)
     min_vol_scale: float = Field(default=0.45, gt=0.0, le=1.0)
@@ -81,6 +83,7 @@ class PortfolioV31Config(BaseModel):
     xsec_buffer_mult: float = Field(default=1.5, ge=1.0, le=4.0)
     xsec_rebal_hours: int = Field(default=24, ge=4, le=168)
     xsec_tranche_phases: List[int] = Field(default_factory=lambda: [0, 6, 12, 18])
+    xsec_factor_weights: Optional[Dict[str, float]] = None
     tsmom_target_vol: float = Field(default=0.22, ge=0.01, le=2.0)
     tsmom_max_gross_lev: float = Field(default=1.5, gt=0.0, le=5.0)
     tsmom_rebal_hours: int = Field(default=4, ge=1, le=24)
@@ -110,6 +113,26 @@ class PortfolioV31Config(BaseModel):
         if not value:
             raise ValueError("xsec_tranche_phases cannot be empty")
         return [int(p) for p in value]
+
+    @field_validator("xsec_factor_weights")
+    @classmethod
+    def _validate_xsec_factor_weights(cls, value: Optional[Dict[str, float]]) -> Optional[Dict[str, float]]:
+        if value is None:
+            return None
+        allowed = {"mom_120", "rev_12", "fund_24", "fund_72", "basis_24", "neg_max14d", "low_idiovol"}
+        cleaned: Dict[str, float] = {}
+        for k, v in value.items():
+            ks = str(k).strip()
+            vf = float(v)
+            if ks not in allowed:
+                raise ValueError(f"Unsupported XSEC factor '{ks}' (allowed: {sorted(allowed)})")
+            if vf < 0.0:
+                raise ValueError(f"XSEC factor weight for '{ks}' must be >= 0")
+            if vf > 0.0:
+                cleaned[ks] = vf
+        if not cleaned:
+            raise ValueError("xsec_factor_weights must contain at least one positive weight")
+        return cleaned
 
 
 class BotConfig(BaseModel):

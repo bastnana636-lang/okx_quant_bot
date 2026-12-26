@@ -89,7 +89,7 @@ def test_all_11_f2_production_configs_load_cleanly():
         assert p.idio_max_rvol_1h == Decimal("2.2")
         assert p.core_yield_to_swing is True
         assert p.non_emerg_maker_exit_timeout_s == 12
-        assert p.core_trend_risk_pct == Decimal("0.004")
+        assert p.core_trend_risk_pct == Decimal("0.008")
 
 
 # --- 2. core_long_only blocks CORE_TREND shorts, allows longs ---

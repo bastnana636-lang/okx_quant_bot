@@ -164,6 +164,8 @@ class OKXPerpClient:
                 f"GET {C.EP_FILLS}": (50, 2.0),
                 f"GET {C.EP_BILLS}": (5, 1.0),
                 f"GET {C.EP_CANDLES}": (30, 2.0),
+                f"GET {C.EP_MARK_PRICE_CANDLES}": (18, 2.0),
+                f"GET {C.EP_INDEX_CANDLES}": (18, 2.0),
                 f"GET {C.EP_TICKERS}": (18, 2.0),
                 f"GET {C.EP_INDEX_TICKERS}": (18, 2.0),
                 f"GET {C.EP_MARK_PRICE}": (18, 2.0),

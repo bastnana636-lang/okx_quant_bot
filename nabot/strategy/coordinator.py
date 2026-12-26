@@ -605,6 +605,7 @@ class StrategyCoordinator:
                         "stop_pct": snap.stop_pct,
                         "er4h": snap.er4h,
                         "regime_dir": snap.regime_dir,
+                        "regime_confirmed": bool(getattr(snap, "regime_confirmed", False)),
                         "btc_1d_bull": shared_btc_1d_bull,
                         "candle_timestamp": snap.candle_timestamp,
                         "reason": snap.reason,
@@ -840,11 +841,29 @@ class StrategyCoordinator:
         if self.virtual_pm is not None:
             stopped_any = False
             regime_dir = ctrl.processed_data.get("regime_dir", 0)
+            regime_confirmed = bool(ctrl.processed_data.get("regime_confirmed", False))
             for vp in list(self.virtual_pm.get_active_for_pair(cfg.trading_pair)):
-                if vp.spec.mode in ("CHOP_MR", "CHOP_B3") and regime_dir != 0:
+                if vp.spec.mode == "CHOP_MR" and regime_dir != 0:
+                    side_int = 1 if vp.spec.side == TradeType.BUY else -1
+                    same_dir_active = regime_dir == side_int
+                    if cfg.chop_mr_same_dir_handoff and same_dir_active:
+                        if vp.is_trading and not vp.soft_be_triggered:
+                            mid = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.MidPrice)
+                            if mid.is_finite() and mid > Decimal("0") and vp.gross_pnl_pct(mid) >= Decimal("0.004"):
+                                vp.soft_be_triggered = True
+                                vp.effective_sl_floor_pct = max(
+                                    vp.effective_sl_floor_pct if vp.effective_sl_floor_pct is not None else Decimal("-1"),
+                                    Decimal("0.002"),
+                                )
+                                self.virtual_pm._dirty = True
+                        continue
+                    if cfg.chop_mr_confirmed_regime_exit and not regime_confirmed:
+                        continue
+                    self.virtual_pm.stop_position(cfg.trading_pair, vp.book_key, close_type=CloseType.EARLY_STOP, now=now)
+                    stopped_any = True
+                elif vp.spec.mode == "CHOP_B3" and regime_dir != 0:
                     if (
-                        vp.spec.mode == "CHOP_B3"
-                        and cfg.b3_handoff_same_dir
+                        cfg.b3_handoff_same_dir
                         and regime_dir == -1
                         and vp.is_trading
                     ):
@@ -861,6 +880,8 @@ class StrategyCoordinator:
                                 ),
                                 use_gross_pnl_triggers=True,
                             )
+                        continue
+                    if regime_dir == 1 and cfg.chop_b3_confirmed_regime_exit and not regime_confirmed:
                         continue
                     self.virtual_pm.stop_position(cfg.trading_pair, vp.book_key, close_type=CloseType.EARLY_STOP, now=now)
                     stopped_any = True
@@ -897,12 +918,30 @@ class StrategyCoordinator:
                 await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.TAKE_PROFIT)
                 return True
 
-        # CHOP_MR / CHOP_B3: close when trend regime resumes, except C8/C9 CHOP_B3 dynamic handoff on regime_dir == -1
+        # CHOP_MR / CHOP_B3: close when trend regime resumes, honoring V4 handoff & confirmed-regime exits
         regime_dir = ctrl.processed_data.get("regime_dir", 0)
-        if pos.spec.mode in ("CHOP_MR", "CHOP_B3") and regime_dir != 0:
+        regime_confirmed = bool(ctrl.processed_data.get("regime_confirmed", False))
+        if pos.spec.mode == "CHOP_MR" and regime_dir != 0:
+            side_int = 1 if pos.spec.side == TradeType.BUY else -1
+            same_dir_active = regime_dir == side_int
+            if cfg.chop_mr_same_dir_handoff and same_dir_active:
+                if (pos.is_trading or pos.open_filled_amount > s_decimal_0) and not pos.soft_be_triggered:
+                    mid = self.market_data.get_price_by_type(cfg.connector_name, cfg.trading_pair, PriceType.MidPrice)
+                    if mid.is_finite() and mid > Decimal("0") and pos.gross_pnl_pct(mid) >= Decimal("0.004"):
+                        pos.soft_be_triggered = True
+                        pos.effective_sl_floor_pct = max(
+                            pos.effective_sl_floor_pct if pos.effective_sl_floor_pct is not None else Decimal("-1"),
+                            Decimal("0.002"),
+                        )
+                return False
+            if cfg.chop_mr_confirmed_regime_exit and not regime_confirmed:
+                return False
+            logger.info("[%s] Regime resumed (%s); closing CHOP_MR position", cfg.trading_pair, regime_dir)
+            await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.EARLY_STOP)
+            return True
+        if pos.spec.mode == "CHOP_B3" and regime_dir != 0:
             if (
-                pos.spec.mode == "CHOP_B3"
-                and cfg.b3_handoff_same_dir
+                cfg.b3_handoff_same_dir
                 and regime_dir == -1
                 and (pos.is_trading or pos.open_filled_amount > s_decimal_0)
             ):
@@ -918,6 +957,8 @@ class StrategyCoordinator:
                         ),
                         use_gross_pnl_triggers=True,
                     )
+                return False
+            if regime_dir == 1 and cfg.chop_b3_confirmed_regime_exit and not regime_confirmed:
                 return False
             logger.info("[%s] Regime resumed (%s); closing %s position", cfg.trading_pair, regime_dir, pos.spec.mode)
             await self.pm.stop_position(cfg.trading_pair, close_type=CloseType.EARLY_STOP)
