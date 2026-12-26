@@ -13,19 +13,19 @@ controllers_config:
   - conf_okx_pmm_zec.yml
 portfolio_v31:
   enabled: true
-  version: "V4_Balanced_Champion"
+  version: "V4_Target1000_Frontier"
   virtual_books: true
-  core_weight: 1.00
-  xsec_4tr_weight: 0.55
-  carry_weight: 0.50
+  core_weight: 1.85
+  xsec_4tr_weight: 1.00
+  carry_weight: 0.75
   tsmom_lo_weight: 0.00
   vol_target_mode: "downside_ewma"
   vol_rebal_hours: 4
-  target_vol: 0.32
+  target_vol: 0.52
   vol_halflife_days: 20.0
   min_vol_scale: 0.45
-  max_vol_scale: 1.50
-  max_gross_lev: 3.5
+  max_vol_scale: 1.35
+  max_gross_lev: 6.0
   xsec_max_univ: 28
   xsec_top_k: 5
   xsec_buffer_mult: 2.2
@@ -48,7 +48,7 @@ portfolio_v31:
   carry_enter_fr: 0.00015
   carry_exit_fr: 0.00003
   carry_min_prem: -0.0010
-  overlay_leverage: 5
+  overlay_leverage: 8
   min_rebal_notional_usd: 15.0
   maker_timeout_s: 12
   catastrophe_stop_pct: 0.20

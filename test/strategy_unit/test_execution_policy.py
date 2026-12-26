@@ -121,17 +121,17 @@ def test_fixed_unrealized_tp_quote_must_be_greater_than_one():
 def test_active_configs_use_champion_c7_policy_and_15x_10x_leverage():
     script = yaml.safe_load((ROOT / "conf/scripts/conf_okx_multi.yml").read_text())
     expected = {
-        "conf_okx_pmm_btc.yml": (5, D("300000")),
-        "conf_okx_pmm_eth.yml": (5, D("300000")),
-        "conf_okx_pmm_sol.yml": (5, D("200000")),
-        "conf_okx_pmm_doge.yml": (5, D("200000")),
-        "conf_okx_pmm_xrp.yml": (5, D("200000")),
-        "conf_okx_pmm_ada.yml": (5, D("200000")),
-        "conf_okx_pmm_sui.yml": (5, D("200000")),
-        "conf_okx_pmm_link.yml": (5, D("200000")),
-        "conf_okx_pmm_ltc.yml": (5, D("200000")),
-        "conf_okx_pmm_avax.yml": (5, D("200000")),
-        "conf_okx_pmm_zec.yml": (5, D("200000")),
+        "conf_okx_pmm_btc.yml": (8, D("300000")),
+        "conf_okx_pmm_eth.yml": (8, D("300000")),
+        "conf_okx_pmm_sol.yml": (8, D("200000")),
+        "conf_okx_pmm_doge.yml": (8, D("200000")),
+        "conf_okx_pmm_xrp.yml": (8, D("200000")),
+        "conf_okx_pmm_ada.yml": (8, D("200000")),
+        "conf_okx_pmm_sui.yml": (8, D("200000")),
+        "conf_okx_pmm_link.yml": (8, D("200000")),
+        "conf_okx_pmm_ltc.yml": (8, D("200000")),
+        "conf_okx_pmm_avax.yml": (8, D("200000")),
+        "conf_okx_pmm_zec.yml": (8, D("200000")),
     }
     assert set(script["controllers_config"]) == set(expected)
     for name, (lev, cap) in expected.items():

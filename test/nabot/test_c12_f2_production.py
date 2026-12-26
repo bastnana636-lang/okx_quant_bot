@@ -81,7 +81,7 @@ def test_all_11_f2_production_configs_load_cleanly():
     core_enabled_pairs = {p.trading_pair for p in cfg.pairs if p.enable_core_trend}
     assert core_enabled_pairs == {"BTC-USDT", "ETH-USDT", "SOL-USDT", "SUI-USDT", "XRP-USDT"}
     for p in cfg.pairs:
-        assert p.leverage == 5
+        assert p.leverage == 8
         assert p.margin_ratio == Decimal("0.30")
         assert p.swing_tp_pct == Decimal("0.50")
         assert p.core_long_only is True

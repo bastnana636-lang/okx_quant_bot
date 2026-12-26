@@ -5,7 +5,7 @@ controller_type: market_making
 connector_name: okx_perpetual
 trading_pair: LTC-USDT
 total_amount_quote: 200000
-leverage: 5
+leverage: 8
 position_mode: ONEWAY
 candles_interval: 5m
 mean_window: 48
