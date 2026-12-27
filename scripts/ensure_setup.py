@@ -95,6 +95,8 @@ def render_env(env: dict[str, str]) -> str:
         "NABOT_ALERT_WEBHOOK_URL",
         "NABOT_ALERT_MIN_LEVEL",
         "NABOT_ALERT_TRADE_EVENTS",
+        "NABOT_ALERT_REBAL_EVENTS",
+        "NABOT_ALERT_EQUITY_DROP_1H_PCT",
     ]
     lines = []
     seen = set()

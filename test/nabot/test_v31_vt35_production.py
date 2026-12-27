@@ -127,8 +127,8 @@ def test_production_config_v31_vt35_fixed():
     assert v.onchain_cex_veto_enabled is True
     assert v.onchain_refresh_hours == 6
     assert v.overlay_leverage == 5
-    assert len(v.wide_universe) == 35
-    assert len(cfg.all_swap_pairs) == 35
+    assert len(v.wide_universe) == 34
+    assert len(cfg.all_swap_pairs) == 34
     for p in cfg.pairs:
         assert p.chop_mr_margin_ratio == Decimal("0.08")
         assert p.chop_mr_allow_short is True

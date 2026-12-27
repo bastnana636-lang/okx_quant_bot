@@ -32,6 +32,8 @@ ALERT_ENV_KEYS = (
     "NABOT_ALERT_WEBHOOK_URL",
     "NABOT_ALERT_MIN_LEVEL",
     "NABOT_ALERT_TRADE_EVENTS",
+    "NABOT_ALERT_REBAL_EVENTS",
+    "NABOT_ALERT_EQUITY_DROP_1H_PCT",
     "OKX_HTTP_PROXY",
 )
 
@@ -99,6 +101,17 @@ def _parse_bool_env(name: str, default: bool) -> bool:
     if raw is None or raw.strip() == "":
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return max(0.0, float(raw.strip()))
+    except ValueError:
+        logger.warning("Invalid %s=%r; using default %s", name, raw, default)
+        return default
 
 
 def _parse_thread_id(raw: Optional[str]) -> Optional[int]:
@@ -210,6 +223,8 @@ class AlertDispatcher:
         telegram_thread_id: Optional[int | str] = None,
         min_level: Optional[str] = None,
         trade_events_enabled: Optional[bool] = None,
+        rebal_events_enabled: Optional[bool] = None,
+        equity_drop_1h_pct: Optional[float] = None,
         default_cooldown_s: float = 300.0,
     ):
         self.bot_name = bot_name
@@ -229,6 +244,16 @@ class AlertDispatcher:
             trade_events_enabled
             if trade_events_enabled is not None
             else _parse_bool_env("NABOT_ALERT_TRADE_EVENTS", True)
+        )
+        self.rebal_events_enabled = (
+            rebal_events_enabled
+            if rebal_events_enabled is not None
+            else _parse_bool_env("NABOT_ALERT_REBAL_EVENTS", True)
+        )
+        self.equity_drop_1h_pct = (
+            max(0.0, float(equity_drop_1h_pct))
+            if equity_drop_1h_pct is not None
+            else _parse_float_env("NABOT_ALERT_EQUITY_DROP_1H_PCT", 5.0)
         )
         self.default_cooldown_s = default_cooldown_s
         self._last_sent: Dict[str, float] = {}

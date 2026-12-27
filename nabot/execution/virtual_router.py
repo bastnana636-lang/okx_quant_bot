@@ -945,6 +945,7 @@ class V31PortfolioRouter:
             if p.amount != s_decimal_0 and self.is_managed_pair(p.trading_pair)
         }
         min_notional = Decimal(str(self.cfg.min_rebal_notional_usd))
+        placed_summary: List[str] = []
         for pair in sorted(all_pairs):
             if pair in self.pending_swap_orders:
                 continue
@@ -1012,13 +1013,28 @@ class V31PortfolioRouter:
                     target_qty_signed=tgt_qty,
                     timeout_s=self.cfg.maker_timeout_s if order_type == OrderType.LIMIT_MAKER else 0,
                 )
+                signed_usd = float(q_amt * px) * (1.0 if side == TradeType.BUY else -1.0)
+                mode_ch = "M" if order_type == OrderType.LIMIT_MAKER else "T"
+                short_p = pair.replace("-USDT", "") if pair.endswith("-USDT") else pair
+                placed_summary.append(f"{short_p} {signed_usd:+.0f}$({mode_ch})")
             except Exception as exc:
                 logger.warning("V3.1 SWAP order %s %s qty=%s failed: %s", pair, side.name, q_amt, exc)
+        if placed_summary and self.alerts is not None and getattr(self.alerts, "rebal_events_enabled", False):
+            shown = ", ".join(placed_summary[:8])
+            extra = f" +{len(placed_summary) - 8} more" if len(placed_summary) > 8 else ""
+            self.alerts.notify(
+                "INFO",
+                f"Portfolio rebalance ({len(placed_summary)} order(s))",
+                f"{shown}{extra}\neq={self._last_equity_usd:.2f} USDT | gross={self._last_eff_gross_lev:.2f}x",
+                dedup_key="v31_rebal_summary",
+                cooldown_s=60.0,
+            )
 
     async def _reconcile_spot_deltas(self, now: float, targets: Dict[str, Decimal]) -> None:
         """Reconcile Carry SPOT leg; sells strictly capped at ``min(managed_spot_qty, avail_bal)``."""
         all_pairs = set(targets.keys()) | set(self.managed_spot_qty.keys())
         min_notional = Decimal(str(self.cfg.min_rebal_notional_usd))
+        placed_summary: List[str] = []
         for pair in sorted(all_pairs):
             if pair in self.pending_spot_orders:
                 continue

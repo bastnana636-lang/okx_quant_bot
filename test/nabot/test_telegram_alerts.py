@@ -516,3 +516,159 @@ def test_cli_alert_test_daily_report(tmp_path: Path, monkeypatch):
     req = mocked.requests[("POST", URL(f"https://api.telegram.org/bot{token}/sendMessage"))][0]
     assert "每日持仓日报预览" in req.kwargs["json"]["text"]
     assert "北京时间" in req.kwargs["json"]["text"]
+
+
+@pytest.mark.asyncio
+async def test_equity_drop_sl_guard_and_v31_drawdown_alerts():
+    from collections import deque
+    from nabot.runtime.engine import SL_GUARD_MISMATCH_ALERT_S, TradingEngine
+
+    engine = object.__new__(TradingEngine)
+    engine.alerts = MagicMock()
+    engine.alerts.equity_drop_1h_pct = 5.0
+    engine._equity_history = deque()
+    engine._last_equity_sample_at = 0.0
+    engine._sl_mismatch_since = None
+    engine._sl_mismatch_alerted = False
+    engine._drawdown_halted = False
+    engine._exit_code = 0
+    engine._max_global_pnl = Decimal("0")
+    engine._max_global_equity_usd = Decimal("0")
+    engine._base_realized_pnl = {}
+    engine._save_drawdown_state = MagicMock()
+    engine.request_stop = MagicMock()
+    engine.bot_config = types.SimpleNamespace(max_controller_drawdown_quote=None, max_global_drawdown_quote=90.0)
+    engine.coordinator = types.SimpleNamespace(controllers={}, get_structured_status=lambda: {"controllers": {}})
+    engine.v31_router = types.SimpleNamespace(
+        is_managed_pair=lambda p: True,
+        disaster_algos={"BTC-USDT": ("a1", Decimal("40000"))},
+    )
+    engine.position_manager = MagicMock()
+
+    eq_box = [Decimal("500")]
+    pos_btc = types.SimpleNamespace(trading_pair="BTC-USDT", amount=Decimal("0.01"))
+    pos_eth = types.SimpleNamespace(trading_pair="ETH-USDT", amount=Decimal("0.1"))
+    engine.okx = types.SimpleNamespace(
+        get_total_equity_usd=lambda: eq_box[0],
+        account_positions={"BTC": pos_btc, "ETH": pos_eth},
+    )
+
+    # 1) 1h equity drop >= 5% triggers ERROR alert
+    engine._check_equity_drop_alert(1000.0)
+    assert engine.alerts.notify.call_count == 0
+    eq_box[0] = Decimal("470")  # -6% drop
+    engine._check_equity_drop_alert(1035.0)
+    assert engine.alerts.notify.call_args.args[0] == "ERROR"
+    assert "6.00%" in engine.alerts.notify.call_args.args[1]
+
+    # 2) SL guard mismatch persists > threshold -> WARNING -> RESOLVED when restored
+    engine.alerts.reset_mock()
+    engine._check_sl_guard_mismatch_alert(2000.0)
+    assert engine.alerts.notify.call_count == 0
+    engine._check_sl_guard_mismatch_alert(2000.0 + SL_GUARD_MISMATCH_ALERT_S + 1)
+    assert engine.alerts.notify.call_args.args[0] == "WARNING"
+    assert "1/2" in engine.alerts.notify.call_args.args[1]
+    assert "ETH-USDT" in engine.alerts.notify.call_args.args[2]
+
+    engine.v31_router.disaster_algos["ETH-USDT"] = ("a2", Decimal("1200"))
+    engine._check_sl_guard_mismatch_alert(2090.0)
+    assert engine.alerts.notify.call_args.args[0] == "RESOLVED"
+
+    # 3) V3.1 global equity drawdown halt
+    engine.alerts.reset_mock()
+    eq_box[0] = Decimal("500")
+    await engine._check_drawdown_limits()
+    assert engine._max_global_equity_usd == Decimal("500")
+    assert engine._drawdown_halted is False
+    eq_box[0] = Decimal("405")  # -95 > 90 limit
+    await engine._check_drawdown_limits()
+    assert engine._drawdown_halted is True
+    engine.request_stop.assert_called_once()
+    assert engine.alerts.notify.call_args.args[0] == "CRITICAL"
+
+
+def test_tg_pnl_logs_and_enhanced_status(tmp_path: Path):
+    import time as _t
+    from nabot.runtime.tg_bot import (
+        format_logs_message,
+        format_pnl_message,
+        format_status_message,
+        parse_command_and_arg,
+    )
+    from nabot.storage.db import LedgerDB
+
+    assert parse_command_and_arg("/logs@my_bot all 10") == ("/logs", "all 10")
+
+    log_file = tmp_path / "logs_nabot.log"
+    log_file.write_text(
+        "\n".join([
+            "2026-12-28 00:01:00 - 1 - test - INFO - normal info",
+            "2026-12-28 00:02:00 - 1 - test - WARNING - minor warn token=SECRET123",
+            "2026-12-28 00:03:00 - 1 - test - ERROR - something broke",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    warn_only = format_logs_message(
+        bot_name="nabot",
+        arg="",
+        log_path=log_file,
+        redact_fn=lambda s: s.replace("SECRET123", "***"),
+    )
+    assert "normal info" not in warn_only
+    assert "minor warn" in warn_only
+    assert "SECRET123" not in warn_only
+    assert "***" in warn_only
+    assert "something broke" in warn_only
+
+    all_logs = format_logs_message(bot_name="nabot", arg="all 5", log_path=log_file)
+    assert "normal info" in all_logs
+
+    db = LedgerDB(db_path=tmp_path / "pnl.sqlite")
+    try:
+        db.record_funding_payment(trading_pair="BTC-USDT", rate=0.0001, amount=-2.0, timestamp_s=_t.time() - 600)
+        snap = {
+            "running": True,
+            "engine": {"demo": False},
+            "account_summary": {"total_equity_usd": 450.0, "available_usdt": 110.0},
+            "account_positions": {
+                "okx_perpetual": [
+                    {"trading_pair": "BTC-USDT", "side": "LONG", "amount": 0.01, "entry_price": 50000.0, "mark_price": 50500.0, "unrealized_pnl": 5.0, "leverage": 5.0}
+                ]
+            },
+            "health": {
+                "ws": {"private": {"connected": True, "last_recv_age_s": 1.0}},
+                "reconcile_ok": True,
+                "loop_lag_ms": 12.0,
+                "order_failures_1h": 0,
+                "sl_guards": {"guarded": 8, "total": 8},
+                "peak_equity_usd": 460.0,
+                "max_global_drawdown_quote": 90.0,
+            },
+            "v31_portfolio": {
+                "version": "V7_CEX_ADR_Blend65",
+                "wide_active_pairs": 34,
+                "wide_ready": True,
+                "virtual_open_count": 0,
+                "xsec_legs": 14,
+                "xsec_long_count": 8,
+                "xsec_short_count": 6,
+                "carry_active": True,
+                "carry_pairs": [],
+                "onchain": {"ready": True, "assets_covered": 19, "adr_assets": 19, "cex_nf_z3": 0.1, "cex_sply_7d": -0.0276},
+                "vol_target": {"target_vol": 0.32, "est_ann_vol": None, "scale": 1.0, "eff_gross_lev": 0.64, "max_gross_lev": 3.5},
+            },
+        }
+        pnl_msg = format_pnl_message(snap, bot_name="nabot", ledger=db)
+        assert "450.00 USDT" in pnl_msg
+        assert "-10.00 USDT" in pnl_msg
+        assert "资金费 -2.00" in pnl_msg
+
+        status_msg = format_status_message(snap, bot_name="nabot", log_path=log_file)
+        assert "SL Guards: ✅ 8/8" in status_msg
+        assert "Wide 34 (ready)" in status_msg
+        assert "OnChain: READY" in status_msg
+        assert "CEX Z3 +0.10" in status_msg
+        assert "Sply7d -2.76%" in status_msg
+        assert "日志错误: 1" in status_msg
+    finally:
+        db.close()

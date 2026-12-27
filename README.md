@@ -241,7 +241,9 @@ python3 scripts/ensure_setup.py --replace-keys
 
 支持通过 Telegram Bot API 实时推送启停、崩溃、WebSocket 断连/恢复、REST 对账连续失败/恢复、下单失败、回撤熔断、未托管持仓、Carry 自动降级以及平仓盈亏通知（自动走 `OKX_HTTP_PROXY` 代理，日志与错误信息自动脱敏 Token）；同时也内置只读命令监听（仅响应 `NABOT_TELEGRAM_CHAT_ID` 白名单会话）：
 - `/pos`：查看当前净持仓、名义敞口、浮盈亏、Carry 现货与虚拟子账本
-- `/status`：查看总权益、可用 USDT、运行时间、WS/对账健康状态与组合概览
+- `/status`：查看总权益、可用 USDT、运行时间、WS/对账健康状态、`SL Guards`、`OnChain Gate`、回撤保护与组合概览
+- `/pnl`：查看今日（北京时间）/ 近 7 天 / 累计成交笔数、成交额、手续费、资金费与回撤
+- `/logs [all] [条数]`：查看最近 `WARNING`/`ERROR` 日志（默认 15 条，自动脱敏 Token）
 - `/help`：显示命令列表
 
 ```bash
@@ -263,6 +265,8 @@ nabot alert-test --daily-report
 - `NABOT_DAILY_REPORT_TZ`：（可选，默认 `Asia/Shanghai`，即北京时间 UTC+8）日报时区
 - `NABOT_ALERT_MIN_LEVEL`：（可选，默认 `INFO`）最低推送级别（`INFO` / `WARNING` / `ERROR` / `CRITICAL`）
 - `NABOT_ALERT_TRADE_EVENTS`：（可选，默认 `1`）设为 `0` 可关闭平仓盈亏推送，仅保留运维告警
+- `NABOT_ALERT_REBAL_EVENTS`：（可选，默认 `1`）设为 `0` 可关闭调仓合并摘要推送
+- `NABOT_ALERT_EQUITY_DROP_1H_PCT`：（可选，默认 `5.0`）单小时权益自高点回撤报警阈值（%），设为 `0` 关闭
 
 ---
 

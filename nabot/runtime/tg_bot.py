@@ -1,8 +1,8 @@
-"""Lightweight read-only Telegram command listener (``/pos``, ``/status``, ``/help``).
+"""Lightweight read-only Telegram command listener (``/pos``, ``/status``, ``/pnl``, ``/logs``, ``/help``).
 
 Uses ``getUpdates`` long-polling restricted strictly to the configured
-``NABOT_TELEGRAM_CHAT_ID``. Reads in-memory engine snapshots directly —
-zero extra OKX API calls and zero trading mutations.
+``NABOT_TELEGRAM_CHAT_ID``. Reads in-memory engine snapshots, local SQLite
+ledger, and local rotating logs — zero extra OKX API calls and zero trading mutations.
 """
 
 from __future__ import annotations
@@ -12,12 +12,15 @@ import json
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import aiohttp
 
 from nabot.okx.ws import resolve_http_proxy
+from nabot.runtime import state as bot_state
 from nabot.runtime.alerts import TELEGRAM_MAX_LEN, chunk_telegram_text
 
 logger = logging.getLogger(__name__)
@@ -25,6 +28,7 @@ logger = logging.getLogger(__name__)
 POLL_TIMEOUT_S = 25
 REQUEST_TIMEOUT_S = 35.0
 BACKOFF_SCHEDULE_S = (2.0, 5.0, 15.0, 30.0, 60.0)
+_BEIJING_TZ = timezone(timedelta(hours=8), name="UTC+8")
 
 
 def _fmt_price(value: Any) -> str:
@@ -89,6 +93,14 @@ def _collect_positions(snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
                     if isinstance(p, dict):
                         out.append(p)
     return out
+
+
+def _recent_log_error_count(log_path: Optional[Path] = None, scan_lines: int = 400) -> int:
+    path = log_path or bot_state.structured_log_file()
+    if not path.is_file():
+        return 0
+    lines = bot_state.tail_lines(path, scan_lines)
+    return sum(1 for ln in lines if " - ERROR - " in ln or " - CRITICAL - " in ln)
 
 
 def format_positions_message(snapshot: Dict[str, Any], *, bot_name: str) -> str:
@@ -181,8 +193,9 @@ def format_status_message(
     *,
     bot_name: str,
     started_at: Optional[float] = None,
+    log_path: Optional[Path] = None,
 ) -> str:
-    """Format compact runtime, balance, health, and portfolio status."""
+    """Format compact runtime, balance, health, SL Guards, OnChain Gate, and portfolio status."""
     running = bool(snapshot.get("running"))
     demo = bool((snapshot.get("engine") or {}).get("demo"))
     mode_tag = "DEMO" if demo else "LIVE"
@@ -220,19 +233,45 @@ def format_status_message(
     rec_str = "OK" if rec_ok is not False else f"FAIL ({health.get('last_reconcile_error') or 'err'})"
     lag_ms = health.get("loop_lag_ms")
     ord_fail = health.get("order_failures_1h", 0)
-    lines.append(f"对账: {rec_str} | tick: {lag_ms}ms | 下单失败(1h): {ord_fail}")
+    err_count = _recent_log_error_count(log_path=log_path)
+    lines.append(f"对账: {rec_str} | tick: {lag_ms}ms | 下单失败(1h): {ord_fail} | 日志错误: {err_count}")
+
+    sl_guards = health.get("sl_guards")
+    if isinstance(sl_guards, dict) and sl_guards.get("total") is not None:
+        g, t = int(sl_guards.get("guarded") or 0), int(sl_guards.get("total") or 0)
+        tag = "✅" if g >= t else "⚠️"
+        lines.append(f"SL Guards: {tag} {g}/{t}")
+
+    peak_eq = health.get("peak_equity_usd")
+    dd_lim = health.get("max_global_drawdown_quote")
+    if peak_eq and dd_lim and acct.get("total_equity_usd") is not None:
+        dd_cur = max(0.0, float(peak_eq) - float(acct["total_equity_usd"]))
+        lines.append(f"回撤保护: 当前 -{dd_cur:.2f} / 上限 -{float(dd_lim):.0f} USDT (峰值 {float(peak_eq):.2f})")
+
     if health.get("drawdown_halted"):
         lines.append("🚨 回撤熔断已触发 (drawdown_halted=true)")
 
     v31 = snapshot.get("v31_portfolio") if isinstance(snapshot.get("v31_portfolio"), dict) else None
     if v31:
         vt = v31.get("vol_target") or {}
+        wide_ready = "ready" if v31.get("wide_ready") else "loading"
         lines.append(
-            f"\n组合 {v31.get('version', 'V3.1')} | "
+            f"\n组合 {v31.get('version', 'V3.1')} | Wide {v31.get('wide_active_pairs', 0)} ({wide_ready})\n"
             f"子账本 {v31.get('virtual_open_count', 0)} | "
             f"XSEC {v31.get('xsec_legs', 0)} ({v31.get('xsec_long_count', 0)}L/{v31.get('xsec_short_count', 0)}S) | "
             f"Carry {'ON' if v31.get('carry_active') else 'OFF'}({len(v31.get('carry_pairs') or [])})"
         )
+        oc = v31.get("onchain")
+        if isinstance(oc, dict):
+            z3 = oc.get("cex_nf_z3")
+            sply = oc.get("cex_sply_7d")
+            z3_s = f"{float(z3):+.2f}" if z3 is not None else "n/a"
+            sply_s = f"{float(sply) * 100:+.2f}%" if sply is not None else "n/a"
+            gate_s = "READY" if oc.get("ready") else "WARMUP"
+            lines.append(
+                f"OnChain: {gate_s} ({oc.get('assets_covered', 0)} assets, ADR {oc.get('adr_assets', 0)}) | "
+                f"CEX Z3 {z3_s} | Sply7d {sply_s}"
+            )
         if vt:
             est = vt.get("est_ann_vol")
             est_str = f"{float(est):.2f}" if est is not None else "warmup"
@@ -246,23 +285,137 @@ def format_status_message(
     return "\n".join(lines)
 
 
+def _window_stats(ledger: Any, *, days: Optional[float]) -> Dict[str, Any]:
+    out = {"trades": 0, "volume": 0.0, "fees": 0.0, "funding": 0.0}
+    if ledger is None:
+        return out
+    try:
+        fills = ledger.get_trades(days=days)
+        out["trades"] = len(fills)
+        if fills:
+            out["volume"] = float(sum(Decimal(str(f.amount)) * Decimal(str(f.price)) for f in fills))
+            out["fees"] = float(sum(Decimal(str(f.trade_fee_in_quote or 0)) for f in fills))
+    except Exception:
+        logger.debug("Failed to query trades for /pnl (days=%s)", days, exc_info=True)
+    if hasattr(ledger, "get_funding_payments"):
+        try:
+            fps = ledger.get_funding_payments(days=days)
+            if fps:
+                out["funding"] = float(sum(Decimal(str(fp.amount or 0)) for fp in fps))
+        except Exception:
+            logger.debug("Failed to query funding for /pnl (days=%s)", days, exc_info=True)
+    return out
+
+
+def format_pnl_message(snapshot: Dict[str, Any], *, bot_name: str, ledger: Any = None) -> str:
+    """Format trading activity, fees, funding, unrealized PnL, and drawdown stats."""
+    acct = snapshot.get("account_summary") or {}
+    positions = _collect_positions(snapshot)
+    total_upnl = sum(float(p.get("unrealized_pnl") or 0.0) for p in positions)
+    health = snapshot.get("health") or {}
+
+    lines = [f"💰 [{bot_name}] 盈亏与成交统计"]
+    if acct.get("total_equity_usd") is not None:
+        lines.append(f"当前权益: {float(acct['total_equity_usd']):,.2f} USDT | 浮盈亏: {total_upnl:+.2f} USDT")
+
+    peak_eq = health.get("peak_equity_usd")
+    dd_lim = health.get("max_global_drawdown_quote")
+    if peak_eq and acct.get("total_equity_usd") is not None:
+        dd = max(0.0, float(peak_eq) - float(acct["total_equity_usd"]))
+        pct = dd / float(peak_eq) * 100.0 if float(peak_eq) > 0 else 0.0
+        lim_s = f" / 上限 {float(dd_lim):.0f} USDT" if dd_lim else ""
+        lines.append(f"峰值权益: {float(peak_eq):,.2f} | 当前回撤: -{dd:.2f} USDT (-{pct:.2f}%){lim_s}")
+
+    if ledger is not None:
+        now_bjt = datetime.now(_BEIJING_TZ)
+        midnight_bjt = now_bjt.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_days = max(0.001, (now_bjt - midnight_bjt).total_seconds() / 86400.0)
+        for label, d in (("今日(北京时间)", today_days), ("近 7 天", 7.0), ("累计", None)):
+            st = _window_stats(ledger, days=d)
+            net_cost = st["funding"] - st["fees"]
+            lines.append(
+                f"\n• {label}: {st['trades']} 笔 | 成交额 ${st['volume']:,.1f}\n"
+                f"  手续费 -{st['fees']:.2f} | 资金费 {st['funding']:+.2f} | 净费率 {net_cost:+.2f} USDT"
+            )
+    else:
+        lines.append("\n（未挂载账本数据库，无法查询历史成交与资金费）")
+
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    lines.append(f"\ntime: {ts}")
+    return "\n".join(lines)
+
+
+def format_logs_message(
+    *,
+    bot_name: str,
+    arg: str = "",
+    log_path: Optional[Path] = None,
+    redact_fn: Optional[Callable[[str], str]] = None,
+) -> str:
+    """Return recent WARNING/ERROR/CRITICAL lines (or all levels when ``all`` is given)."""
+    path = log_path or bot_state.structured_log_file()
+    if not path.is_file():
+        return f"📋 [{bot_name}] 暂无日志文件。"
+
+    tokens = arg.strip().lower().split()
+    show_all = "all" in tokens
+    limit = 15
+    for tok in tokens:
+        if tok.isdigit():
+            limit = max(5, min(30, int(tok)))
+
+    raw_lines = bot_state.tail_lines(path, 500)
+    if show_all:
+        selected = raw_lines[-limit:]
+        title = f"📋 [{bot_name}] 最近 {len(selected)} 条日志"
+    else:
+        matched = [
+            ln for ln in raw_lines
+            if " - WARNING - " in ln or " - ERROR - " in ln or " - CRITICAL - " in ln
+        ]
+        selected = matched[-limit:]
+        title = f"📋 [{bot_name}] 最近 {len(selected)} 条告警/错误日志"
+
+    if not selected:
+        return f"📋 [{bot_name}] 最近 500 行内无 WARNING/ERROR 日志 ✅"
+
+    cleaned: List[str] = []
+    for ln in selected:
+        text = redact_fn(ln) if redact_fn else ln
+        # Keep timestamp + level + concise message
+        if len(text) > 220:
+            text = text[:217] + "..."
+        cleaned.append(text)
+    return title + "\n" + "\n".join(cleaned)
+
+
 def format_help_message(bot_name: str) -> str:
     return (
         f"🤖 [{bot_name}] 可用命令（只读）:\n"
-        "/pos - 查看当前持仓、名义敞口、浮盈亏与虚拟子账本\n"
-        "/status - 查看权益、运行时间、WS/对账健康状态与组合概览\n"
+        "/pos - 当前净持仓、浮盈亏、Carry 现货与虚拟子账本\n"
+        "/status - 权益、WS/对账健康、SL Guards、OnChain Gate 与组合概览\n"
+        "/pnl - 今日/近 7 天/累计成交、手续费、资金费与回撤\n"
+        "/logs [all] [条数] - 最近 WARNING/ERROR 日志（默认 15 条）\n"
         "/help - 显示此帮助"
     )
 
 
+def parse_command_and_arg(text: str) -> Tuple[Optional[str], str]:
+    """Extract normalized slash command (without ``@botname``) and optional argument string."""
+    if not text:
+        return None, ""
+    parts = text.strip().split(None, 1)
+    first = parts[0]
+    if not first.startswith("/"):
+        return None, ""
+    cmd = first.split("@", 1)[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    return cmd, arg
+
+
 def parse_command(text: str) -> Optional[str]:
     """Extract normalized slash command without ``@botname`` suffix or arguments."""
-    if not text:
-        return None
-    first = text.strip().split(None, 1)[0]
-    if not first.startswith("/"):
-        return None
-    cmd = first.split("@", 1)[0].lower()
+    cmd, _ = parse_command_and_arg(text)
     return cmd
 
 
@@ -276,6 +429,7 @@ class TelegramCommandListener:
         token: str,
         allowed_chat_id: str,
         snapshot_provider: Callable[[], Dict[str, Any]],
+        ledger: Any = None,
         thread_id: Optional[int] = None,
         started_at: Optional[float] = None,
     ):
@@ -284,6 +438,7 @@ class TelegramCommandListener:
         self.allowed_chat_id = str(allowed_chat_id).strip()
         self.thread_id = thread_id
         self.snapshot_provider = snapshot_provider
+        self.ledger = ledger
         self.started_at = started_at
         self._offset: Optional[int] = None
         self._stop_event = asyncio.Event()
@@ -307,7 +462,7 @@ class TelegramCommandListener:
         if self._task is None or self._task.done():
             self._stop_event.clear()
             self._task = asyncio.create_task(self._run_loop(), name="nabot-tg-commands")
-            logger.info("Started Telegram read-only command listener (/pos, /status, /help)")
+            logger.info("Started Telegram read-only command listener (/pos, /status, /pnl, /logs, /help)")
 
     async def stop(self) -> None:
         self._stop_event.set()
@@ -401,7 +556,7 @@ class TelegramCommandListener:
             await self.handle_update(update, session=session, proxy=proxy)
         return True, None
 
-    def build_reply(self, command: str) -> Optional[str]:
+    def build_reply(self, command: str, arg: str = "") -> Optional[str]:
         if command in ("/pos", "/positions"):
             return format_positions_message(self.snapshot_provider(), bot_name=self.bot_name)
         if command == "/status":
@@ -409,6 +564,18 @@ class TelegramCommandListener:
                 self.snapshot_provider(),
                 bot_name=self.bot_name,
                 started_at=self.started_at,
+            )
+        if command == "/pnl":
+            return format_pnl_message(
+                self.snapshot_provider(),
+                bot_name=self.bot_name,
+                ledger=self.ledger,
+            )
+        if command == "/logs":
+            return format_logs_message(
+                bot_name=self.bot_name,
+                arg=arg,
+                redact_fn=self._redact,
             )
         if command in ("/help", "/start"):
             return format_help_message(self.bot_name)
@@ -431,10 +598,10 @@ class TelegramCommandListener:
         if chat_id != self.allowed_chat_id:
             logger.debug("Ignoring Telegram command from unauthorized chat_id=%s", chat_id)
             return False
-        cmd = parse_command(str(msg.get("text") or ""))
+        cmd, arg = parse_command_and_arg(str(msg.get("text") or ""))
         if cmd is None:
             return False
-        reply = self.build_reply(cmd)
+        reply = self.build_reply(cmd, arg=arg)
         if not reply:
             return False
         msg_thread_id = msg.get("message_thread_id") or self.thread_id

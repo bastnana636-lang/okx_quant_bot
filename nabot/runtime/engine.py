@@ -50,6 +50,8 @@ FUNDING_SYNC_INTERVAL_S = 300.0
 CANDLE_HEALTH_INTERVAL_S = 300.0
 TICK_LAG_WARN_S = 2.0
 WS_DISCONNECT_ALERT_S = 60.0
+SL_GUARD_MISMATCH_ALERT_S = 60.0
+EQUITY_SAMPLE_INTERVAL_S = 30.0
 RECONCILE_FAIL_ALERT_STREAK = 3
 DRAWDOWN_STATE_KEY = "drawdown_state"
 COOLDOWN_STATE_KEY = "cooldown_state"
@@ -225,7 +227,12 @@ class TradingEngine:
         self._exit_code: int = 0
         self._drawdown_halted: bool = False
         self._max_global_pnl = Decimal("0")
+        self._max_global_equity_usd: Decimal = Decimal("0")
         self._base_realized_pnl: Dict[str, Decimal] = {}
+        self._equity_history: deque[tuple[float, float]] = deque()
+        self._last_equity_sample_at: float = 0.0
+        self._sl_mismatch_since: Optional[float] = None
+        self._sl_mismatch_alerted: bool = False
         self._last_reconcile = 0.0
         self._last_funding_sync = 0.0
         self._last_candle_health = 0.0
@@ -259,6 +266,8 @@ class TradingEngine:
         try:
             if saved.get("max_global_pnl") is not None:
                 self._max_global_pnl = Decimal(str(saved["max_global_pnl"]))
+            if saved.get("max_global_equity_usd") is not None:
+                self._max_global_equity_usd = Decimal(str(saved["max_global_equity_usd"]))
             self._drawdown_halted = bool(saved.get("global_halted", False))
             ctrl_map = saved.get("controllers") or {}
             for ctrl in self.coordinator.controllers.values():
@@ -292,6 +301,7 @@ class TradingEngine:
             }
         payload = {
             "max_global_pnl": str(self._max_global_pnl),
+            "max_global_equity_usd": str(self._max_global_equity_usd),
             "global_halted": self._drawdown_halted,
             "controllers": ctrl_payload,
         }
@@ -411,6 +421,7 @@ class TradingEngine:
                 allowed_chat_id=self.alerts.telegram_chat_id,
                 thread_id=self.alerts.telegram_thread_id,
                 snapshot_provider=lambda: self.build_snapshot(running=self._running),
+                ledger=self.ledger,
                 started_at=self._started_at,
             )
             self._tg_listener.start()
@@ -546,6 +557,23 @@ class TradingEngine:
                 if candles_max_age_s is None or age > candles_max_age_s:
                     candles_max_age_s = round(age, 1)
 
+        open_pairs = {
+            p.trading_pair
+            for p in self.okx.account_positions.values()
+            if p.amount != 0
+            and (
+                (self.v31_router is not None and self.v31_router.is_managed_pair(p.trading_pair))
+                or p.trading_pair in self.coordinator.controllers
+            )
+        }
+        if self.v31_router is not None:
+            guarded_pairs = set(self.v31_router.disaster_algos.keys())
+        else:
+            guarded_pairs = {
+                pair
+                for pair, pos in self.position_manager.active_positions.items()
+                if getattr(pos, "disaster_stop_algo_id", None)
+            }
         return {
             "loop_lag_ms": round(self._last_tick_ms, 2),
             "max_loop_lag_ms": round(self._max_tick_ms, 2),
@@ -557,6 +585,9 @@ class TradingEngine:
             "order_failures_1h": len(self._order_failure_ts),
             "server_time_offset_s": round(self.okx.auth.time_offset_s, 3),
             "drawdown_halted": self._drawdown_halted,
+            "sl_guards": {"guarded": len(open_pairs & guarded_pairs), "total": len(open_pairs)},
+            "peak_equity_usd": float(self._max_global_equity_usd) if self._max_global_equity_usd > 0 else None,
+            "max_global_drawdown_quote": self.bot_config.max_global_drawdown_quote,
         }
 
     def build_snapshot(self, *, running: bool) -> Dict[str, Any]:
@@ -655,25 +686,122 @@ class TradingEngine:
                         await self.position_manager.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
 
         if max_glob_dd:
-            if global_pnl > self._max_global_pnl:
-                self._max_global_pnl = global_pnl
-                state_dirty = True
-            elif (self._max_global_pnl - global_pnl) > Decimal(str(max_glob_dd)):
-                logger.warning("Global max drawdown reached (%.2f); stopping engine", max_glob_dd)
-                self._drawdown_halted = True
-                self._exit_code = EXIT_DRAWDOWN_HALT
-                state_dirty = True
-                self.alerts.notify(
-                    "CRITICAL",
-                    "Global max drawdown reached; halting engine",
-                    f"peak={self._max_global_pnl} pnl={global_pnl} limit={max_glob_dd}",
-                    dedup_key="global_drawdown",
-                    cooldown_s=60.0,
-                )
-                self.request_stop()
+            cur_equity = self.okx.get_total_equity_usd() if hasattr(self.okx, "get_total_equity_usd") else Decimal("0")
+            if self.v31_router is not None and cur_equity > 0:
+                if cur_equity > self._max_global_equity_usd:
+                    self._max_global_equity_usd = cur_equity
+                    state_dirty = True
+                elif (self._max_global_equity_usd - cur_equity) > Decimal(str(max_glob_dd)):
+                    logger.warning(
+                        "Global max equity drawdown reached (peak=%.2f cur=%.2f limit=%.2f); stopping engine",
+                        float(self._max_global_equity_usd),
+                        float(cur_equity),
+                        max_glob_dd,
+                    )
+                    self._drawdown_halted = True
+                    self._exit_code = EXIT_DRAWDOWN_HALT
+                    state_dirty = True
+                    self.alerts.notify(
+                        "CRITICAL",
+                        "Global max drawdown reached; halting engine",
+                        f"peak_eq={self._max_global_equity_usd:.2f} eq={cur_equity:.2f} limit={max_glob_dd}",
+                        dedup_key="global_drawdown",
+                        cooldown_s=60.0,
+                    )
+                    self.request_stop()
+            else:
+                if global_pnl > self._max_global_pnl:
+                    self._max_global_pnl = global_pnl
+                    state_dirty = True
+                elif (self._max_global_pnl - global_pnl) > Decimal(str(max_glob_dd)):
+                    logger.warning("Global max drawdown reached (%.2f); stopping engine", max_glob_dd)
+                    self._drawdown_halted = True
+                    self._exit_code = EXIT_DRAWDOWN_HALT
+                    state_dirty = True
+                    self.alerts.notify(
+                        "CRITICAL",
+                        "Global max drawdown reached; halting engine",
+                        f"peak={self._max_global_pnl} pnl={global_pnl} limit={max_glob_dd}",
+                        dedup_key="global_drawdown",
+                        cooldown_s=60.0,
+                    )
+                    self.request_stop()
 
         if state_dirty:
             self._save_drawdown_state(session_realized=session_realized)
+
+    def _check_equity_drop_alert(self, now: float) -> None:
+        thresh_pct = float(getattr(self.alerts, "equity_drop_1h_pct", 0.0) or 0.0)
+        if thresh_pct <= 0.0:
+            return
+        if now - self._last_equity_sample_at < EQUITY_SAMPLE_INTERVAL_S:
+            return
+        self._last_equity_sample_at = now
+        try:
+            eq = float(self.okx.get_total_equity_usd())
+        except Exception:
+            return
+        if eq <= 0.0:
+            return
+        self._equity_history.append((now, eq))
+        cutoff = now - 3600.0
+        while self._equity_history and self._equity_history[0][0] < cutoff:
+            self._equity_history.popleft()
+        peak_eq = max(v for _, v in self._equity_history)
+        if peak_eq <= 0.0:
+            return
+        drop_pct = (peak_eq - eq) / peak_eq * 100.0
+        if drop_pct >= thresh_pct:
+            self.alerts.notify(
+                "ERROR",
+                f"1h equity drawdown {drop_pct:.2f}% (≥ {thresh_pct:.1f}%)",
+                f"peak_1h={peak_eq:.2f} USDT current={eq:.2f} USDT delta={eq - peak_eq:+.2f} USDT",
+                dedup_key="equity_drop_1h",
+                cooldown_s=1800.0,
+            )
+
+    def _check_sl_guard_mismatch_alert(self, now: float) -> None:
+        open_pairs = {
+            p.trading_pair
+            for p in self.okx.account_positions.values()
+            if p.amount != 0
+            and (
+                (self.v31_router is not None and self.v31_router.is_managed_pair(p.trading_pair))
+                or p.trading_pair in self.coordinator.controllers
+            )
+        }
+        if self.v31_router is not None:
+            guarded_pairs = set(self.v31_router.disaster_algos.keys())
+        else:
+            guarded_pairs = {
+                pair
+                for pair, pos in self.position_manager.active_positions.items()
+                if getattr(pos, "disaster_stop_algo_id", None)
+            }
+        missing = sorted(open_pairs - guarded_pairs)
+        if not missing:
+            if self._sl_mismatch_alerted:
+                self._sl_mismatch_alerted = False
+                self.alerts.notify(
+                    "RESOLVED",
+                    f"SL Guards restored ({len(open_pairs)}/{len(open_pairs)})",
+                    "All managed swap positions now have exchange disaster stops.",
+                    dedup_key="sl_guard_ok",
+                    cooldown_s=60.0,
+                )
+            self._sl_mismatch_since = None
+            return
+        if self._sl_mismatch_since is None:
+            self._sl_mismatch_since = now
+        elif (now - self._sl_mismatch_since) >= SL_GUARD_MISMATCH_ALERT_S:
+            self._sl_mismatch_alerted = True
+            self.alerts.notify(
+                "WARNING",
+                f"SL Guard mismatch ({len(open_pairs & guarded_pairs)}/{len(open_pairs)})",
+                f"Unprotected pairs: {', '.join(missing[:10])}",
+                dedup_key="sl_guard_mismatch",
+                cooldown_s=600.0,
+            )
 
     def _check_ws_health_alerts(self, now: float) -> None:
         streams = {
@@ -873,6 +1001,8 @@ class TradingEngine:
                     await self._check_drawdown_limits()
                     await self._maybe_reconcile(now)
                     self._check_ws_health_alerts(now)
+                    self._check_equity_drop_alert(now)
+                    self._check_sl_guard_mismatch_alert(now)
                 except asyncio.CancelledError:
                     raise
                 except Exception:

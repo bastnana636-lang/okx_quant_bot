@@ -1,4 +1,6 @@
 script_file_name: v2_with_controllers.py
+max_global_drawdown_quote: 90
+max_controller_drawdown_quote: 45
 controllers_config:
   - conf_okx_pmm_btc.yml
   - conf_okx_pmm_eth.yml
@@ -92,4 +94,3 @@ portfolio_v31:
     - SAND-USDT
     - TRX-USDT
     - UNI-USDT
-    - VET-USDT
