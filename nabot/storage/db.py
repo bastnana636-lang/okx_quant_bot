@@ -350,6 +350,24 @@ class LedgerDB:
                 q = q.filter(TradeFillRow.timestamp >= cutoff_ms)
             return list(q.order_by(TradeFillRow.timestamp.asc()).all())
 
+    def get_funding_payments(
+        self,
+        *,
+        config_file_path: Optional[str] = None,
+        trading_pair: Optional[str] = None,
+        days: Optional[float] = None,
+    ) -> List[FundingPaymentRow]:
+        with self.session() as sess:
+            q = sess.query(FundingPaymentRow)
+            if config_file_path:
+                q = q.filter(FundingPaymentRow.config_file_path == config_file_path)
+            if trading_pair:
+                q = q.filter(FundingPaymentRow.symbol == trading_pair)
+            if days is not None and days > 0:
+                cutoff_ms = int((time.time() - days * 86400.0) * 1000)
+                q = q.filter(FundingPaymentRow.timestamp >= cutoff_ms)
+            return list(q.order_by(FundingPaymentRow.timestamp.asc()).all())
+
     def save_active_position(self, trading_pair: str, position_id: str, state: Dict[str, Any]) -> None:
         now_ms = int(time.time() * 1000)
         payload = json.dumps(state, default=str)

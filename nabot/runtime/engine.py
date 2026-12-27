@@ -32,9 +32,11 @@ from nabot.market.wide_feed import Wide1HDataFeed
 from nabot.okx import constants as C
 from nabot.okx.client import OKXPerpClient
 from nabot.runtime import state as bot_state
-from nabot.runtime.alerts import AlertDispatcher
+from nabot.runtime.alerts import AlertDispatcher, load_compose_env_defaults
+from nabot.runtime.daily_report import DailyReportScheduler
 from nabot.runtime.logging_setup import init_logging
 from nabot.runtime.systemd import notify_ready, notify_stopping, notify_watchdog, watchdog_interval_s
+from nabot.runtime.tg_bot import TelegramCommandListener
 from nabot.storage.db import LedgerDB
 from nabot.strategy.coordinator import StrategyCoordinator, required_candles_configs
 from nabot.types import CloseType, OrderState, PositionMode, TrackedOrder, TradeFillEvent
@@ -48,6 +50,7 @@ FUNDING_SYNC_INTERVAL_S = 300.0
 CANDLE_HEALTH_INTERVAL_S = 300.0
 TICK_LAG_WARN_S = 2.0
 WS_DISCONNECT_ALERT_S = 60.0
+RECONCILE_FAIL_ALERT_STREAK = 3
 DRAWDOWN_STATE_KEY = "drawdown_state"
 COOLDOWN_STATE_KEY = "cooldown_state"
 EXIT_DRAWDOWN_HALT = 10
@@ -208,6 +211,7 @@ class TradingEngine:
         def _on_pos_closed(pos) -> None:
             self.coordinator.notify_position_closed(pos)
             self._save_cooldown_state()
+            self._notify_position_closed(pos, virtual=False)
 
         self.position_manager._on_position_closed = _on_pos_closed
         self._v31_preload_task: Optional[asyncio.Task[None]] = None
@@ -235,6 +239,13 @@ class TradingEngine:
         self._last_tick_ms: float = 0.0
         self._max_tick_ms: float = 0.0
         self._ws_disconnected_since: Dict[str, Optional[float]] = {}
+        self._ws_alerted_down: set[str] = set()
+        self._reconcile_fail_streak: int = 0
+        self._reconcile_alerted: bool = False
+        self._crash_error: Optional[str] = None
+        self._started_at: float = 0.0
+        self._tg_listener: Optional[TelegramCommandListener] = None
+        self._daily_report: Optional[DailyReportScheduler] = None
 
     def _prune_order_failures(self, now: float) -> None:
         cutoff = now - 3600.0
@@ -303,6 +314,34 @@ class TradingEngine:
     def _on_virtual_closed(self, vp: Any) -> None:
         self.coordinator.notify_position_closed(vp)
         self._save_cooldown_state()
+        self._notify_position_closed(vp, virtual=True)
+
+    def _notify_position_closed(self, pos: Any, *, virtual: bool = False) -> None:
+        if not getattr(self.alerts, "trade_events_enabled", True):
+            return
+        try:
+            spec = getattr(pos, "spec", None)
+            pair = getattr(pos, "trading_pair", None) or getattr(spec, "trading_pair", "UNKNOWN")
+            side = getattr(spec, "side", None)
+            side_str = side.name if hasattr(side, "name") else str(side or "")
+            close_type = getattr(pos, "close_type", None)
+            close_str = close_type.name if hasattr(close_type, "name") else str(close_type or "CLOSED")
+            pnl_raw = pos.realized_pnl_quote() if callable(getattr(pos, "realized_pnl_quote", None)) else getattr(pos, "realized_quote", 0)
+            pnl = float(pnl_raw)
+            fees = float(getattr(pos, "total_fees_quote", 0) or 0)
+            book = getattr(pos, "book_key", None) or getattr(spec, "mode", "")
+            prefix = "Virtual position closed" if virtual else "Position closed"
+            is_stop = close_str in ("STOP_LOSS", "DISASTER_STOP", "EARLY_STOP")
+            level = "WARNING" if is_stop else "INFO"
+            lines = [
+                f"pair={pair} side={side_str} reason={close_str}",
+                f"realized_pnl={pnl:+.2f} USDT" + (f" fees={fees:.2f} USDT" if fees else ""),
+            ]
+            if book:
+                lines.append(f"book={book}")
+            self.alerts.notify(level, f"{prefix}: {pair}", "\n".join(lines))
+        except Exception:
+            logger.debug("Failed to emit position-closed alert", exc_info=True)
 
     def _save_cooldown_state(self) -> None:
         try:
@@ -360,10 +399,29 @@ class TradingEngine:
         else:
             recovered = len(self.v31_router.virtual_pm.books)
         self._running = True
-        self._last_reconcile = time.time()
+        self._started_at = time.time()
+        self._last_reconcile = self._started_at
         self._last_reconcile_at = self._last_reconcile
-        self._last_funding_sync = time.time()
-        self._last_candle_health = time.time()
+        self._last_funding_sync = self._started_at
+        self._last_candle_health = self._started_at
+        if self.alerts.telegram_enabled and TelegramCommandListener.commands_enabled_from_env():
+            self._tg_listener = TelegramCommandListener(
+                bot_name=self.name,
+                token=self.alerts.telegram_token,
+                allowed_chat_id=self.alerts.telegram_chat_id,
+                thread_id=self.alerts.telegram_thread_id,
+                snapshot_provider=lambda: self.build_snapshot(running=self._running),
+                started_at=self._started_at,
+            )
+            self._tg_listener.start()
+        if self.alerts.enabled:
+            self._daily_report = DailyReportScheduler(
+                bot_name=self.name,
+                alerts=self.alerts,
+                snapshot_provider=lambda: self.build_snapshot(running=self._running),
+                ledger=self.ledger,
+            )
+            self._daily_report.start()
         self.alerts.notify(
             "INFO",
             "Nabot engine started",
@@ -396,6 +454,18 @@ class TradingEngine:
         self._reconcile_task = None
         self._funding_task = None
         self._candle_health_task = None
+        if self._tg_listener is not None:
+            try:
+                await self._tg_listener.stop()
+            except Exception:
+                logger.exception("Error stopping TelegramCommandListener")
+            self._tg_listener = None
+        if self._daily_report is not None:
+            try:
+                await self._daily_report.stop()
+            except Exception:
+                logger.exception("Error stopping DailyReportScheduler")
+            self._daily_report = None
         self._save_cooldown_state()
         try:
             structured = self.coordinator.get_structured_status()["controllers"]
@@ -421,13 +491,22 @@ class TradingEngine:
         except Exception:
             logger.exception("Error stopping OKXPerpClient")
         try:
-            self.alerts.notify(
-                "WARNING" if self._exit_code != 0 else "INFO",
-                f"Nabot engine stopped (code={self._exit_code})",
-                f"name={self.name} drawdown_halted={self._drawdown_halted}",
-                dedup_key="engine_stop",
-                cooldown_s=5.0,
-            )
+            if self._crash_error:
+                self.alerts.notify(
+                    "CRITICAL",
+                    "Nabot engine crashed",
+                    f"name={self.name} error={self._crash_error[:400]}",
+                    dedup_key="engine_crash",
+                    cooldown_s=5.0,
+                )
+            else:
+                self.alerts.notify(
+                    "WARNING" if self._exit_code != 0 else "INFO",
+                    f"Nabot engine stopped (code={self._exit_code})",
+                    f"name={self.name} drawdown_halted={self._drawdown_halted}",
+                    dedup_key="engine_stop",
+                    cooldown_s=5.0,
+                )
             await self.alerts.flush(timeout=3.0)
         except Exception:
             pass
@@ -606,12 +685,24 @@ class TradingEngine:
             if ws is None:
                 continue
             if ws.is_connected:
+                since = self._ws_disconnected_since.get(name)
                 self._ws_disconnected_since[name] = None
+                if name in self._ws_alerted_down:
+                    self._ws_alerted_down.discard(name)
+                    dur = f" after {int(now - since)}s" if since is not None else ""
+                    self.alerts.notify(
+                        "RESOLVED",
+                        f"WebSocket '{name}' reconnected{dur}",
+                        f"url={ws.url} reconnects={max(0, ws.connected_count - 1)}",
+                        dedup_key=f"ws_up_{name}",
+                        cooldown_s=60.0,
+                    )
             else:
                 since = self._ws_disconnected_since.get(name)
                 if since is None:
                     self._ws_disconnected_since[name] = now
                 elif now - since >= WS_DISCONNECT_ALERT_S:
+                    self._ws_alerted_down.add(name)
                     self.alerts.notify(
                         "ERROR",
                         f"WebSocket '{name}' disconnected for {int(now - since)}s",
@@ -630,6 +721,16 @@ class TradingEngine:
             self._last_reconcile_ok = True
             self._last_reconcile_at = time.time()
             self._last_reconcile_error = None
+            if self._reconcile_alerted:
+                self._reconcile_alerted = False
+                self.alerts.notify(
+                    "RESOLVED",
+                    "REST reconcile recovered",
+                    f"After {self._reconcile_fail_streak} consecutive failure(s)",
+                    dedup_key="reconcile_ok",
+                    cooldown_s=60.0,
+                )
+            self._reconcile_fail_streak = 0
             # Alert on unmanaged exchange positions on configured pairs; log external manual pairs once at INFO
             for ex_pos in self.okx.account_positions.values():
                 is_v31_pair = self.v31_router is not None and self.v31_router.is_managed_pair(ex_pos.trading_pair)
@@ -656,7 +757,17 @@ class TradingEngine:
         except Exception as exc:
             self._last_reconcile_ok = False
             self._last_reconcile_error = str(exc)
+            self._reconcile_fail_streak += 1
             logger.warning("Periodic REST reconcile warning: %s", exc)
+            if self._reconcile_fail_streak >= RECONCILE_FAIL_ALERT_STREAK:
+                self._reconcile_alerted = True
+                self.alerts.notify(
+                    "ERROR",
+                    f"REST reconcile failing ({self._reconcile_fail_streak}x in a row)",
+                    f"error={str(exc)[:300]}",
+                    dedup_key="reconcile_fail",
+                    cooldown_s=600.0,
+                )
 
     async def _run_funding_sync_job(self) -> None:
         try:
@@ -791,6 +902,10 @@ class TradingEngine:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_s)
                 except asyncio.TimeoutError:
                     pass
+        except Exception as exc:
+            self._exit_code = 1
+            self._crash_error = f"{type(exc).__name__}: {exc}"
+            raise
         finally:
             notify_stopping()
             await self.stop()
@@ -823,6 +938,7 @@ def main() -> None:
         sys.exit(4)
 
     init_logging(bot_name=args.name, level=args.log_level, silence_console=not args.foreground)
+    load_compose_env_defaults()
     try:
         bot_cfg = load_bot_config(args.config)
         engine = TradingEngine(bot_cfg, password=password, demo=bool(args.demo or os.environ.get("OKX_DEMO") == "1"))

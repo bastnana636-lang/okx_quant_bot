@@ -233,9 +233,36 @@ python3 scripts/ensure_setup.py --replace-keys
 ### 方式三：Linux 服务器 `systemd` 部署
 
 仓库 `deploy/` 目录提供生产级 Linux 守护与巡检模板：
-- **`deploy/nabot.service`**：`systemd` 单元模板，支持通过 `LoadCredential` 从 `/etc/nabot/password` 安全注入密钥库密码、从 `/etc/nabot/env` 加载告警 Webhook 等环境变量；
+- **`deploy/nabot.service`**：`systemd` 单元模板，支持通过 `LoadCredential` 从 `/etc/nabot/password` 安全注入密钥库密码、从 `/etc/nabot/env` 加载告警 Webhook / Telegram 等环境变量；
 - **`deploy/heartbeat.sh`**：配合 cron/timer 巡检进程存活与 `status.json` 新鲜度；
 - **`deploy/backup-sqlite.sh`**：在线热备运行时 SQLite 账本。
+
+### Telegram 机器人报警配置
+
+支持通过 Telegram Bot API 实时推送启停、崩溃、WebSocket 断连/恢复、REST 对账连续失败/恢复、下单失败、回撤熔断、未托管持仓、Carry 自动降级以及平仓盈亏通知（自动走 `OKX_HTTP_PROXY` 代理，日志与错误信息自动脱敏 Token）；同时也内置只读命令监听（仅响应 `NABOT_TELEGRAM_CHAT_ID` 白名单会话）：
+- `/pos`：查看当前净持仓、名义敞口、浮盈亏、Carry 现货与虚拟子账本
+- `/status`：查看总权益、可用 USDT、运行时间、WS/对账健康状态与组合概览
+- `/help`：显示命令列表
+
+```bash
+# 交互式配置（支持留空 Chat ID 自动通过 getUpdates 检测，并自动发送测试消息）
+nabot setup --telegram
+
+# 手动测试推送与排查（未配置或发送失败返回非 0）
+nabot alert-test
+nabot alert-test -m "自定义测试消息"
+nabot alert-test --daily-report
+```
+
+也可以直接将环境变量写入本机 `.compose.env` 或服务器 `/etc/nabot/env`：
+- `NABOT_TELEGRAM_BOT_TOKEN`：@BotFather 颁发的 Bot Token
+- `NABOT_TELEGRAM_CHAT_ID`：接收报警与允许查询的个人 / 群组 Chat ID
+- `NABOT_TELEGRAM_THREAD_ID`：（可选）群组 Topic Thread ID
+- `NABOT_TELEGRAM_COMMANDS`：（可选，默认 `1`）设为 `0` 可关闭 `/pos`、`/status` 命令监听
+- `NABOT_DAILY_REPORT_TIME`：（可选，默认 `23:00`）每日持仓日报推送时间（`HH:MM`），设为 `0` / `off` 可关闭
+- `NABOT_DAILY_REPORT_TZ`：（可选，默认 `Asia/Shanghai`，即北京时间 UTC+8）日报时区
+- `NABOT_ALERT_MIN_LEVEL`：（可选，默认 `INFO`）最低推送级别（`INFO` / `WARNING` / `ERROR` / `CRITICAL`）
+- `NABOT_ALERT_TRADE_EVENTS`：（可选，默认 `1`）设为 `0` 可关闭平仓盈亏推送，仅保留运维告警
 
 ---
 
@@ -257,6 +284,7 @@ python3 scripts/ensure_setup.py --replace-keys
 | — | `nabot balance` / `nabot history` | 查询 OKX 账户实时余额与本地账本历史成交 |
 | — | `nabot smoke-v31` | 对 V3.1/V4 宽标的池与叠加层执行联调冒烟检查 |
 | — | `nabot reset-drawdown` | 手动重置净值回撤降仓状态 |
+| — | `nabot setup --telegram` / `nabot alert-test` | 交互式配置并测试 Telegram 机器人报警推送 |
 | — | `python3 native/launcher.py replace-keys` | 重新输入并加密覆盖本机 OKX API 凭据 |
 
 ---

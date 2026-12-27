@@ -31,7 +31,7 @@ from nabot.config.settings import load_bot_config
 from nabot.okx import constants as C
 from nabot.okx.client import OKXPerpClient
 from nabot.runtime import state as bot
-from nabot.runtime.alerts import AlertDispatcher
+from nabot.runtime.alerts import AlertDispatcher, load_compose_env_defaults
 from nabot.runtime.engine import DRAWDOWN_STATE_KEY, TradingEngine, read_password_from_credential_dir
 from nabot.runtime.logging_setup import init_logging, rotate_child_log_if_needed
 from nabot.storage.db import LedgerDB
@@ -341,6 +341,7 @@ def run_foreground(
     bot.write_pid(os.getpid())
 
     init_logging(bot_name=bot_cfg.name, level=log_level, silence_console=False)
+    load_compose_env_defaults()
     try:
         engine = TradingEngine(bot_cfg, password=password, demo=bool(demo or os.environ.get("OKX_DEMO") == "1"))
         rc = asyncio.run(engine.run_forever())
@@ -704,8 +705,18 @@ def doctor(
     else:
         checks.append(["Keystore unlock", "WARN", "password not loaded in env/credentials"])
 
+    load_compose_env_defaults()
     alerter = AlertDispatcher(bot_name=cfg.name if cfg else "nabot")
-    checks.append(["Alerts", "OK" if alerter.enabled else "INFO", "configured" if alerter.enabled else "no webhook/telegram set"])
+    if alerter.enabled:
+        alert_status = "WARN" if alerter.telegram_partial else "OK"
+        alert_detail = alerter.describe_channels()
+    elif alerter.telegram_partial:
+        alert_status = "WARN"
+        alert_detail = alerter.describe_channels()
+    else:
+        alert_status = "INFO"
+        alert_detail = "no webhook/telegram set (run `nabot setup --telegram`)"
+    checks.append(["Alerts", alert_status, alert_detail])
 
     # Writability check (catches Docker root:root ownership trap when switching to systemd user)
     write_targets = [
@@ -776,13 +787,73 @@ def reset_drawdown(
     typer.echo(f"Cleared persisted drawdown state in {db_file}.")
 
 
+@app.command("alert-test")
+def alert_test(
+    message: str = typer.Option("This is a test alert from nabot.", "--message", "-m", help="Custom test message body."),
+    config: str = typer.Option("conf_okx_multi.yml", "--config", help="Bot config name for message header."),
+    daily_report: bool = typer.Option(False, "--daily-report", help="Send a preview of the daily position report using current status.json."),
+) -> None:
+    """Send a test notification to configured Telegram / webhook alert channels."""
+    from nabot.okx.ws import resolve_http_proxy
+
+    load_compose_env_defaults()
+    try:
+        bot_name = load_bot_config(config).name
+    except Exception:
+        bot_name = "nabot"
+    alerter = AlertDispatcher(bot_name=bot_name)
+    if not alerter.enabled:
+        detail = alerter.describe_channels()
+        typer.echo(
+            f"Alerts are not configured ({detail}). Run `nabot setup --telegram` or set NABOT_TELEGRAM_BOT_TOKEN & NABOT_TELEGRAM_CHAT_ID.",
+            err=True,
+        )
+        raise typer.Exit(ExitCode.ERROR)
+
+    proxy = resolve_http_proxy()
+    typer.echo(f"Channels: {alerter.describe_channels()} | proxy: {proxy or 'direct'}")
+    if daily_report:
+        from datetime import datetime
+        from nabot.runtime.daily_report import collect_24h_stats, format_daily_report, resolve_report_tz
+
+        snap = bot.read_status() or {"running": False}
+        db_file = bot.resolve_db_path()
+        ledger = LedgerDB(db_path=db_file) if (db_file and Path(db_file).is_file()) else None
+        try:
+            stats = collect_24h_stats(ledger)
+        finally:
+            if ledger is not None:
+                ledger.close()
+        now_local = datetime.now(resolve_report_tz())
+        title = f"📅 每日持仓日报预览 ({now_local.strftime('%Y-%m-%d')})"
+        body = format_daily_report(snap, bot_name=bot_name, report_dt=now_local, stats_24h=stats)
+        results = asyncio.run(alerter.send_detailed("INFO", title, body))
+    else:
+        results = asyncio.run(alerter.send_detailed("INFO", "Alert test", message))
+    if not results:
+        typer.echo("No alert channels delivered.", err=True)
+        raise typer.Exit(ExitCode.ERROR)
+    failed = False
+    for channel, (ok, detail) in results.items():
+        status_label = "OK" if ok else "FAIL"
+        typer.echo(f"  [{status_label}] {channel}: {detail}")
+        if not ok:
+            failed = True
+    if failed:
+        raise typer.Exit(ExitCode.ERROR)
+
+
 @app.command("setup")
 def setup_cmd(
     replace_keys: bool = typer.Option(False, "--replace-keys", help="Re-enter OKX API credentials."),
+    telegram: bool = typer.Option(False, "--telegram", help="Configure Telegram bot alerting and send a test message."),
 ) -> None:
-    """Interactive one-time setup for keystore password, OKX API keys, and proxy."""
-    from scripts.ensure_setup import ensure
+    """Interactive one-time setup for keystore password, OKX API keys, proxy, and Telegram alerts."""
+    from scripts.ensure_setup import ensure, setup_telegram
 
+    if telegram:
+        setup_telegram()
+        return
     ensure(replace_keys=replace_keys)
 
 

@@ -83,7 +83,19 @@ def parse_env(text: str) -> dict[str, str]:
 
 
 def render_env(env: dict[str, str]) -> str:
-    order = ["HBOT_PASSWORD", "OKX_HTTP_PROXY"]
+    order = [
+        "HBOT_PASSWORD",
+        "OKX_HTTP_PROXY",
+        "NABOT_TELEGRAM_BOT_TOKEN",
+        "NABOT_TELEGRAM_CHAT_ID",
+        "NABOT_TELEGRAM_THREAD_ID",
+        "NABOT_TELEGRAM_COMMANDS",
+        "NABOT_DAILY_REPORT_TIME",
+        "NABOT_DAILY_REPORT_TZ",
+        "NABOT_ALERT_WEBHOOK_URL",
+        "NABOT_ALERT_MIN_LEVEL",
+        "NABOT_ALERT_TRADE_EVENTS",
+    ]
     lines = []
     seen = set()
     for key in order + [key for key in env if key not in order]:
@@ -251,13 +263,107 @@ def ensure(replace_keys: bool = False) -> dict[str, str]:
     return load_compose_env()
 
 
+def setup_telegram() -> dict[str, str]:
+    """Interactively configure Telegram Bot alerting in .compose.env and verify delivery."""
+    import asyncio
+
+    if not sys.stdin.isatty():
+        raise SystemExit("配置 Telegram 报警需要在交互式终端中运行")
+
+    env = load_compose_env()
+    if env.get("OKX_HTTP_PROXY"):
+        os.environ.setdefault("OKX_HTTP_PROXY", normalize_proxy(env["OKX_HTTP_PROXY"]))
+
+    print("=== Telegram 报警机器人配置 ===")
+    print("1. 在 Telegram 找 @BotFather 发送 /newbot 创建机器人，复制 Bot Token。")
+    print("2. 给你的新机器人发送任意一条消息（或将其拉入报警群并发消息）。")
+    existing_token = env.get("NABOT_TELEGRAM_BOT_TOKEN", "")
+    token_hint = "（留空保留现有 Token）" if existing_token else ""
+    token_in = getpass.getpass(f"Telegram Bot Token{token_hint}: ").strip()
+    token = token_in or existing_token
+    if not token:
+        raise SystemExit("Bot Token 不能为空")
+    if any(char in token for char in "\n\r\x00"):
+        raise SystemExit("Bot Token 不能包含换行")
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from nabot.runtime.alerts import AlertDispatcher, detect_telegram_chat_ids
+
+    existing_chat_id = env.get("NABOT_TELEGRAM_CHAT_ID", "")
+    chat_hint = f"（留空使用 {existing_chat_id}）" if existing_chat_id else "（留空自动从最近消息检测）"
+    chat_in = input(f"Telegram Chat ID{chat_hint}: ").strip()
+    chat_id = chat_in or existing_chat_id
+    thread_id = env.get("NABOT_TELEGRAM_THREAD_ID", "")
+
+    if not chat_id:
+        print("正在通过 Telegram getUpdates 自动检测最近的 Chat ID...")
+        chats, err = asyncio.run(detect_telegram_chat_ids(token))
+        if err:
+            raise SystemExit(f"自动检测 Chat ID 失败: {err}\n请先给机器人发消息，或手动填写 NABOT_TELEGRAM_CHAT_ID。")
+        if not chats:
+            raise SystemExit("未检测到最近消息。请先在 Telegram 给机器人发一条消息后重试，或手动填写 Chat ID。")
+        if len(chats) == 1:
+            picked = chats[0]
+            chat_id = picked["chat_id"]
+            if picked.get("thread_id") and not thread_id:
+                thread_id = picked["thread_id"]
+            print(f"已检测到: {picked['title']} ({picked['type']}, chat_id={chat_id})")
+        else:
+            print("检测到多个会话：")
+            for idx, item in enumerate(chats, start=1):
+                print(f"  [{idx}] {item['title']} ({item['type']}, chat_id={item['chat_id']})")
+            choice = input("请输入序号选择 [1]: ").strip() or "1"
+            try:
+                picked = chats[int(choice) - 1]
+            except (ValueError, IndexError):
+                raise SystemExit("无效序号")
+            chat_id = picked["chat_id"]
+            if picked.get("thread_id") and not thread_id:
+                thread_id = picked["thread_id"]
+
+    thread_in = input(f"Forum Topic Thread ID（可选，当前={thread_id or '无'}，直接回车跳过）: ").strip()
+    if thread_in:
+        thread_id = thread_in
+
+    env["NABOT_TELEGRAM_BOT_TOKEN"] = token
+    env["NABOT_TELEGRAM_CHAT_ID"] = chat_id
+    if thread_id:
+        env["NABOT_TELEGRAM_THREAD_ID"] = thread_id
+    else:
+        env.pop("NABOT_TELEGRAM_THREAD_ID", None)
+    save_compose_env(env)
+    print(f"已保存到 {COMPOSE_ENV}（权限 600）。")
+
+    alerter = AlertDispatcher(
+        bot_name="nabot",
+        telegram_token=token,
+        telegram_chat_id=chat_id,
+        telegram_thread_id=thread_id or None,
+    )
+    print("正在发送测试报警...")
+    results = asyncio.run(alerter.send_detailed("INFO", "Telegram alert test", "nabot Telegram 报警配置成功！"))
+    ok, detail = results.get("telegram", (False, "unknown"))
+    if ok:
+        print(f"测试消息发送成功 ({detail})！")
+    else:
+        print(f"测试消息发送失败: {detail}")
+        print("请检查 Token / Chat ID / 网络或 OKX_HTTP_PROXY 设置。")
+    return env
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shell-exports", action="store_true",
                         help="Print shell export statements for .compose.env and exit.")
     parser.add_argument("--replace-keys", action="store_true",
                         help="Prompt again and replace the saved OKX API keys.")
+    parser.add_argument("--setup-telegram", action="store_true",
+                        help="Interactively configure Telegram bot alerts in .compose.env.")
     args = parser.parse_args()
+    if args.setup_telegram:
+        setup_telegram()
+        return
     if args.shell_exports:
         env = load_compose_env()
         if needs_setup(setup_status(env, PASSWORD_FILE.is_file(), CONNECTOR_FILE.is_file())):
