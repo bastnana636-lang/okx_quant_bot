@@ -758,3 +758,296 @@ class EwmaVolTargetController:
             self._cached_vol_scale = float(state["cached_vol_scale"])
         if state.get("last_vol_scale_bucket") is not None:
             self._last_vol_scale_bucket = int(state["last_vol_scale_bucket"])
+
+
+V10_STRUCT_SLOW_FACTORS: Dict[str, float] = {
+    "mom_240": 1.0,
+    "bab": 0.8,
+    "neg_skew_168": 0.6,
+    "low_downvol_336": 0.8,
+    "fund_168": 0.8,
+    "adr_act": 0.8,
+}
+
+V10_PERP_CARRY_FACTORS: Dict[str, float] = {
+    "fund_72": 0.45,
+    "fund_24": 0.25,
+    "basis_24": 0.30,
+}
+
+V10_CROWD_CONTRA_FACTORS: Dict[str, float] = {
+    "crowd_glob_168": 0.5,
+    "crowd_top_72": 0.5,
+}
+
+SUPPORTED_CONTINUOUS_XSEC_FACTORS = frozenset({
+    "mom_240",
+    "bab",
+    "neg_skew_168",
+    "low_downvol_336",
+    "fund_168",
+    "fund_72",
+    "fund_24",
+    "basis_24",
+    "adr_act",
+    "crowd_glob_168",
+    "crowd_top_72",
+})
+
+
+class ContinuousXsecEngine:
+    """Strictly causal continuous soft-rank dual-neutral staggered XSEC engine.
+
+    Matches the exact math of ``_continuous_xsec_tranches`` used in V8/V10 research:
+      - 14d BTC beta clipped to [0.0, 2.5], residual ``eps = r - beta * r_btc``
+      - Top/bottom ``k = min(top_n, len(order)//2)`` eligible coins per tranche
+      - Soft weights ``max(|z|, 0.15) / vol_14d`` normalized to ``0.5 * gross_lev`` per side
+      - Exact dollar-neutral & BTC-beta-neutral projection (``_apply_dual_projection``)
+      - Per-tranche deadband hysteresis (``same_sign & |raw - cur| < deadband * max(|cur|, 1e-6)``)
+      - Equal average across all staggered tranches
+    """
+
+    def __init__(
+        self,
+        *,
+        factor_weights: Dict[str, float],
+        max_univ: int = 28,
+        top_n: int = 8,
+        deadband: float = 0.25,
+        rebal_hours: int = 24,
+        phases: Sequence[int] = (0, 6, 12, 18),
+        gross_lev: float = 1.0,
+    ) -> None:
+        cleaned = {str(k): float(v) for k, v in factor_weights.items() if float(v) > 0.0}
+        if not cleaned:
+            raise ValueError("factor_weights must contain at least one positive weight")
+        unknown = sorted(set(cleaned.keys()) - SUPPORTED_CONTINUOUS_XSEC_FACTORS)
+        if unknown:
+            raise ValueError(f"Unsupported ContinuousXsecEngine factor(s): {unknown}")
+        self.factor_weights: Dict[str, float] = cleaned
+        self.max_univ = int(max_univ)
+        self.top_n = max(1, int(top_n))
+        self.deadband = float(deadband)
+        self.rebal_hours = max(1, int(rebal_hours))
+        self.phases: Tuple[int, ...] = tuple(int(p) for p in phases)
+        self.gross_lev = float(gross_lev)
+
+        # Per-tranche live state
+        self._last_w: Dict[int, Dict[str, float]] = {p: {} for p in self.phases}
+        self._last_hour_processed: Dict[int, Optional[int]] = {p: None for p in self.phases}
+        self._avg_weights: Dict[str, float] = {}
+
+    def _config_sig(self) -> str:
+        fw_items = ",".join(f"{k}:{self.factor_weights[k]:.6g}" for k in sorted(self.factor_weights.keys()))
+        ph_str = ",".join(str(p) for p in self.phases)
+        return (
+            f"c|u={self.max_univ}|n={self.top_n}|db={self.deadband:.4g}|"
+            f"r={self.rebal_hours}|p={ph_str}|g={self.gross_lev:.4g}|fw={fw_items}"
+        )
+
+    @property
+    def current_weights(self) -> Dict[str, float]:
+        return dict(self._avg_weights)
+
+    def clear_weights(self) -> None:
+        self._avg_weights = {}
+
+    def _rebalance_tranche_row(
+        self,
+        ph: int,
+        cols: List[str],
+        sc_row: np.ndarray,
+        vol_row: np.ndarray,
+        beta_row: np.ndarray,
+        elig_row: np.ndarray,
+    ) -> None:
+        ok_idx = np.where(elig_row & np.isfinite(sc_row) & np.isfinite(vol_row))[0]
+        n_c = len(cols)
+        prev_w_map = self._last_w[ph]
+        cur = np.array([prev_w_map.get(c, 0.0) for c in cols], dtype=np.float64)
+
+        if len(ok_idx) < max(6, self.top_n):
+            self._last_w[ph] = {}
+            return
+
+        order = ok_idx[np.argsort(-sc_row[ok_idx])]
+        k = min(self.top_n, len(order) // 2)
+        long_i = order[:k]
+        short_i = order[-k:]
+
+        raw = np.zeros(n_c, dtype=np.float64)
+        z_l = np.maximum(sc_row[long_i], 0.15)
+        z_s = np.maximum(-sc_row[short_i], 0.15)
+        iv_l = 1.0 / np.maximum(vol_row[long_i], 1e-4)
+        iv_s = 1.0 / np.maximum(vol_row[short_i], 1e-4)
+        wl = z_l * iv_l
+        ws = z_s * iv_s
+        wl /= max(float(wl.sum()), 1e-12)
+        ws /= max(float(ws.sum()), 1e-12)
+        raw[long_i] = 0.5 * self.gross_lev * wl
+        raw[short_i] = -0.5 * self.gross_lev * ws
+
+        raw = _apply_dual_projection(raw, beta_row)
+        same_sign = (raw * cur) > 0
+        keep_old = same_sign & (np.abs(raw - cur) < self.deadband * np.maximum(np.abs(cur), 1e-6))
+        new_w = np.where(keep_old, cur, raw)
+        self._last_w[ph] = {cols[j]: float(new_w[j]) for j in range(n_c) if abs(new_w[j]) > 1e-12}
+
+    def update(self, panel: Dict[str, Any], *, allowed_pairs: Optional[Sequence[str]] = None) -> Dict[str, float]:
+        """Update tranche weights from a strictly causal completed-1H-bar panel."""
+        ret: pd.DataFrame = panel["ret"]
+        qvol: pd.DataFrame = panel["qvol"]
+        fund_rate: pd.DataFrame = panel["fund_rate"]
+        idx: pd.DatetimeIndex = panel["index"]
+        if len(idx) < 721 or "BTC-USDT" not in ret.columns:
+            return dict(self._avg_weights)
+
+        cols = [p for p in (allowed_pairs if allowed_pairs is not None else list(ret.columns)) if p in ret.columns]
+        if len(cols) < max(6, self.top_n):
+            return dict(self._avg_weights)
+
+        R = ret[cols].fillna(0.0)
+        QV = qvol[cols]
+        FR = fund_rate[cols].fillna(0.0)
+
+        r_btc = ret["BTC-USDT"].fillna(0.0)
+        var_btc_14d = r_btc.rolling(336, min_periods=120).var(ddof=0).clip(lower=1e-8)
+        beta_dict: Dict[str, pd.Series] = {}
+        for c in cols:
+            if c == "BTC-USDT":
+                beta_dict[c] = pd.Series(1.0, index=idx, dtype=np.float64)
+            else:
+                cov_c = R[c].rolling(336, min_periods=120).cov(r_btc)
+                beta_dict[c] = (cov_c / var_btc_14d).clip(0.0, 2.5).fillna(1.0)
+        beta_df = pd.DataFrame(beta_dict, index=idx)[cols]
+
+        eps = R.sub(beta_df.mul(r_btc, axis=0))
+        eps_std_120 = eps.rolling(120, min_periods=72).std(ddof=0).clip(lower=1e-5)
+        eps_std_336 = eps.rolling(336, min_periods=120).std(ddof=0).clip(lower=1e-5)
+        vol_14d = R.rolling(336, min_periods=120).std(ddof=0).clip(lower=1e-4)
+        qv_30d = QV.rolling(720, min_periods=720).mean()
+        valid_liq = qv_30d.notna() & vol_14d.notna() & eps_std_120.notna()
+
+        if allowed_pairs is None:
+            rk_liq = qv_30d.rank(axis=1, ascending=False, method="first")
+            elig = valid_liq & (rk_liq <= self.max_univ)
+        else:
+            elig = valid_liq
+
+        prem_raw = panel.get("prem")
+        PR = (
+            prem_raw[cols]
+            if (isinstance(prem_raw, pd.DataFrame) and all(c in prem_raw.columns for c in cols))
+            else pd.DataFrame(np.nan, index=idx, columns=cols)
+        )
+
+        # Check if crowd factors are requested but crowd matrices are empty/stale
+        needs_crowd = any(k.startswith("crowd_") for k in self.factor_weights)
+        if needs_crowd:
+            cg_raw = panel.get("crowd_glob_ls")
+            ct_raw = panel.get("crowd_top_acc_ls")
+            has_cg = isinstance(cg_raw, pd.DataFrame) and len(cg_raw) > 0 and cg_raw.reindex(index=idx, columns=cols).notna().any().any()
+            has_ct = isinstance(ct_raw, pd.DataFrame) and len(ct_raw) > 0 and ct_raw.reindex(index=idx, columns=cols).notna().any().any()
+            if not (has_cg or has_ct):
+                self._avg_weights = {}
+                return {}
+
+        w_tot = sum(abs(v) for v in self.factor_weights.values())
+        score_acc = pd.DataFrame(0.0, index=idx, columns=cols)
+        for fk, wt in self.factor_weights.items():
+            if fk == "mom_240":
+                raw_f = eps.rolling(240, min_periods=120).sum() / (eps_std_336 * np.sqrt(240.0))
+            elif fk == "bab":
+                raw_f = -beta_df
+            elif fk == "neg_skew_168":
+                raw_f = -eps.rolling(168, min_periods=72).skew()
+            elif fk == "low_downvol_336":
+                down_vol = np.sqrt(eps.clip(upper=0.0).pow(2).rolling(336, min_periods=120).mean()).clip(lower=1e-5)
+                raw_f = -np.log(down_vol)
+            elif fk == "fund_168":
+                raw_f = -FR.rolling(168, min_periods=72).mean() * 1e4
+            elif fk == "fund_72":
+                raw_f = -FR.rolling(72, min_periods=24).mean() * 1e4
+            elif fk == "fund_24":
+                raw_f = -FR.rolling(24, min_periods=12).mean() * 1e4
+            elif fk == "basis_24":
+                raw_f = -PR.rolling(24, min_periods=12).mean() * 1e4
+            elif fk == "adr_act":
+                adr_raw = panel.get("adr_act_14d")
+                raw_f = (
+                    adr_raw.reindex(index=idx, columns=cols)
+                    if (isinstance(adr_raw, pd.DataFrame) and len(adr_raw) > 0)
+                    else pd.DataFrame(np.nan, index=idx, columns=cols)
+                )
+            elif fk == "crowd_glob_168":
+                cg_raw = panel.get("crowd_glob_ls")
+                if isinstance(cg_raw, pd.DataFrame) and len(cg_raw) > 0:
+                    gl = cg_raw.reindex(index=idx, columns=cols).clip(lower=1e-4)
+                    raw_f = (-np.log(gl)).rolling(168, min_periods=84).mean()
+                else:
+                    raw_f = pd.DataFrame(np.nan, index=idx, columns=cols)
+            elif fk == "crowd_top_72":
+                ct_raw = panel.get("crowd_top_acc_ls")
+                if isinstance(ct_raw, pd.DataFrame) and len(ct_raw) > 0:
+                    ta = ct_raw.reindex(index=idx, columns=cols).clip(lower=1e-4)
+                    raw_f = (-np.log(ta)).rolling(72, min_periods=36).mean()
+                else:
+                    raw_f = pd.DataFrame(np.nan, index=idx, columns=cols)
+            else:
+                raise ValueError(f"Unsupported ContinuousXsecEngine factor: {fk}")
+            z_f = _zscore_rows(raw_f.where(elig))
+            score_acc = score_acc + z_f.fillna(0.0) * (wt / w_tot)
+        score = score_acc.where(elig)
+
+        score_v = score.to_numpy(dtype=np.float64)
+        vol_v = vol_14d.to_numpy(dtype=np.float64)
+        beta_v = beta_df.to_numpy(dtype=np.float64)
+        elig_v = elig.to_numpy(dtype=bool)
+        utc_hours = _utc_hours_from_index(idx)
+        n_t = len(idx)
+
+        for ph in self.phases:
+            last_h = self._last_hour_processed[ph]
+            start_t = 720 if last_h is None else int(np.searchsorted(utc_hours, last_h, side="right"))
+            for t in range(max(720, start_t), n_t):
+                h_t = int(utc_hours[t])
+                if (h_t - ph) % self.rebal_hours == 0:
+                    self._rebalance_tranche_row(ph, cols, score_v[t], vol_v[t], beta_v[t], elig_v[t])
+                self._last_hour_processed[ph] = h_t
+
+        n_ph = float(len(self.phases))
+        combined: Dict[str, float] = {}
+        for ph in self.phases:
+            for pair, w in self._last_w[ph].items():
+                combined[pair] = combined.get(pair, 0.0) + w / n_ph
+        self._avg_weights = {p: w for p, w in combined.items() if abs(w) > 1e-12}
+        return dict(self._avg_weights)
+
+    def export_state(self) -> Dict[str, Any]:
+        return {
+            "config_sig": self._config_sig(),
+            "last_w": {str(p): dict(v) for p, v in self._last_w.items()},
+            "last_hour_processed": {str(p): v for p, v in self._last_hour_processed.items()},
+            "avg_weights": dict(self._avg_weights),
+        }
+
+    def import_state(self, state: Dict[str, Any]) -> None:
+        if not state:
+            return
+        cur_sig = self._config_sig()
+        saved_sig = state.get("config_sig")
+        if saved_sig != cur_sig:
+            logger.info(
+                "ContinuousXsecEngine config changed (saved=%s -> cur=%s); discarding stale tranche state for clean replay",
+                saved_sig, cur_sig,
+            )
+            return
+        for ph in self.phases:
+            ks = str(ph)
+            if ks in (state.get("last_w") or {}):
+                self._last_w[ph] = {str(k): float(v) for k, v in state["last_w"][ks].items()}
+            if ks in (state.get("last_hour_processed") or {}):
+                val = state["last_hour_processed"][ks]
+                self._last_hour_processed[ph] = int(val) if val is not None else None
+        if isinstance(state.get("avg_weights"), dict):
+            self._avg_weights = {str(k): float(v) for k, v in state["avg_weights"].items()}

@@ -667,6 +667,17 @@ def _render_portfolio_cockpit(
     ]
     if onchain_line is not None:
         overview_lines.append(f"  {pal.dim('OnChain ')}  {onchain_line}")
+    crowd = v31.get("crowd") if isinstance(v31.get("crowd"), dict) else None
+    if crowd is not None:
+        cr_ready = bool(crowd.get("ready"))
+        cr_g = int(crowd.get("glob_coins") or 0)
+        cr_t = int(crowd.get("top_acc_coins") or 0)
+        cr_u = int(crowd.get("universe_size") or 0)
+        cr_ts = _to_float(crowd.get("last_refresh_ts"))
+        cr_age = f" ({_fmt_duration(max(0.0, now_ts - cr_ts))} ago)" if cr_ts else ""
+        cr_txt = f"glob {cr_g}/{cr_u} · top {cr_t}/{cr_u}"
+        cr_status = pal.green("READY") if cr_ready else pal.yellow("STALE/DEGRADED (0.0x)")
+        overview_lines.append(f"  {pal.dim('Crowd   ')}  {cr_status}{pal.dim(cr_age)} · {pal.white(cr_txt)}")
     if health:
         overview_lines.append(f"  {pal.dim('Health  ')}  {_render_health_line(health, pal)}{health_extra}")
     else:

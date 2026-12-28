@@ -1,0 +1,190 @@
+{
+  "core_best": "oc_cex_veto",
+  "all_trial_count_r1_r2": 45,
+  "candidates": {
+    "v7_base": {
+      "core": "oc_cex_veto",
+      "cw": 1.0,
+      "sleeves": {
+        "xsec_adr_blend": 0.65,
+        "carry": 0.5
+      },
+      "vt": "down",
+      "tv": 0.32,
+      "min_scale": 0.45,
+      "max_scale": 1.0,
+      "cap": 3.5
+    },
+    "v8_lowdd_30x": {
+      "core": "oc_cex_veto",
+      "cw": 0.85,
+      "sleeves": {
+        "xsec_adr_blend": 0.4,
+        "xsec_struct_slow": 0.4,
+        "bidir_perp_carry": 0.3,
+        "carry": 0.5
+      },
+      "vt": "down",
+      "tv": 0.28,
+      "min_scale": 0.45,
+      "max_scale": 1.0,
+      "cap": 3.0
+    },
+    "v8_struct_35x": {
+      "core": "oc_cex_veto",
+      "cw": 1.0,
+      "sleeves": {
+        "xsec_struct_slow": 0.7,
+        "carry": 0.5
+      },
+      "vt": "down",
+      "tv": 0.32,
+      "min_scale": 0.45,
+      "max_scale": 1.0,
+      "cap": 3.5
+    },
+    "v8_mixA_35x": {
+      "core": "oc_cex_veto",
+      "cw": 1.0,
+      "sleeves": {
+        "xsec_adr_blend": 0.45,
+        "xsec_struct_slow": 0.45,
+        "carry": 0.5
+      },
+      "vt": "down",
+      "tv": 0.32,
+      "min_scale": 0.45,
+      "max_scale": 1.0,
+      "cap": 3.5
+    },
+    "v8_mixB_35x": {
+      "core": "oc_cex_veto",
+      "cw": 1.0,
+      "sleeves": {
+        "xsec_adr_blend": 0.4,
+        "xsec_struct_slow": 0.4,
+        "bidir_perp_carry": 0.3,
+        "carry": 0.5
+      },
+      "vt": "down",
+      "tv": 0.32,
+      "min_scale": 0.45,
+      "max_scale": 1.0,
+      "cap": 3.5
+    },
+    "v8_cont_35x": {
+      "core": "oc_cex_veto",
+      "cw": 1.0,
+      "sleeves": {
+        "xsec_cont_7f": 0.35,
+        "xsec_struct_slow": 0.45,
+        "bidir_perp_carry": 0.2,
+        "carry": 0.5
+      },
+      "vt": "down",
+      "tv": 0.32,
+      "min_scale": 0.45,
+      "max_scale": 1.0,
+      "cap": 3.5
+    },
+    "v8_erc_35x": {
+      "core": "oc_cex_veto",
+      "cw": 1.0,
+      "sleeves": {
+        "xsec_adr_blend": 0.4,
+        "xsec_struct_slow": 0.4,
+        "bidir_perp_carry": 0.3,
+        "carry": 0.5
+      },
+      "vt": "down",
+      "tv": 0.34,
+      "min_scale": 0.45,
+      "max_scale": 1.25,
+      "cap": 3.5,
+      "dyn_mode": "erc",
+      "dyn_hl_days": 45.0
+    },
+    "v8_dynrot_35x": {
+      "core": "oc_cex_veto",
+      "cw": 1.0,
+      "sleeves": {
+        "xsec_adr_blend": 0.4,
+        "xsec_struct_slow": 0.4,
+        "bidir_perp_carry": 0.3,
+        "carry": 0.5
+      },
+      "vt": "down",
+      "tv": 0.34,
+      "min_scale": 0.45,
+      "max_scale": 1.25,
+      "cap": 3.5,
+      "dyn_mode": "erc_tilt",
+      "dyn_hl_days": 45.0,
+      "dyn_tilt": 0.5
+    },
+    "v8_neutbud_50x": {
+      "core": "oc_cex_veto",
+      "cw": 1.0,
+      "sleeves": {
+        "xsec_adr_blend": 0.55,
+        "xsec_struct_slow": 0.65,
+        "bidir_perp_carry": 0.4,
+        "carry": 0.5
+      },
+      "vt": "down",
+      "tv": 0.4,
+      "min_scale": 0.45,
+      "max_scale": 1.5,
+      "cap": 5.0,
+      "dir_cap": 3.0
+    },
+    "v8_bal_50x": {
+      "core": "oc_cex_veto",
+      "cw": 1.35,
+      "sleeves": {
+        "xsec_adr_blend": 0.7,
+        "xsec_struct_slow": 0.8,
+        "bidir_perp_carry": 0.45,
+        "carry": 0.6
+      },
+      "vt": "down",
+      "tv": 0.5,
+      "min_scale": 0.45,
+      "max_scale": 1.65,
+      "cap": 5.0,
+      "tail_shock": 0.14
+    },
+    "v8_front_65x": {
+      "core": "oc_cex_veto",
+      "cw": 1.75,
+      "sleeves": {
+        "xsec_adr_blend": 0.77,
+        "xsec_struct_slow": 0.91,
+        "bidir_perp_carry": 0.56,
+        "carry": 0.7
+      },
+      "vt": "down",
+      "tv": 0.62,
+      "min_scale": 0.45,
+      "max_scale": 1.8,
+      "cap": 6.5,
+      "tail_shock": 0.18
+    },
+    "v8_front_80x": {
+      "core": "oc_cex_veto",
+      "cw": 2.1,
+      "sleeves": {
+        "xsec_adr_blend": 0.94,
+        "xsec_struct_slow": 1.1,
+        "bidir_perp_carry": 0.68,
+        "carry": 0.85
+      },
+      "vt": "down",
+      "tv": 0.72,
+      "min_scale": 0.45,
+      "max_scale": 1.85,
+      "cap": 8.0,
+      "tail_shock": 0.22
+    }
+  }
+}

@@ -639,9 +639,11 @@ def validate(
         v = cfg.portfolio_v31
         typer.echo(
             f"Portfolio V3.1: version={v.version}; virtual_books={v.virtual_books}; "
-            f"weights=(core={v.core_weight}, xsec_4tr={v.xsec_4tr_weight}, carry={v.carry_weight}, tsmom_lo={v.tsmom_lo_weight}); "
-            f"vt_mode={v.vol_target_mode}; target_vol={v.target_vol}; max_gross_lev={v.max_gross_lev}x; "
-            f"wide_universe={len(v.wide_universe)} pairs; carry_enabled={v.carry_enabled}"
+            f"weights=(core={v.core_weight}, xsec_total={v.total_xsec_weight:.2f} "
+            f"[adr={v.xsec_4tr_weight}, struct={v.xsec_struct_weight}, pcarry={v.xsec_perp_carry_weight}, crowd={v.xsec_crowd_weight}], "
+            f"carry={v.carry_weight}, tsmom_lo={v.tsmom_lo_weight}); "
+            f"vt_mode={v.vol_target_mode}; target_vol={v.target_vol}; max_vol_scale={v.max_vol_scale}; max_gross_lev={v.max_gross_lev}x; "
+            f"wide_universe={len(v.wide_universe)} pairs; carry_enabled={v.carry_enabled}; crowd_enabled={v.crowd_enabled}"
         )
 
 
@@ -678,7 +680,7 @@ def doctor(
             checks.append([
                 "Portfolio V3.1",
                 "OK",
-                f"{v.version} vt_mode={v.vol_target_mode} vt={v.target_vol} cap={v.max_gross_lev}x wide={len(v.wide_universe)} carry={v.carry_enabled}",
+                f"{v.version} xsec={v.total_xsec_weight:.2f}x vt_mode={v.vol_target_mode} vt={v.target_vol} max_sc={v.max_vol_scale} cap={v.max_gross_lev}x wide={len(v.wide_universe)} carry={v.carry_enabled} crowd={v.crowd_enabled}",
             ])
 
     pv = password_verification_path()

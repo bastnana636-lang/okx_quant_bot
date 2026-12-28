@@ -68,6 +68,9 @@ class PortfolioV31Config(BaseModel):
     virtual_books: bool = True
     core_weight: float = Field(default=1.00, ge=0.0, le=2.0)
     xsec_4tr_weight: float = Field(default=0.30, ge=0.0, le=2.0)
+    xsec_struct_weight: float = Field(default=0.00, ge=0.0, le=2.0)
+    xsec_perp_carry_weight: float = Field(default=0.00, ge=0.0, le=2.0)
+    xsec_crowd_weight: float = Field(default=0.00, ge=0.0, le=2.0)
     carry_weight: float = Field(default=0.30, ge=0.0, le=2.0)
     tsmom_lo_weight: float = Field(default=0.20, ge=0.0, le=2.0)
     vol_target_mode: Literal["full_ewma", "downside_ewma", "none"] = "full_ewma"
@@ -88,6 +91,18 @@ class PortfolioV31Config(BaseModel):
     onchain_enabled: bool = Field(default=False)
     onchain_cex_veto_enabled: bool = Field(default=False)
     onchain_refresh_hours: int = Field(default=6, ge=1, le=24)
+    crowd_enabled: bool = Field(default=False)
+    crowd_refresh_hours: int = Field(default=1, ge=1, le=24)
+
+    @property
+    def total_xsec_weight(self) -> float:
+        return round(
+            float(self.xsec_4tr_weight)
+            + float(self.xsec_struct_weight)
+            + float(self.xsec_perp_carry_weight)
+            + float(self.xsec_crowd_weight),
+            4,
+        )
     tsmom_target_vol: float = Field(default=0.22, ge=0.01, le=2.0)
     tsmom_max_gross_lev: float = Field(default=1.5, gt=0.0, le=5.0)
     tsmom_rebal_hours: int = Field(default=4, ge=1, le=24)

@@ -26,6 +26,7 @@ from nabot.config.secrets import load_okx_credentials
 from nabot.config.settings import BotConfig, load_bot_config
 from nabot.execution.position_manager import OKXPositionManager
 from nabot.execution.virtual_router import V31PortfolioRouter
+from nabot.market.crowd_feed import CrowdMetricsFeed
 from nabot.market.onchain_feed import OnChainDataFeed
 from nabot.market.store import MarketDataStore
 from nabot.market.wide_feed import Wide1HDataFeed
@@ -182,11 +183,14 @@ class TradingEngine:
         self.v31_feed: Optional[Wide1HDataFeed] = None
         self.v31_router: Optional[V31PortfolioRouter] = None
         self.onchain_feed: Optional[OnChainDataFeed] = None
+        self.crowd_feed: Optional[CrowdMetricsFeed] = None
         v31_cfg = bot_config.portfolio_v31
         virtual_pm = None
         if v31_cfg is not None and v31_cfg.enabled:
             if v31_cfg.onchain_enabled:
                 self.onchain_feed = OnChainDataFeed()
+            if v31_cfg.crowd_enabled:
+                self.crowd_feed = CrowdMetricsFeed(v31_cfg.wide_universe)
             self.v31_feed = Wide1HDataFeed(self.okx, v31_cfg.wide_universe)
             self.v31_router = V31PortfolioRouter(
                 v31_cfg,
@@ -197,6 +201,7 @@ class TradingEngine:
                 alerts=self.alerts,
                 on_virtual_closed=lambda vp: self._on_virtual_closed(vp),
                 onchain_feed=self.onchain_feed,
+                crowd_feed=self.crowd_feed,
             )
             if v31_cfg.virtual_books:
                 virtual_pm = self.v31_router.virtual_pm
@@ -218,8 +223,10 @@ class TradingEngine:
         self.position_manager._on_position_closed = _on_pos_closed
         self._v31_preload_task: Optional[asyncio.Task[None]] = None
         self._onchain_refresh_task: Optional[asyncio.Task[None]] = None
+        self._crowd_refresh_task: Optional[asyncio.Task[None]] = None
         self._last_v31_refresh: float = 0.0
         self._last_onchain_refresh: float = 0.0
+        self._last_crowd_refresh: float = 0.0
 
         self._stop_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
@@ -385,6 +392,12 @@ class TradingEngine:
                 name="nabot-onchain-refresh",
             )
             self._last_onchain_refresh = time.time()
+        if self.crowd_feed is not None:
+            self._crowd_refresh_task = asyncio.create_task(
+                self.crowd_feed.refresh(),
+                name="nabot-crowd-refresh",
+            )
+            self._last_crowd_refresh = time.time()
         self._load_drawdown_state()
         self._load_cooldown_state()
         if self.v31_router is None or not self.v31_router.cfg.virtual_books:
@@ -997,6 +1010,15 @@ class TradingEngine:
                                 self._onchain_refresh_task = asyncio.create_task(
                                     self.onchain_feed.refresh(),
                                     name="nabot-onchain-refresh",
+                                )
+                    if self.crowd_feed is not None and self.v31_router is not None:
+                        c_refresh_s = float(self.v31_router.cfg.crowd_refresh_hours) * 3600.0
+                        if (now - self._last_crowd_refresh) >= c_refresh_s:
+                            if self._crowd_refresh_task is None or self._crowd_refresh_task.done():
+                                self._last_crowd_refresh = now
+                                self._crowd_refresh_task = asyncio.create_task(
+                                    self.crowd_feed.refresh(),
+                                    name="nabot-crowd-refresh",
                                 )
                     await self._check_drawdown_limits()
                     await self._maybe_reconcile(now)

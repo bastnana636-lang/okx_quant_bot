@@ -30,6 +30,10 @@ from nabot.runtime.alerts import AlertDispatcher
 from nabot.storage.db import LedgerDB
 from nabot.strategy.v31_overlays import (
     CORE_11_PAIRS,
+    V10_CROWD_CONTRA_FACTORS,
+    V10_PERP_CARRY_FACTORS,
+    V10_STRUCT_SLOW_FACTORS,
+    ContinuousXsecEngine,
     DeltaNeutralCarryEngine,
     EwmaVolTargetController,
     TsmomLongOnlyEngine,
@@ -591,6 +595,7 @@ class V31PortfolioRouter:
         alerts: Optional[AlertDispatcher] = None,
         on_virtual_closed: Optional[Callable[[VirtualPosition], None]] = None,
         onchain_feed: Optional[Any] = None,
+        crowd_feed: Optional[Any] = None,
     ) -> None:
         self.cfg = cfg
         self.okx = okx_client
@@ -599,6 +604,7 @@ class V31PortfolioRouter:
         self.ledger = ledger
         self.alerts = alerts
         self.onchain_feed = onchain_feed
+        self.crowd_feed = crowd_feed
 
         self.virtual_pm = VirtualPositionManager(market_data, on_position_closed=on_virtual_closed)
         self.xsec_engine = Xsec4TrancheEngine(
@@ -609,6 +615,30 @@ class V31PortfolioRouter:
             phases=cfg.xsec_tranche_phases,
             factor_weights=cfg.xsec_factor_weights,
             blend_mode=cfg.xsec_blend_mode,
+        )
+        self.xsec_struct_engine = ContinuousXsecEngine(
+            factor_weights=dict(V10_STRUCT_SLOW_FACTORS),
+            max_univ=cfg.xsec_max_univ,
+            top_n=8,
+            deadband=0.20,
+            rebal_hours=48,
+            phases=(0, 12, 24, 36),
+        )
+        self.xsec_perp_carry_engine = ContinuousXsecEngine(
+            factor_weights=dict(V10_PERP_CARRY_FACTORS),
+            max_univ=cfg.xsec_max_univ,
+            top_n=8,
+            deadband=0.25,
+            rebal_hours=24,
+            phases=(0, 6, 12, 18),
+        )
+        self.xsec_crowd_engine = ContinuousXsecEngine(
+            factor_weights=dict(V10_CROWD_CONTRA_FACTORS),
+            max_univ=cfg.xsec_max_univ,
+            top_n=8,
+            deadband=0.25,
+            rebal_hours=48,
+            phases=(0, 12, 24, 36),
         )
         self.tsmom_engine = TsmomLongOnlyEngine(
             allowed_pairs=CORE_11_PAIRS,
@@ -703,6 +733,9 @@ class V31PortfolioRouter:
             ov = self.ledger.get_runtime_state(V31_STATE_KEY_OVERLAYS) or {}
             if isinstance(ov, dict):
                 self.xsec_engine.import_state(ov.get("xsec") or {})
+                self.xsec_struct_engine.import_state(ov.get("xsec_struct") or {})
+                self.xsec_perp_carry_engine.import_state(ov.get("xsec_pcarry") or {})
+                self.xsec_crowd_engine.import_state(ov.get("xsec_crowd") or {})
                 self.tsmom_engine.import_state(ov.get("tsmom") or {})
                 self.carry_engine.import_state(ov.get("carry") or {})
             vt = self.ledger.get_runtime_state(V31_STATE_KEY_VOL_TARGET) or {}
@@ -724,6 +757,9 @@ class V31PortfolioRouter:
                 V31_STATE_KEY_OVERLAYS,
                 {
                     "xsec": self.xsec_engine.export_state(),
+                    "xsec_struct": self.xsec_struct_engine.export_state(),
+                    "xsec_pcarry": self.xsec_perp_carry_engine.export_state(),
+                    "xsec_crowd": self.xsec_crowd_engine.export_state(),
                     "tsmom": self.tsmom_engine.export_state(),
                     "carry": self.carry_engine.export_state(),
                 },
@@ -771,9 +807,28 @@ class V31PortfolioRouter:
         latest_h = int((idx[-1] - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(hours=1))
         if self._last_overlay_hour == latest_h:
             return False
-        if self.onchain_feed is not None and "adr_act" in self.xsec_engine.factor_weights:
+        if self.onchain_feed is not None and (
+            ("adr_act" in self.xsec_engine.factor_weights)
+            or (self.cfg.xsec_struct_weight > 0.0 and "adr_act" in self.xsec_struct_engine.factor_weights)
+        ):
             panel["adr_act_14d"] = self.onchain_feed.adr_act_14d_matrix(idx, list(panel["ret"].columns))
-        self.xsec_engine.update(panel)
+        if self.cfg.xsec_4tr_weight > 0.0:
+            self.xsec_engine.update(panel)
+        if self.cfg.xsec_struct_weight > 0.0:
+            self.xsec_struct_engine.update(panel)
+        else:
+            self.xsec_struct_engine.clear_weights()
+        if self.cfg.xsec_perp_carry_weight > 0.0:
+            self.xsec_perp_carry_engine.update(panel)
+        else:
+            self.xsec_perp_carry_engine.clear_weights()
+        if self.cfg.xsec_crowd_weight > 0.0 and self.crowd_feed is not None:
+            cols_list = list(panel["ret"].columns)
+            panel["crowd_glob_ls"] = self.crowd_feed.glob_ls_matrix(idx, cols_list, now_s=now_s)
+            panel["crowd_top_acc_ls"] = self.crowd_feed.top_acc_ls_matrix(idx, cols_list, now_s=now_s)
+            self.xsec_crowd_engine.update(panel)
+        else:
+            self.xsec_crowd_engine.clear_weights()
         if self.cfg.tsmom_lo_weight > 0.0:
             self.tsmom_engine.update(panel)
         else:
@@ -808,13 +863,23 @@ class V31PortfolioRouter:
                     core_raw[pair] = core_raw.get(pair, 0.0) + val
                     swap_notional[pair] = swap_notional.get(pair, 0.0) + val
 
-        # 2. XSEC 4-tranche (weight 0.30)
-        xsec_w = float(self.cfg.xsec_4tr_weight)
-        if xsec_w > 0.0:
-            for pair, wt in self.xsec_engine.current_weights.items():
-                val = wt * xsec_w * eq_f
-                xsec_raw[pair] = xsec_raw.get(pair, 0.0) + val
-                swap_notional[pair] = swap_notional.get(pair, 0.0) + val
+        # 2. Combined XSEC Market-Neutral Sleeves (V10_Mix35x_Clean total = 1.30x)
+        xsec_adr_raw: Dict[str, float] = {}
+        xsec_struct_raw: Dict[str, float] = {}
+        xsec_pcarry_raw: Dict[str, float] = {}
+        xsec_crowd_raw: Dict[str, float] = {}
+        for eng, w_cfg, bucket in (
+            (self.xsec_engine, float(self.cfg.xsec_4tr_weight), xsec_adr_raw),
+            (self.xsec_struct_engine, float(self.cfg.xsec_struct_weight), xsec_struct_raw),
+            (self.xsec_perp_carry_engine, float(self.cfg.xsec_perp_carry_weight), xsec_pcarry_raw),
+            (self.xsec_crowd_engine, float(self.cfg.xsec_crowd_weight), xsec_crowd_raw),
+        ):
+            if w_cfg > 0.0:
+                for pair, wt in eng.current_weights.items():
+                    val = wt * w_cfg * eq_f
+                    bucket[pair] = bucket.get(pair, 0.0) + val
+                    xsec_raw[pair] = xsec_raw.get(pair, 0.0) + val
+                    swap_notional[pair] = swap_notional.get(pair, 0.0) + val
 
         # 3. TSMOM long-only (weight 0.20)
         tsm_w = float(self.cfg.tsmom_lo_weight)
@@ -862,6 +927,10 @@ class V31PortfolioRouter:
         self._last_sleeve_swap_usd = {
             "core": {p: round(float(v * scale), 2) for p, v in core_raw.items() if abs(v * scale) >= 1.0},
             "xsec": {p: round(float(v * scale), 2) for p, v in xsec_raw.items() if abs(v * scale) >= 1.0},
+            "xsec_adr": {p: round(float(v * scale), 2) for p, v in xsec_adr_raw.items() if abs(v * scale) >= 1.0},
+            "xsec_struct": {p: round(float(v * scale), 2) for p, v in xsec_struct_raw.items() if abs(v * scale) >= 1.0},
+            "xsec_pcarry": {p: round(float(v * scale), 2) for p, v in xsec_pcarry_raw.items() if abs(v * scale) >= 1.0},
+            "xsec_crowd": {p: round(float(v * scale), 2) for p, v in xsec_crowd_raw.items() if abs(v * scale) >= 1.0},
             "tsmom": {p: round(float(v * scale), 2) for p, v in tsmom_raw.items() if abs(v * scale) >= 1.0},
             "carry": {p: round(float(v * scale), 2) for p, v in carry_raw.items() if abs(v * scale) >= 1.0},
         }
@@ -1245,19 +1314,27 @@ class V31PortfolioRouter:
             "equity_usd": round(self._last_equity_usd, 2) if self._last_equity_usd > 0 else None,
             "weights": {
                 "core": self.cfg.core_weight,
-                "xsec": self.cfg.xsec_4tr_weight,
+                "xsec": self.cfg.total_xsec_weight,
+                "xsec_adr": self.cfg.xsec_4tr_weight,
+                "xsec_struct": self.cfg.xsec_struct_weight,
+                "xsec_pcarry": self.cfg.xsec_perp_carry_weight,
+                "xsec_crowd": self.cfg.xsec_crowd_weight,
                 "tsmom": self.cfg.tsmom_lo_weight,
                 "carry": self.cfg.carry_weight,
             },
             "virtual_open_count": len(self.virtual_pm.books),
             "virtual_books_detail": vbooks_detail,
             "xsec_legs": len(xsec_weights),
+            "xsec_struct_legs": len(self.xsec_struct_engine.current_weights),
+            "xsec_pcarry_legs": len(self.xsec_perp_carry_engine.current_weights),
+            "xsec_crowd_legs": len(self.xsec_crowd_engine.current_weights),
             "xsec_long_count": sum(1 for w in xsec_weights.values() if w > 0),
             "xsec_short_count": sum(1 for w in xsec_weights.values() if w < 0),
             "xsec_tranche_counts": xsec_tranche_counts,
             "xsec_tranche_phases": list(self.cfg.xsec_tranche_phases),
             "xsec_blend_mode": self.cfg.xsec_blend_mode,
             "onchain": self.onchain_feed.get_status(now_s) if self.onchain_feed is not None else None,
+            "crowd": self.crowd_feed.get_status(now_s) if self.crowd_feed is not None else None,
             "tsmom_legs": len(self.tsmom_engine.current_weights),
             "carry_pairs": sorted(spot_w.keys()) if self.carry_active else [],
             "managed_spot_pairs": {p: float(q) for p, q in self.managed_spot_qty.items()},
@@ -1286,6 +1363,6 @@ class V31PortfolioRouter:
         vt = s["vol_target"]
         return [
             f"Portfolio {s['version']} | acctLv={s['account_level']} carry={'ON' if s['carry_active'] else 'OFF'} | wide={s['wide_active_pairs']} ready={s['wide_ready']}",
-            f"  VirtualBooks={s['virtual_open_count']} | XSEC4tr={s['xsec_legs']} legs | TSMOM={s['tsmom_legs']} legs | Carry={len(s['carry_pairs'])} pairs",
+            f"  VirtualBooks={s['virtual_open_count']} | XSEC={s['weights']['xsec']:.2f}x (adr={s['xsec_legs']} struct={s['xsec_struct_legs']} pc={s['xsec_pcarry_legs']} crowd={s['xsec_crowd_legs']}) | TSMOM={s['tsmom_legs']} legs | Carry={len(s['carry_pairs'])} pairs",
             f"  VolTarget={vt['target_vol']:.2f} est={vt['est_ann_vol'] if vt['est_ann_vol'] is not None else 'warmup'} scale={vt['scale']:.3f} gross={vt['eff_gross_lev']:.2f}x (cap {vt['max_gross_lev']:.1f}x)",
         ]
