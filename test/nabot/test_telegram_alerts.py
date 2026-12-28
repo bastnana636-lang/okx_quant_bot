@@ -335,17 +335,32 @@ def test_tg_command_formatting_and_parser():
         },
     }
     pos_msg = format_positions_message(rich_snap, bot_name="conf_okx_multi")
-    assert "5,234.56 USDT" in pos_msg
-    assert "总杠杆 1.85x" in pos_msg
-    assert "BTC 5x" in pos_msg
-    assert "ETH 3x" in pos_msg
-    assert "Carry 现货: SOL $450" in pos_msg
-    assert "[TP1/BE]" in pos_msg
+    assert "<code>5,234.56</code> USDT" in pos_msg
+    assert "杠杆 <code>1.85x</code>" in pos_msg
+    assert "<pre>" in pos_msg
+    assert "L 5x" in pos_msg
+    assert "S 3x" in pos_msg
+    assert "Carry 现货</b>: SOL <code>$450</code>" in pos_msg
+    assert "<blockquote expandable>" in pos_msg
+    assert "TP1/BE" in pos_msg
+
+    # Mobile-friendly table line widths (<= 40 chars inside <pre>)
+    import re
+    for block in re.findall(r"<pre>(.*?)</pre>", pos_msg, flags=re.S):
+        for ln in block.splitlines():
+            assert len(ln) <= 40, f"Table line too wide ({len(ln)}): {ln!r}"
+
+    # Plain-text fallback preserves clean non-HTML formatting (used by daily_report.py)
+    plain_pos_msg = format_positions_message(rich_snap, bot_name="conf_okx_multi", html=False)
+    assert "<b>" not in plain_pos_msg
+    assert "BTC 5x" in plain_pos_msg
+    assert "Carry 现货: SOL $450" in plain_pos_msg
 
     status_msg = format_status_message(rich_snap, bot_name="conf_okx_multi", started_at=None)
-    assert "RUNNING" in status_msg
-    assert "private:OK" in status_msg
-    assert "candles:DOWN" in status_msg
+    assert "<b>RUNNING</b>" in status_msg
+    assert "<blockquote>" in status_msg
+    assert "private:✅" in status_msg
+    assert "candles:❌" in status_msg
     assert "V7_CEX_ADR_Blend65" in status_msg
 
 
@@ -400,7 +415,11 @@ async def test_tg_command_listener_allowlist_and_reply(monkeypatch):
         body = req.kwargs["json"]
         assert body["chat_id"] == "12345"
         assert body["message_thread_id"] == 7
-        assert "SOL 3x" in body["text"]
+        assert body["parse_mode"] == "HTML"
+        assert "reply_markup" in body
+        assert "inline_keyboard" in body["reply_markup"]
+        assert "SOL" in body["text"]
+        assert "L 3x" in body["text"]
         assert "+10.00" in body["text"]
 
 
@@ -659,16 +678,115 @@ def test_tg_pnl_logs_and_enhanced_status(tmp_path: Path):
             },
         }
         pnl_msg = format_pnl_message(snap, bot_name="nabot", ledger=db)
-        assert "450.00 USDT" in pnl_msg
-        assert "-10.00 USDT" in pnl_msg
-        assert "资金费 -2.00" in pnl_msg
+        assert "<code>450.00</code> USDT" in pnl_msg
+        assert "<code>-10.00</code>" in pnl_msg
+        assert "<pre>" in pnl_msg
+        assert "-2.00" in pnl_msg
+        assert "▓" in pnl_msg or "░" in pnl_msg
 
         status_msg = format_status_message(snap, bot_name="nabot", log_path=log_file)
-        assert "SL Guards: ✅ 8/8" in status_msg
-        assert "Wide 34 (ready)" in status_msg
-        assert "OnChain: READY" in status_msg
-        assert "CEX Z3 +0.10" in status_msg
-        assert "Sply7d -2.76%" in status_msg
-        assert "日志错误: 1" in status_msg
+        assert "SL Guards: ✅ <code>8/8</code>" in status_msg
+        assert "Wide <code>34</code> (ready)" in status_msg
+        assert "OnChain <code>READY</code>" in status_msg
+        assert "CEX Z3 <code>+0.10</code>" in status_msg
+        assert "Sply7d <code>-2.76%</code>" in status_msg
+        assert "日志错误 <code>1</code>" in status_msg
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_tg_html_escaping_and_callback_query_views(tmp_path: Path):
+    import aiohttp
+    from nabot.runtime.tg_bot import (
+        TelegramCommandListener,
+        format_logs_message,
+        format_positions_message,
+        format_status_message,
+    )
+
+    # 1) HTML special characters are escaped in bot_name, reconcile error, and log lines
+    snap = {
+        "running": True,
+        "engine": {"demo": False},
+        "account_summary": {"total_equity_usd": 1000.0, "available_usdt": 600.0},
+        "account_positions": {
+            "okx_perpetual": [
+                {"trading_pair": "BTC-USDT", "side": "LONG", "amount": 0.01, "entry_price": 90000.0, "mark_price": 91000.0, "unrealized_pnl": 10.0, "leverage": 5.0}
+            ]
+        },
+        "health": {
+            "ws": {"private": {"connected": True, "last_recv_age_s": 1.0}},
+            "reconcile_ok": False,
+            "last_reconcile_error": "a < b & c > d",
+            "loop_lag_ms": 5.0,
+        },
+        "v31_portfolio": {
+            "virtual_books_detail": [
+                {"pair": "BTC-USDT", "book": "SWING", "side": "BUY", "qty": 0.01, "entry": 90000.0, "upnl": 10.0, "tp1": True, "tp2": False, "soft_be": False}
+            ],
+        },
+    }
+    st = format_status_message(snap, bot_name="bot<1>&2")
+    assert "bot&lt;1&gt;&amp;2" in st
+    assert "a &lt; b &amp; c &gt; d" in st
+
+    log_file = tmp_path / "esc.log"
+    log_file.write_text("2026-12-28 00:01:00 - 1 - test - ERROR - <bad> & error\n", encoding="utf-8")
+    lg = format_logs_message(bot_name="bot<1>", log_path=log_file)
+    assert "&lt;bad&gt; &amp; error" in lg
+    assert "<blockquote expandable><pre>" in lg
+
+    # 2) Sub-views render cleanly
+    pos_detail = format_positions_message(snap, bot_name="nabot", view="detail")
+    assert "ENTRY" in pos_detail and "MARK" in pos_detail
+    pos_vbooks = format_positions_message(snap, bot_name="nabot", view="vbooks")
+    assert "SWING" in pos_vbooks and "TP1" in pos_vbooks
+
+    # 3) callback_query handling: unauthorized ignored, authorized calls editMessageText + answerCallbackQuery
+    token = "888999:CB_TEST_TOK"
+    listener = TelegramCommandListener(
+        bot_name="nabot",
+        token=token,
+        allowed_chat_id="12345",
+        snapshot_provider=lambda: snap,
+    )
+    edit_url = f"https://api.telegram.org/bot{token}/editMessageText"
+    answer_url = f"https://api.telegram.org/bot{token}/answerCallbackQuery"
+    with aioresponses() as mocked:
+        mocked.post(edit_url, payload={"ok": True, "result": {"message_id": 42}})
+        mocked.post(answer_url, payload={"ok": True, "result": True})
+        async with aiohttp.ClientSession() as session:
+            unauth = await listener.handle_update(
+                {"update_id": 10, "callback_query": {"id": "cb0", "data": "nav:pos", "message": {"message_id": 42, "chat": {"id": 99999}}}},
+                session=session,
+            )
+            assert unauth is False
+            assert len(mocked.requests) == 0
+
+            ok_cb = await listener.handle_update(
+                {"update_id": 11, "callback_query": {"id": "cb1", "data": "nav:pos:detail", "message": {"message_id": 42, "chat": {"id": 12345}}}},
+                session=session,
+            )
+            assert ok_cb is True
+
+        edit_body = mocked.requests[("POST", URL(edit_url))][0].kwargs["json"]
+        assert edit_body["chat_id"] == "12345"
+        assert edit_body["message_id"] == 42
+        assert edit_body["parse_mode"] == "HTML"
+        assert "ENTRY" in edit_body["text"] and "MARK" in edit_body["text"]
+        assert "reply_markup" in edit_body
+
+        ans_body = mocked.requests[("POST", URL(answer_url))][0].kwargs["json"]
+        assert ans_body["callback_query_id"] == "cb1"
+
+    # 4) "message is not modified" HTTP 400 is handled gracefully without error
+    with aioresponses() as mocked:
+        mocked.post(edit_url, status=400, payload={"ok": False, "description": "Bad Request: message is not modified"})
+        mocked.post(answer_url, payload={"ok": True, "result": True})
+        async with aiohttp.ClientSession() as session:
+            ok_same = await listener.handle_update(
+                {"update_id": 12, "callback_query": {"id": "cb2", "data": "nav:status", "message": {"message_id": 42, "chat": {"id": 12345}}}},
+                session=session,
+            )
+            assert ok_same is True

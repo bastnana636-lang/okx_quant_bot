@@ -142,7 +142,7 @@ def format_daily_report(
     if tz_label == "UTC+08:00":
         tz_label = "北京时间"
 
-    body = format_positions_message(snapshot, bot_name=bot_name)
+    body = format_positions_message(snapshot, bot_name=bot_name, html=False)
     # Strip trailing UTC timestamp line so the report ends cleanly with local Beijing time.
     lines = body.splitlines()
     if lines and lines[-1].startswith("time: "):

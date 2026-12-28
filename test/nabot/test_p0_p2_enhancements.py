@@ -160,10 +160,10 @@ def test_p0_ledger_equity_attribution_tca(tmp_path: Path):
     # /pnl formatting includes attribution & TCA
     snap = {"account_summary": {"total_equity_usd": 1030.0}, "account_positions": {}, "health": {}}
     pnl_txt = format_pnl_message(snap, bot_name="testbot", ledger=ledger)
-    assert "Sleeve归因" in pnl_txt
+    assert "Sleeve 归因" in pnl_txt
     assert "xsec_crowd" in pnl_txt
-    assert "执行TCA" in pnl_txt
-    assert "Maker率 50.0%" in pnl_txt
+    assert "执行 TCA" in pnl_txt
+    assert "Maker <code>50.0%</code>" in pnl_txt
 
     # Daily report includes 24h TCA & attribution
     stats_24h = collect_24h_stats(ledger)
