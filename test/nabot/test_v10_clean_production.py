@@ -5,13 +5,14 @@ from __future__ import annotations
 import time
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from nabot.config.settings import PortfolioV31Config, load_bot_config
-from nabot.execution.virtual_router import V31PortfolioRouter
+from nabot.execution.virtual_router import PendingNetOrder, V31PortfolioRouter
 from nabot.market.crowd_feed import CrowdMetricsFeed
 from nabot.market.store import MarketDataStore
 from nabot.strategy.v31_overlays import (
@@ -20,7 +21,7 @@ from nabot.strategy.v31_overlays import (
     V10_STRUCT_SLOW_FACTORS,
     ContinuousXsecEngine,
 )
-from nabot.types import BookTicker, PriceType
+from nabot.types import BookTicker, OrderState, OrderType, PriceType, TrackedOrder, TradeType
 
 
 def _make_synthetic_panel(n_hours: int = 900, n_coins: int = 18, seed: int = 42):
@@ -156,3 +157,129 @@ def test_router_v10_clean_130x_xsec_aggregation():
     assert summary["weights"]["xsec_pcarry"] == 0.25
     assert summary["weights"]["xsec_crowd"] == 0.35
     assert summary["vol_target"]["max_scale"] == 1.00
+
+
+@pytest.mark.asyncio
+async def test_startup_debounce_defers_rebalance_until_wide_ready():
+    cfg = load_bot_config("conf_okx_multi.yml").portfolio_v31
+    assert cfg is not None
+
+    okx = MagicMock()
+    okx.name = "okx_perpetual"
+    okx.account_positions = {}
+    okx.spot_trading_rules = {}
+    okx.trading_rules = {}
+    okx.get_total_equity_usd.return_value = Decimal("1000")
+    okx.fetch_pending_disaster_stops = AsyncMock(return_value=[])
+    okx.place_order = AsyncMock()
+    md = MagicMock(spec=MarketDataStore)
+    md.get_price_by_type.return_value = Decimal("100")
+    wf = MagicMock()
+    wf.active_pairs = ["BTC-USDT", "ETH-USDT"]
+    wf.ready = False
+    wf.swap_tickers = {}
+    wf.spot_tickers = {}
+
+    router = V31PortfolioRouter(cfg, okx, md, wf)
+    router.xsec_engine._avg_weights = {"BTC-USDT": 0.5, "ETH-USDT": -0.5}
+    router._reconcile_swap_deltas = AsyncMock()
+    router._sync_catastrophe_stops = AsyncMock()
+
+    await router.on_tick(time.time())
+    router._reconcile_swap_deltas.assert_not_awaited()
+    router._sync_catastrophe_stops.assert_awaited_once()
+
+    # Once wide_feed becomes ready, rebalance proceeds normally
+    wf.ready = True
+    wf.build_panel.return_value = _make_synthetic_panel(n_hours=50, n_coins=4)
+    await router.on_tick(time.time() + 10.0)
+    router._reconcile_swap_deltas.assert_awaited_once()
+
+
+def test_crowd_feed_late_ready_catches_up_same_hour():
+    cfg = load_bot_config("conf_okx_multi.yml").portfolio_v31
+    assert cfg is not None
+
+    panel = _make_synthetic_panel(n_hours=900, n_coins=18)
+    now_s = float(panel["index"][-1].timestamp())
+
+    okx = MagicMock()
+    okx.name = "okx_perpetual"
+    okx.account_positions = {}
+    okx.spot_trading_rules = {}
+    okx.trading_rules = {}
+    md = MagicMock(spec=MarketDataStore)
+    wf = MagicMock()
+    wf.active_pairs = list(panel["ret"].columns)
+    wf.ready = True
+    wf.build_panel.return_value = panel
+
+    crowd = MagicMock()
+    crowd.ready = False
+    crowd.glob_ls_matrix.return_value = panel["crowd_glob_ls"]
+    crowd.top_acc_ls_matrix.return_value = panel["crowd_top_acc_ls"]
+
+    router = V31PortfolioRouter(cfg, okx, md, wf, crowd_feed=crowd)
+    assert router.update_overlays(now_s) is True
+    assert router._last_overlay_hour is not None
+    assert router._crowd_overlay_hour is None
+    assert router.xsec_crowd_engine.current_weights == {}
+
+    # Subsequent call while crowd is still not ready -> no-op
+    assert router.update_overlays(now_s + 5.0) is False
+
+    # Crowd finishes loading within the SAME UTC hour -> catches up immediately
+    crowd.ready = True
+    assert router.update_overlays(now_s + 10.0) is True
+    assert router._crowd_overlay_hour == router._last_overlay_hour
+    assert len(router.xsec_crowd_engine.current_weights) > 0
+
+    # Further calls within the same UTC hour are now no-ops
+    assert router.update_overlays(now_s + 15.0) is False
+
+
+@pytest.mark.asyncio
+async def test_cancel_all_pending_orders_clears_inflight_swap_and_spot():
+    cfg = load_bot_config("conf_okx_multi.yml").portfolio_v31
+    assert cfg is not None
+
+    okx = MagicMock()
+    okx.cancel_order = AsyncMock(return_value=True)
+    okx.cancel_spot_order = AsyncMock(return_value=True)
+    md = MagicMock(spec=MarketDataStore)
+    wf = MagicMock()
+    wf.active_pairs = ["BTC-USDT", "ETH-USDT"]
+    wf.ready = True
+
+    router = V31PortfolioRouter(cfg, okx, md, wf)
+    swap_ord = TrackedOrder(
+        client_order_id="bnt-swap-1",
+        trading_pair="BTC-USDT",
+        trade_type=TradeType.BUY,
+        order_type=OrderType.LIMIT_MAKER,
+        amount=Decimal("0.01"),
+        price=Decimal("50000"),
+        state=OrderState.OPEN,
+    )
+    spot_ord = TrackedOrder(
+        client_order_id="bnt-spot-1",
+        trading_pair="ETH-USDT",
+        trade_type=TradeType.BUY,
+        order_type=OrderType.LIMIT_MAKER,
+        amount=Decimal("0.1"),
+        price=Decimal("2000"),
+        state=OrderState.OPEN,
+    )
+    router.pending_swap_orders["BTC-USDT"] = PendingNetOrder(
+        order=swap_ord, placed_at=time.time(), is_spot=False, trading_pair="BTC-USDT", target_qty_signed=Decimal("0.01"), timeout_s=12
+    )
+    router.pending_spot_orders["ETH-USDT"] = PendingNetOrder(
+        order=spot_ord, placed_at=time.time(), is_spot=True, trading_pair="ETH-USDT", target_qty_signed=Decimal("0.1"), timeout_s=12
+    )
+
+    cancelled = await router.cancel_all_pending_orders()
+    assert cancelled == 2
+    okx.cancel_order.assert_awaited_once_with("BTC-USDT", "bnt-swap-1")
+    okx.cancel_spot_order.assert_awaited_once_with("ETH-USDT", "bnt-spot-1")
+    assert router.pending_swap_orders == {}
+    assert router.pending_spot_orders == {}

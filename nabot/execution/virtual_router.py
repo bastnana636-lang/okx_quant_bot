@@ -674,6 +674,8 @@ class V31PortfolioRouter:
         self._disaster_synced: bool = False
         self._leverage_ready: Set[str] = set()
         self._last_overlay_hour: Optional[int] = None
+        self._crowd_overlay_hour: Optional[int] = None
+        self._overlay_debounce_logged: bool = False
         self._last_reconcile_ts: float = 0.0
         self._last_targets_swap: Dict[str, float] = {}
         self._last_targets_spot: Dict[str, float] = {}
@@ -806,6 +808,19 @@ class V31PortfolioRouter:
             return False
         latest_h = int((idx[-1] - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(hours=1))
         if self._last_overlay_hour == latest_h:
+            if (
+                self.cfg.xsec_crowd_weight > 0.0
+                and self.crowd_feed is not None
+                and self.crowd_feed.ready
+                and self._crowd_overlay_hour != latest_h
+            ):
+                cols_list = list(panel["ret"].columns)
+                panel["crowd_glob_ls"] = self.crowd_feed.glob_ls_matrix(idx, cols_list, now_s=now_s)
+                panel["crowd_top_acc_ls"] = self.crowd_feed.top_acc_ls_matrix(idx, cols_list, now_s=now_s)
+                self.xsec_crowd_engine.update(panel)
+                self._crowd_overlay_hour = latest_h
+                logger.info("V10 crowd_feed caught up within UTC hour %d (%d legs)", latest_h, len(self.xsec_crowd_engine.current_weights))
+                return True
             return False
         if self.onchain_feed is not None and (
             ("adr_act" in self.xsec_engine.factor_weights)
@@ -823,12 +838,15 @@ class V31PortfolioRouter:
         else:
             self.xsec_perp_carry_engine.clear_weights()
         if self.cfg.xsec_crowd_weight > 0.0 and self.crowd_feed is not None:
-            cols_list = list(panel["ret"].columns)
-            panel["crowd_glob_ls"] = self.crowd_feed.glob_ls_matrix(idx, cols_list, now_s=now_s)
-            panel["crowd_top_acc_ls"] = self.crowd_feed.top_acc_ls_matrix(idx, cols_list, now_s=now_s)
-            self.xsec_crowd_engine.update(panel)
+            if self.crowd_feed.ready:
+                cols_list = list(panel["ret"].columns)
+                panel["crowd_glob_ls"] = self.crowd_feed.glob_ls_matrix(idx, cols_list, now_s=now_s)
+                panel["crowd_top_acc_ls"] = self.crowd_feed.top_acc_ls_matrix(idx, cols_list, now_s=now_s)
+                self.xsec_crowd_engine.update(panel)
+                self._crowd_overlay_hour = latest_h
         else:
             self.xsec_crowd_engine.clear_weights()
+            self._crowd_overlay_hour = latest_h
         if self.cfg.tsmom_lo_weight > 0.0:
             self.tsmom_engine.update(panel)
         else:
@@ -952,6 +970,19 @@ class V31PortfolioRouter:
         # Reconcile deltas immediately on virtual book change, else every 5s
         if dirty or (now - self._last_reconcile_ts) >= 5.0:
             self._last_reconcile_ts = now
+            overlays_configured = (
+                self.cfg.total_xsec_weight > 0.0
+                or self.cfg.tsmom_lo_weight > 0.0
+                or self.carry_active
+            )
+            awaiting_wide_ready = overlays_configured and not self.wide_feed.ready
+            if awaiting_wide_ready and not self.virtual_pm.urgent_pairs:
+                if not self._overlay_debounce_logged:
+                    logger.info("V3.1 deferring portfolio rebalance until wide_feed is ready (preventing startup churn)")
+                    self._overlay_debounce_logged = True
+                await self._sync_catastrophe_stops()
+                return
+            self._overlay_debounce_logged = False
             target_swap, target_spot = self.compute_scaled_targets(now, equity)
             await self._reconcile_swap_deltas(now, target_swap)
             if self.carry_active or self.managed_spot_qty:
@@ -959,6 +990,25 @@ class V31PortfolioRouter:
             await self._sync_catastrophe_stops()
             if dirty:
                 self.save_state()
+
+    async def cancel_all_pending_orders(self) -> int:
+        """Cancel all in-flight router SWAP and SPOT pending orders on shutdown."""
+        cancelled = 0
+        for is_spot, book in ((False, self.pending_swap_orders), (True, self.pending_spot_orders)):
+            for pair, pno in list(book.items()):
+                ord_ = pno.order
+                if ord_.is_done:
+                    continue
+                try:
+                    if is_spot:
+                        await self.okx.cancel_spot_order(pair, ord_.client_order_id)
+                    else:
+                        await self.okx.cancel_order(pair, ord_.client_order_id)
+                    cancelled += 1
+                except Exception as exc:
+                    logger.warning("V3.1 shutdown cancel %s %s failed: %s", pair, ord_.client_order_id, exc)
+            book.clear()
+        return cancelled
 
     async def _ensure_pair_leverage(self, pair: str) -> bool:
         if pair in self._leverage_ready:

@@ -412,15 +412,15 @@ class TradingEngine:
                     cooldown_s=60.0,
                 )
             await self.position_manager.sync_disaster_stops()
-            if hasattr(self.position_manager, "reconcile_startup_orders"):
-                try:
-                    cleaned = await self.position_manager.reconcile_startup_orders()
-                    if cleaned:
-                        logger.info("Cancelled %d orphan Nabot open order(s) on startup", cleaned)
-                except Exception as exc:
-                    logger.warning("Startup open-order reconciliation warning: %s", exc)
         else:
             recovered = len(self.v31_router.virtual_pm.books)
+        if hasattr(self.position_manager, "reconcile_startup_orders"):
+            try:
+                cleaned = await self.position_manager.reconcile_startup_orders()
+                if cleaned:
+                    logger.info("Cancelled %d orphan Nabot open order(s) on startup", cleaned)
+            except Exception as exc:
+                logger.warning("Startup open-order reconciliation warning: %s", exc)
         self._running = True
         self._started_at = time.time()
         self._last_reconcile = self._started_at
@@ -506,6 +506,17 @@ class TradingEngine:
                 logger.info("Cancelled %d unfilled entry order(s) during shutdown", cancelled)
         except Exception:
             logger.exception("Error cancelling entry orders during shutdown")
+        if self.v31_router is not None:
+            try:
+                cancelled_v31 = await self.v31_router.cancel_all_pending_orders()
+                if cancelled_v31:
+                    logger.info("Cancelled %d in-flight V3.1 router order(s) during shutdown", cancelled_v31)
+            except Exception:
+                logger.exception("Error cancelling V3.1 router pending orders during shutdown")
+            try:
+                self.v31_router.save_state()
+            except Exception:
+                logger.exception("Error persisting final V3.1 router state during shutdown")
         try:
             await self.market_data.stop()
         except Exception:
