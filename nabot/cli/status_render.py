@@ -540,8 +540,12 @@ def _render_portfolio_cockpit(
     max_lev = _to_float(vt.get("max_gross_lev")) or 3.5
 
     # --- 1. Top Status Banner & Risk Telemetry ---
+    is_paused = bool(health.get("paused"))
+    pause_reason = str(health.get("pause_reason") or "").strip()
     if not running:
         badge = pal.bold_red("● STOPPED")
+    elif is_paused:
+        badge = pal.bold_yellow("● PAUSED")
     elif issues:
         badge = pal.bold_yellow("● DEGRADED")
     else:
@@ -675,9 +679,64 @@ def _render_portfolio_cockpit(
         cr_u = int(crowd.get("universe_size") or 0)
         cr_ts = _to_float(crowd.get("last_refresh_ts"))
         cr_age = f" ({_fmt_duration(max(0.0, now_ts - cr_ts))} ago)" if cr_ts else ""
+        cr_src = str(crowd.get("source_mode") or "").strip()
+        cr_src_tag = f" [{cr_src}]" if cr_src else ""
+        cr_deg_s = _to_float(crowd.get("degraded_s")) or 0.0
+        cr_deg_tag = f" down {_fmt_duration(cr_deg_s)}" if (not cr_ready and cr_deg_s > 0) else ""
         cr_txt = f"glob {cr_g}/{cr_u} · top {cr_t}/{cr_u}"
-        cr_status = pal.green("READY") if cr_ready else pal.yellow("STALE/DEGRADED (0.0x)")
+        cr_status = (
+            pal.green(f"READY{cr_src_tag}")
+            if (cr_ready and cr_src != "okx_fallback")
+            else (pal.yellow(f"READY{cr_src_tag}") if cr_ready else pal.yellow(f"STALE/DEGRADED{cr_src_tag}{cr_deg_tag} (0.0x)"))
+        )
         overview_lines.append(f"  {pal.dim('Crowd   ')}  {cr_status}{pal.dim(cr_age)} · {pal.white(cr_txt)}")
+    erc = v31.get("erc") if isinstance(v31.get("erc"), dict) else None
+    if erc is not None:
+        erc_en = bool(erc.get("enabled"))
+        erc_sh = bool(erc.get("shadow_enabled"))
+        if erc_en:
+            erc_mode = pal.bold_cyan("LIVE")
+        elif erc_sh:
+            erc_mode = pal.cyan("SHADOW")
+        else:
+            erc_mode = pal.dim("OFF")
+        mults = erc.get("multipliers") or {}
+        if isinstance(mults, dict) and mults:
+            label_map = {
+                "core": "core",
+                "xsec_adr": "adr",
+                "xsec_struct": "struct",
+                "xsec_pcarry": "pcarry",
+                "xsec_crowd": "crowd",
+                "carry": "carry",
+            }
+            m_parts = [f"{label_map.get(k, k)}={float(v):.2f}" for k, v in mults.items() if v is not None]
+            m_str = " ".join(m_parts)
+        else:
+            m_str = "-"
+        overview_lines.append(f"  {pal.dim('ERC     ')}  {erc_mode} · {pal.white(m_str)}")
+    peak_eq = _to_float(health.get("peak_equity_usd"))
+    dd_lim_q = _to_float(health.get("max_global_drawdown_quote"))
+    dd_lim_pct = _to_float(health.get("max_global_drawdown_pct"))
+    if (peak_eq and peak_eq > 0 and equity_usd and equity_usd > 0) and (dd_lim_q or dd_lim_pct):
+        dd_q = max(0.0, peak_eq - equity_usd)
+        dd_p = (dd_q / peak_eq * 100.0) if peak_eq > 0 else 0.0
+        lim_parts: List[str] = []
+        if dd_lim_q:
+            lim_parts.append(f"-${dd_lim_q:,.0f}")
+        if dd_lim_pct:
+            lim_parts.append(f"-{dd_lim_pct * 100.0:.1f}%")
+        dd_txt = f"-${dd_q:,.2f} (-{dd_p:.2f}%) / {' | '.join(lim_parts)}"
+        if health.get("drawdown_halted"):
+            dd_cell = pal.bold_red(f"HALTED  {dd_txt}")
+        else:
+            near_pct = bool(dd_lim_pct) and (dd_p / (dd_lim_pct * 100.0) >= 0.70)
+            near_q = bool(dd_lim_q) and (dd_q / dd_lim_q >= 0.70)
+            dd_cell = pal.yellow(dd_txt) if (near_pct or near_q) else pal.white(dd_txt)
+        overview_lines.append(f"  {pal.dim('DDGuard ')}  {dd_cell} {pal.dim(f'(peak ${peak_eq:,.2f})')}")
+    if is_paused:
+        p_txt = pause_reason or "manual"
+        overview_lines.append(f"  {pal.dim('Paused  ')}  {pal.bold_yellow(f'close-only ({p_txt})')}")
     if health:
         overview_lines.append(f"  {pal.dim('Health  ')}  {_render_health_line(health, pal)}{health_extra}")
     else:

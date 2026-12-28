@@ -109,6 +109,20 @@ def collect_24h_stats(ledger: Any) -> Dict[str, Any]:
             ) if fundings else 0.0
         except Exception:
             logger.debug("Failed to query 24h funding for daily report", exc_info=True)
+    if hasattr(ledger, "get_execution_tca_summary"):
+        try:
+            tca = ledger.get_execution_tca_summary(days=1.0)
+            if isinstance(tca, dict) and int(tca.get("total_orders") or 0) > 0:
+                stats["tca"] = tca
+        except Exception:
+            logger.debug("Failed to query 24h TCA for daily report", exc_info=True)
+    if hasattr(ledger, "get_sleeve_attribution"):
+        try:
+            attr = ledger.get_sleeve_attribution(days=1.0)
+            if isinstance(attr, dict) and attr:
+                stats["sleeve_attribution"] = attr
+        except Exception:
+            logger.debug("Failed to query 24h sleeve attribution for daily report", exc_info=True)
     return stats
 
 
@@ -153,6 +167,22 @@ def format_daily_report(
         lines.append(
             f"\n近24h成交: {trades} 笔 | 额 {vol:,.1f} | 手续费 {fees:.2f} | 资金费 {funding:+.2f} USDT"
         )
+        tca = stats_24h.get("tca")
+        if isinstance(tca, dict) and int(tca.get("total_orders") or 0) > 0:
+            mf_rate = tca.get("maker_fill_rate")
+            ws_bps = tca.get("weighted_slippage_bps")
+            mf_s = f"{float(mf_rate) * 100:.1f}%" if mf_rate is not None else "n/a"
+            ws_s = f"{float(ws_bps):+.2f}bps" if ws_bps is not None else "n/a"
+            lines.append(f"近24h执行TCA: Maker率 {mf_s} | 加权滑点 {ws_s} | 订单 {int(tca['total_orders'])}")
+        attr = stats_24h.get("sleeve_attribution")
+        if isinstance(attr, dict) and attr:
+            parts = [
+                f"{k} {float(v.get('pnl_usd', 0.0)):+.2f}"
+                for k, v in sorted(attr.items())
+                if abs(float(v.get("pnl_usd", 0.0))) >= 0.01 or k == "erc_shadow"
+            ]
+            if parts:
+                lines.append("近24h Sleeve归因: " + " | ".join(parts[:8]))
 
     # Compact health summary
     health = snapshot.get("health") or {}

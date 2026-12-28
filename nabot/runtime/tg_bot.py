@@ -8,9 +8,11 @@ ledger, and local rotating logs — zero extra OKX API calls and zero trading mu
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
+import secrets
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -250,6 +252,9 @@ def format_status_message(
 
     if health.get("drawdown_halted"):
         lines.append("🚨 回撤熔断已触发 (drawdown_halted=true)")
+    if health.get("paused"):
+        reason = health.get("pause_reason") or "manual"
+        lines.append(f"⏸️ PAUSED (只平不开): {reason}")
 
     v31 = snapshot.get("v31_portfolio") if isinstance(snapshot.get("v31_portfolio"), dict) else None
     if v31:
@@ -337,6 +342,33 @@ def format_pnl_message(snapshot: Dict[str, Any], *, bot_name: str, ledger: Any =
                 f"\n• {label}: {st['trades']} 笔 | 成交额 ${st['volume']:,.1f}\n"
                 f"  手续费 -{st['fees']:.2f} | 资金费 {st['funding']:+.2f} | 净费率 {net_cost:+.2f} USDT"
             )
+        if hasattr(ledger, "get_sleeve_attribution"):
+            try:
+                attr = ledger.get_sleeve_attribution(days=7.0)
+                if isinstance(attr, dict) and attr:
+                    a_lines = ["\n• 7d Sleeve归因:"]
+                    for sl, vals in sorted(attr.items()):
+                        a_lines.append(
+                            f"  {sl}: {float(vals.get('pnl_usd', 0.0)):+.2f} USDT "
+                            f"(cum {float(vals.get('cum_pnl_usd', 0.0)):+.2f})"
+                        )
+                    lines.extend(a_lines)
+            except Exception:
+                logger.debug("Failed to query sleeve attribution for /pnl", exc_info=True)
+        if hasattr(ledger, "get_execution_tca_summary"):
+            try:
+                tca = ledger.get_execution_tca_summary(days=7.0)
+                if isinstance(tca, dict) and int(tca.get("total_orders") or 0) > 0:
+                    mf = tca.get("maker_fill_rate")
+                    ws = tca.get("weighted_slippage_bps")
+                    mf_s = f"{float(mf) * 100:.1f}%" if mf is not None else "n/a"
+                    ws_s = f"{float(ws):+.2f}bps" if ws is not None else "n/a"
+                    lines.append(
+                        f"\n• 7d 执行TCA: {int(tca['total_orders'])} 单 | Maker率 {mf_s} | "
+                        f"超时 {int(tca.get('maker_timeouts') or 0)} | 加权滑点 {ws_s}"
+                    )
+            except Exception:
+                logger.debug("Failed to query execution TCA for /pnl", exc_info=True)
     else:
         lines.append("\n（未挂载账本数据库，无法查询历史成交与资金费）")
 
@@ -391,11 +423,14 @@ def format_logs_message(
 
 def format_help_message(bot_name: str) -> str:
     return (
-        f"🤖 [{bot_name}] 可用命令（只读）:\n"
+        f"🤖 [{bot_name}] 可用命令:\n"
         "/pos - 当前净持仓、浮盈亏、Carry 现货与虚拟子账本\n"
         "/status - 权益、WS/对账健康、SL Guards、OnChain Gate 与组合概览\n"
-        "/pnl - 今日/近 7 天/累计成交、手续费、资金费与回撤\n"
+        "/pnl - 今日/近 7 天/累计成交、手续费、资金费、Sleeve 归因与 TCA\n"
         "/logs [all] [条数] - 最近 WARNING/ERROR 日志（默认 15 条）\n"
+        "/pause [原因] - 暂停开新仓（只平不开，保留止损保护）\n"
+        "/resume - 恢复正常开仓\n"
+        "/flatten - 紧急全平（两步确认：/flatten CONFIRM <口令>）\n"
         "/help - 显示此帮助"
     )
 
@@ -432,6 +467,9 @@ class TelegramCommandListener:
         ledger: Any = None,
         thread_id: Optional[int] = None,
         started_at: Optional[float] = None,
+        on_pause: Optional[Callable[[str], Any]] = None,
+        on_resume: Optional[Callable[[], Any]] = None,
+        on_flatten: Optional[Callable[[str], Any]] = None,
     ):
         self.bot_name = bot_name
         self.token = token.strip()
@@ -440,6 +478,11 @@ class TelegramCommandListener:
         self.snapshot_provider = snapshot_provider
         self.ledger = ledger
         self.started_at = started_at
+        self.on_pause = on_pause
+        self.on_resume = on_resume
+        self.on_flatten = on_flatten
+        self._flatten_token: Optional[str] = None
+        self._flatten_token_exp: float = 0.0
         self._offset: Optional[int] = None
         self._stop_event = asyncio.Event()
         self._task: Optional[asyncio.Task[None]] = None
@@ -581,6 +624,56 @@ class TelegramCommandListener:
             return format_help_message(self.bot_name)
         return None
 
+    async def _build_reply_async(self, command: str, arg: str = "") -> Optional[str]:
+        if command == "/pause":
+            if self.on_pause is None:
+                return f"⏸️ [{self.bot_name}] 当前实例未挂载 pause 回调。"
+            reason = arg.strip() or "telegram"
+            res = self.on_pause(reason)
+            if inspect.isawaitable(res):
+                await res
+            return f"⏸️ [{self.bot_name}] 已进入 PAUSED 模式（只平不开）。原因: {reason}"
+        if command == "/resume":
+            if self.on_resume is None:
+                return f"▶️ [{self.bot_name}] 当前实例未挂载 resume 回调。"
+            res = self.on_resume()
+            if inspect.isawaitable(res):
+                await res
+            return f"▶️ [{self.bot_name}] 已恢复正常运行。"
+        if command == "/flatten":
+            if self.on_flatten is None:
+                return f"🚨 [{self.bot_name}] 当前实例未挂载 flatten 回调。"
+            parts = arg.strip().split()
+            now_s = time.time()
+            if len(parts) >= 2 and parts[0].upper() == "CONFIRM":
+                tok = parts[1].strip()
+                if self._flatten_token and tok == self._flatten_token and now_s <= self._flatten_token_exp:
+                    self._flatten_token = None
+                    self._flatten_token_exp = 0.0
+                    reason = " ".join(parts[2:]).strip() or "telegram"
+                    res = self.on_flatten(reason)
+                    if inspect.isawaitable(res):
+                        summary = await res
+                    else:
+                        summary = res
+                    if isinstance(summary, dict):
+                        return (
+                            f"🚨 [{self.bot_name}] 紧急全平已执行:\n"
+                            f"撤单: {summary.get('cancelled_orders', 0)} | "
+                            f"平合约: {len(summary.get('closed_swaps') or [])} | "
+                            f"平现货: {len(summary.get('closed_spots') or [])} | "
+                            f"错误: {len(summary.get('errors') or [])}"
+                        )
+                    return f"🚨 [{self.bot_name}] 紧急全平指令已提交。"
+                return f"⚠️ [{self.bot_name}] 确认口令无效或已过期，请重新发送 /flatten。"
+            self._flatten_token = secrets.token_hex(3).upper()
+            self._flatten_token_exp = now_s + 60.0
+            return (
+                f"⚠️ [{self.bot_name}] 危险操作：紧急全平将撤销所有挂单、市价平掉全部受管合约与 Carry 现货并停机！\n"
+                f"请在 60 秒内发送：\n/flatten CONFIRM {self._flatten_token}"
+            )
+        return self.build_reply(command, arg=arg)
+
     async def handle_update(
         self,
         update: Dict[str, Any],
@@ -601,7 +694,7 @@ class TelegramCommandListener:
         cmd, arg = parse_command_and_arg(str(msg.get("text") or ""))
         if cmd is None:
             return False
-        reply = self.build_reply(cmd, arg=arg)
+        reply = await self._build_reply_async(cmd, arg=arg)
         if not reply:
             return False
         msg_thread_id = msg.get("message_thread_id") or self.thread_id

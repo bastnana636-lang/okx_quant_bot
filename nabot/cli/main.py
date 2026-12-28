@@ -859,6 +859,109 @@ def setup_cmd(
     ensure(replace_keys=replace_keys)
 
 
+@app.command("tca")
+def tca(
+    days: float = typer.Option(7.0, "--days", help="Lookback window in days."),
+    db: Optional[str] = typer.Option(None, "--db", help="Optional explicit SQLite DB path."),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Show execution Transaction Cost Analysis (Maker fill rate, timeouts, slippage bps)."""
+    resolved = db or bot_state.resolve_db_path()
+    if not resolved or not Path(resolved).is_file():
+        typer.echo(f"SQLite ledger not found: {resolved or '(none)'}", err=True)
+        raise typer.Exit(ExitCode.ERROR)
+    ledger = LedgerDB(db_path=resolved)
+    try:
+        summary = ledger.get_execution_tca_summary(days=days)
+    finally:
+        ledger.close()
+    if as_json:
+        typer.echo(json.dumps(summary, indent=2))
+        return
+    typer.echo(f"Execution TCA (last {days:g}d) — db={resolved}")
+    if int(summary.get("total_orders") or 0) == 0:
+        typer.echo("  No ExecutionTca rows recorded yet.")
+        return
+    mf = summary.get("maker_fill_rate")
+    ws = summary.get("weighted_slippage_bps")
+    avg_s = summary.get("avg_slippage_bps")
+    lat = summary.get("avg_latency_ms")
+    typer.echo(f"  Orders: {summary['total_orders']} (filled: {summary['filled_orders']})")
+    typer.echo(
+        f"  Maker: {summary['maker_fills']}/{summary['maker_attempts']} "
+        f"({f'{mf*100:.1f}%' if mf is not None else 'n/a'}) | timeouts: {summary['maker_timeouts']}"
+    )
+    typer.echo(
+        f"  Slippage: weighted={f'{ws:+.2f}bps' if ws is not None else 'n/a'} | "
+        f"avg={f'{avg_s:+.2f}bps' if avg_s is not None else 'n/a'}"
+    )
+    typer.echo(
+        f"  Notional: ${summary['total_notional_usd']:,.2f} | "
+        f"Fees: ${summary['total_fee_usd']:,.4f} | "
+        f"Avg latency: {f'{lat:.1f}ms' if lat is not None else 'n/a'}"
+    )
+
+
+@app.command("attribution")
+def attribution(
+    days: float = typer.Option(7.0, "--days", help="Lookback window in days."),
+    db: Optional[str] = typer.Option(None, "--db", help="Optional explicit SQLite DB path."),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Show hourly mark-to-market PnL attribution per virtual sleeve (including erc_shadow)."""
+    resolved = db or bot_state.resolve_db_path()
+    if not resolved or not Path(resolved).is_file():
+        typer.echo(f"SQLite ledger not found: {resolved or '(none)'}", err=True)
+        raise typer.Exit(ExitCode.ERROR)
+    ledger = LedgerDB(db_path=resolved)
+    try:
+        data = ledger.get_sleeve_attribution(days=days)
+    finally:
+        ledger.close()
+    if as_json:
+        typer.echo(json.dumps(data, indent=2))
+        return
+    typer.echo(f"Sleeve Attribution (last {days:g}d) — db={resolved}")
+    if not data:
+        typer.echo("  No SleeveAttribution rows recorded yet.")
+        return
+    for sleeve, vals in sorted(data.items()):
+        typer.echo(
+            f"  {sleeve:<14} pnl={vals['pnl_usd']:+10.2f} USDT | "
+            f"cum={vals['cum_pnl_usd']:+10.2f} | avg_gross=${vals['avg_gross_usd']:10,.2f} | "
+            f"hours={vals['hours']}"
+        )
+
+
+@app.command("pause")
+def pause_cmd(
+    reason: str = typer.Option("cli", "--reason", help="Optional reason recorded in pause.req."),
+) -> None:
+    """Enter PAUSED close-only mode (no new entries; exits and disaster stops stay active)."""
+    bot_state.set_paused(reason)
+    typer.echo(f"PAUSE requested (reason={reason!r}). Engine will stop opening new entries on next tick.")
+
+
+@app.command("resume")
+def resume_cmd() -> None:
+    """Clear PAUSED mode and resume normal trading."""
+    bot_state.clear_paused()
+    typer.echo("RESUME requested. Engine will resume normal trading on next tick.")
+
+
+@app.command("flatten")
+def flatten_cmd(
+    yes: bool = typer.Option(False, "--yes", help="Confirm emergency cancel-all + market-close + stop."),
+    reason: str = typer.Option("cli", "--reason", help="Optional reason recorded in flatten.req."),
+) -> None:
+    """Emergency flatten: cancel all pending orders, market-close all managed SWAPs & Carry SPOT, and stop."""
+    if not yes:
+        typer.echo("Refusing to flatten without --yes.", err=True)
+        raise typer.Exit(ExitCode.ERROR)
+    bot_state.request_flatten(reason)
+    typer.echo(f"FLATTEN requested (reason={reason!r}). Engine will cancel orders, close all managed legs, and stop.")
+
+
 def main() -> None:
     app()
 

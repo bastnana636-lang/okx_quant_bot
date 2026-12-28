@@ -52,6 +52,7 @@ CANDLE_HEALTH_INTERVAL_S = 300.0
 TICK_LAG_WARN_S = 2.0
 WS_DISCONNECT_ALERT_S = 60.0
 SL_GUARD_MISMATCH_ALERT_S = 60.0
+CROWD_DEGRADED_ALERT_S = 6 * 3600.0
 EQUITY_SAMPLE_INTERVAL_S = 30.0
 RECONCILE_FAIL_ALERT_STREAK = 3
 DRAWDOWN_STATE_KEY = "drawdown_state"
@@ -231,6 +232,11 @@ class TradingEngine:
         self._stop_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
         self._running = False
+        self._paused: bool = bot_state.is_paused()
+        self._pause_reason: str = bot_state.read_pause_reason()
+        if self.v31_router is not None:
+            self.v31_router.paused = self._paused
+        self._crowd_degraded_alerted: bool = False
         self._exit_code: int = 0
         self._drawdown_halted: bool = False
         self._max_global_pnl = Decimal("0")
@@ -436,6 +442,9 @@ class TradingEngine:
                 snapshot_provider=lambda: self.build_snapshot(running=self._running),
                 ledger=self.ledger,
                 started_at=self._started_at,
+                on_pause=lambda reason: self.set_paused(True, reason=reason),
+                on_resume=lambda: self.set_paused(False),
+                on_flatten=self.emergency_flatten,
             )
             self._tg_listener.start()
         if self.alerts.enabled:
@@ -551,6 +560,65 @@ class TradingEngine:
             logger.exception("Error closing LedgerDB")
         bot_state.clear_stop_request()
 
+    def set_paused(self, paused: bool, reason: str = "") -> None:
+        self._paused = bool(paused)
+        if self._paused:
+            self._pause_reason = (reason or "manual").strip()
+            bot_state.set_paused(self._pause_reason)
+            if self.v31_router is not None:
+                self.v31_router.paused = True
+            self.alerts.notify(
+                "WARNING",
+                "Nabot entered PAUSED mode (close-only)",
+                f"reason={self._pause_reason}",
+                dedup_key="engine_paused",
+                cooldown_s=10.0,
+            )
+            logger.warning("Engine paused (close-only): %s", self._pause_reason)
+        else:
+            self._pause_reason = ""
+            bot_state.clear_paused()
+            if self.v31_router is not None:
+                self.v31_router.paused = False
+            self.alerts.notify(
+                "INFO",
+                "Nabot resumed normal trading",
+                f"name={self.name}",
+                dedup_key="engine_resumed",
+                cooldown_s=10.0,
+            )
+            logger.info("Engine resumed normal trading")
+
+    async def emergency_flatten(self, reason: str = "") -> Dict[str, Any]:
+        """Pause, cancel all pending orders, close all managed positions, alert, and stop."""
+        self.set_paused(True, reason=reason or "flatten")
+        bot_state.clear_flatten_request()
+        summary: Dict[str, Any] = {
+            "cancelled_orders": 0,
+            "closed_swaps": [],
+            "closed_spots": [],
+            "errors": [],
+        }
+        if self.v31_router is not None:
+            summary = await self.v31_router.emergency_flatten(reason=reason)
+        else:
+            for pair in list(self.position_manager.active_positions.keys()):
+                try:
+                    await self.position_manager.stop_position(pair, close_type=CloseType.EARLY_STOP)
+                    summary["closed_swaps"].append(pair)
+                except Exception as exc:
+                    summary["errors"].append(f"{pair}: {exc}")
+        self.alerts.notify(
+            "CRITICAL",
+            f"Emergency flatten executed ({reason or 'manual'})",
+            f"cancelled={summary.get('cancelled_orders', 0)} swaps={len(summary.get('closed_swaps') or [])} "
+            f"spots={len(summary.get('closed_spots') or [])} errors={len(summary.get('errors') or [])}",
+            dedup_key="emergency_flatten",
+            cooldown_s=5.0,
+        )
+        self.request_stop()
+        return summary
+
     def _build_health(self, now: float) -> Dict[str, Any]:
         self._prune_order_failures(now)
         streams = {
@@ -609,9 +677,12 @@ class TradingEngine:
             "order_failures_1h": len(self._order_failure_ts),
             "server_time_offset_s": round(self.okx.auth.time_offset_s, 3),
             "drawdown_halted": self._drawdown_halted,
+            "paused": self._paused,
+            "pause_reason": self._pause_reason,
             "sl_guards": {"guarded": len(open_pairs & guarded_pairs), "total": len(open_pairs)},
             "peak_equity_usd": float(self._max_global_equity_usd) if self._max_global_equity_usd > 0 else None,
-            "max_global_drawdown_quote": self.bot_config.max_global_drawdown_quote,
+            "max_global_drawdown_quote": getattr(self.bot_config, "max_global_drawdown_quote", None),
+            "max_global_drawdown_pct": getattr(self.bot_config, "max_global_drawdown_pct", None),
         }
 
     def build_snapshot(self, *, running: bool) -> Dict[str, Any]:
@@ -671,9 +742,10 @@ class TradingEngine:
             bot_state.write_status(self.build_snapshot(running=running))
 
     async def _check_drawdown_limits(self) -> None:
-        max_ctrl_dd = self.bot_config.max_controller_drawdown_quote
-        max_glob_dd = self.bot_config.max_global_drawdown_quote
-        if not max_ctrl_dd and not max_glob_dd:
+        max_ctrl_dd = getattr(self.bot_config, "max_controller_drawdown_quote", None)
+        max_glob_dd = getattr(self.bot_config, "max_global_drawdown_quote", None)
+        max_glob_dd_pct = getattr(self.bot_config, "max_global_drawdown_pct", None)
+        if not max_ctrl_dd and not max_glob_dd and not max_glob_dd_pct:
             return
         if self._drawdown_halted:
             self._exit_code = EXIT_DRAWDOWN_HALT
@@ -709,31 +781,39 @@ class TradingEngine:
                     if active is not None and not active.is_trading:
                         await self.position_manager.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
 
-        if max_glob_dd:
+        if max_glob_dd or max_glob_dd_pct:
             cur_equity = self.okx.get_total_equity_usd() if hasattr(self.okx, "get_total_equity_usd") else Decimal("0")
             if self.v31_router is not None and cur_equity > 0:
                 if cur_equity > self._max_global_equity_usd:
                     self._max_global_equity_usd = cur_equity
                     state_dirty = True
-                elif (self._max_global_equity_usd - cur_equity) > Decimal(str(max_glob_dd)):
-                    logger.warning(
-                        "Global max equity drawdown reached (peak=%.2f cur=%.2f limit=%.2f); stopping engine",
-                        float(self._max_global_equity_usd),
-                        float(cur_equity),
-                        max_glob_dd,
-                    )
-                    self._drawdown_halted = True
-                    self._exit_code = EXIT_DRAWDOWN_HALT
-                    state_dirty = True
-                    self.alerts.notify(
-                        "CRITICAL",
-                        "Global max drawdown reached; halting engine",
-                        f"peak_eq={self._max_global_equity_usd:.2f} eq={cur_equity:.2f} limit={max_glob_dd}",
-                        dedup_key="global_drawdown",
-                        cooldown_s=60.0,
-                    )
-                    self.request_stop()
-            else:
+                else:
+                    dd_quote = self._max_global_equity_usd - cur_equity
+                    dd_pct = float(dd_quote / self._max_global_equity_usd) if self._max_global_equity_usd > 0 else 0.0
+                    hit_quote = bool(max_glob_dd) and dd_quote > Decimal(str(max_glob_dd))
+                    hit_pct = bool(max_glob_dd_pct) and dd_pct > float(max_glob_dd_pct)
+                    if hit_quote or hit_pct:
+                        logger.warning(
+                            "Global max equity drawdown reached (peak=%.2f cur=%.2f dd=%.2f/%.2f%% limit_q=%s limit_pct=%s); stopping engine",
+                            float(self._max_global_equity_usd),
+                            float(cur_equity),
+                            float(dd_quote),
+                            dd_pct * 100.0,
+                            max_glob_dd,
+                            max_glob_dd_pct,
+                        )
+                        self._drawdown_halted = True
+                        self._exit_code = EXIT_DRAWDOWN_HALT
+                        state_dirty = True
+                        self.alerts.notify(
+                            "CRITICAL",
+                            "Global max drawdown reached; halting engine",
+                            f"peak_eq={self._max_global_equity_usd:.2f} eq={cur_equity:.2f} dd_pct={dd_pct*100:.2f}% limit_q={max_glob_dd} limit_pct={max_glob_dd_pct}",
+                            dedup_key="global_drawdown",
+                            cooldown_s=60.0,
+                        )
+                        self.request_stop()
+            elif max_glob_dd:
                 if global_pnl > self._max_global_pnl:
                     self._max_global_pnl = global_pnl
                     state_dirty = True
@@ -782,6 +862,33 @@ class TradingEngine:
                 f"peak_1h={peak_eq:.2f} USDT current={eq:.2f} USDT delta={eq - peak_eq:+.2f} USDT",
                 dedup_key="equity_drop_1h",
                 cooldown_s=1800.0,
+            )
+
+    def _check_crowd_feed_alert(self, now: float) -> None:
+        cf = getattr(self, "crowd_feed", None)
+        if cf is None or not hasattr(cf, "get_status"):
+            return
+        st = cf.get_status(now)
+        if st.get("ready"):
+            if getattr(self, "_crowd_degraded_alerted", False):
+                self._crowd_degraded_alerted = False
+                self.alerts.notify(
+                    "RESOLVED",
+                    f"CrowdMetricsFeed recovered ({st.get('source_mode', 'ok')})",
+                    f"glob={st.get('glob_coins', 0)} top_acc={st.get('top_acc_coins', 0)}",
+                    dedup_key="crowd_feed_ok",
+                    cooldown_s=60.0,
+                )
+            return
+        degraded_s = float(st.get("degraded_s") or 0.0)
+        if degraded_s >= CROWD_DEGRADED_ALERT_S:
+            self._crowd_degraded_alerted = True
+            self.alerts.notify(
+                "WARNING",
+                f"CrowdMetricsFeed degraded for {degraded_s / 3600.0:.1f}h",
+                f"source={st.get('source_mode')} glob={st.get('glob_coins', 0)} top_acc={st.get('top_acc_coins', 0)} err={st.get('last_error')}",
+                dedup_key="crowd_feed_degraded",
+                cooldown_s=CROWD_DEGRADED_ALERT_S,
             )
 
     def _check_sl_guard_mismatch_alert(self, now: float) -> None:
@@ -994,16 +1101,28 @@ class TradingEngine:
         last_snap = time.monotonic()
         try:
             while not self._stop_event.is_set():
+                if bot_state.has_flatten_request():
+                    reason = bot_state.read_flatten_reason()
+                    logger.warning("Flatten request sentinel detected (reason=%r); executing emergency flatten", reason)
+                    await self.emergency_flatten(reason=reason)
+                    break
                 if bot_state.has_stop_request():
                     logger.info("Stop request sentinel detected; shutting down gracefully")
                     self.request_stop()
                     break
+                file_paused = bot_state.is_paused()
+                if file_paused != self._paused:
+                    self._paused = file_paused
+                    self._pause_reason = bot_state.read_pause_reason() if file_paused else ""
+                    if self.v31_router is not None:
+                        self.v31_router.paused = self._paused
                 t0 = time.monotonic()
                 now = time.time()
                 try:
                     if self.v31_router is None or not self.v31_router.cfg.virtual_books:
                         await self.position_manager.on_tick(now)
-                    await self.coordinator.on_tick(now)
+                    if not self._paused:
+                        await self.coordinator.on_tick(now)
                     if self.v31_router is not None:
                         await self.v31_router.on_tick(now)
                         if self.v31_feed is not None and (now - self._last_v31_refresh) >= 3600.0:
@@ -1036,6 +1155,7 @@ class TradingEngine:
                     self._check_ws_health_alerts(now)
                     self._check_equity_drop_alert(now)
                     self._check_sl_guard_mismatch_alert(now)
+                    self._check_crowd_feed_alert(now)
                 except asyncio.CancelledError:
                     raise
                 except Exception:

@@ -35,6 +35,7 @@ from nabot.strategy.v31_overlays import (
     V10_STRUCT_SLOW_FACTORS,
     ContinuousXsecEngine,
     DeltaNeutralCarryEngine,
+    ErcRiskParityController,
     EwmaVolTargetController,
     TsmomLongOnlyEngine,
     Xsec4TrancheEngine,
@@ -57,8 +58,12 @@ V31_STATE_KEY_OVERLAYS = "v31_overlays_state"
 V31_STATE_KEY_SPOT_LEDGER = "v31_carry_spot_ledger"
 V31_STATE_KEY_VOL_TARGET = "v31_vol_target_state"
 V31_STATE_KEY_PREMIUMS = "v31_premium_cache"
+V31_STATE_KEY_ATTRIBUTION = "v31_attribution_state"
+V31_STATE_KEY_ERC = "v31_erc_state"
 
 BOOK_KEYS = ("SWING", "CHOP_MR", "CHOP_B3", "CORE_TREND")
+ERC_SLEEVES = ("core", "xsec_adr", "xsec_struct", "xsec_pcarry", "xsec_crowd", "carry")
+ATTR_SLEEVES = ("core", "xsec_adr", "xsec_struct", "xsec_pcarry", "xsec_crowd", "tsmom", "carry")
 
 
 def book_key_for_mode(mode: str) -> str:
@@ -579,6 +584,10 @@ class PendingNetOrder:
     trading_pair: str
     target_qty_signed: Decimal
     timeout_s: int
+    signal_mid_price: Optional[Decimal] = None
+    intended_order_type: Optional[OrderType] = None
+    maker_timed_out: bool = False
+    repriced: bool = False
 
 
 class V31PortfolioRouter:
@@ -663,7 +672,15 @@ class V31PortfolioRouter:
             max_gross_lev=cfg.max_gross_lev,
             rebal_hours=cfg.vol_rebal_hours,
         )
+        self.erc_controller = ErcRiskParityController(
+            sleeves=ERC_SLEEVES,
+            halflife_days=cfg.erc_halflife_days,
+            rebal_hours=cfg.erc_rebal_hours,
+            min_mult=cfg.erc_min_mult,
+            max_mult=cfg.erc_max_mult,
+        )
 
+        self.paused: bool = False
         self.carry_active: bool = False
         self.account_level: Optional[int] = None
         # Exact SPOT holdings opened by Nabot's Carry sleeve (NEVER sell pre-existing user balances!)
@@ -683,6 +700,15 @@ class V31PortfolioRouter:
         self._last_equity_usd: float = 0.0
         self._last_raw_gross_lev: float = 0.0
         self._last_eff_gross_lev: float = 0.0
+        # Hourly attribution state (persisted to SQLite)
+        self._attr_last_hour: Optional[int] = None
+        self._attr_prev_swap_usd: Dict[str, Dict[str, float]] = {}
+        self._attr_prev_spot_usd: Dict[str, float] = {}
+        self._attr_prev_prices: Dict[str, float] = {}
+        self._attr_prev_spot_prices: Dict[str, float] = {}
+        self._attr_prev_equity: float = 0.0
+        self._attr_cum_pnl: Dict[str, float] = {}
+        self._attr_prev_erc_mults: Dict[str, float] = {s: 1.0 for s in ERC_SLEEVES}
 
     def is_managed_pair(self, trading_pair: str) -> bool:
         return (
@@ -747,6 +773,24 @@ class V31PortfolioRouter:
                 self.managed_spot_qty = {str(k): Decimal(str(v)) for k, v in spot.items() if Decimal(str(v)) > s_decimal_0}
             prems = self.ledger.get_runtime_state(V31_STATE_KEY_PREMIUMS) or {}
             self.wide_feed.import_premium_cache(prems)
+            erc_st = self.ledger.get_runtime_state(V31_STATE_KEY_ERC) or {}
+            if isinstance(erc_st, dict):
+                self.erc_controller.import_state(erc_st)
+            attr_st = self.ledger.get_runtime_state(V31_STATE_KEY_ATTRIBUTION) or {}
+            if isinstance(attr_st, dict):
+                lh = attr_st.get("last_hour")
+                self._attr_last_hour = int(lh) if lh is not None else None
+                self._attr_prev_swap_usd = {
+                    str(k): {str(pk): float(pv) for pk, pv in (v or {}).items()}
+                    for k, v in (attr_st.get("prev_swap_usd") or {}).items()
+                }
+                self._attr_prev_spot_usd = {str(k): float(v) for k, v in (attr_st.get("prev_spot_usd") or {}).items()}
+                self._attr_prev_prices = {str(k): float(v) for k, v in (attr_st.get("prev_prices") or {}).items()}
+                self._attr_prev_spot_prices = {str(k): float(v) for k, v in (attr_st.get("prev_spot_prices") or {}).items()}
+                self._attr_prev_equity = float(attr_st.get("prev_equity") or 0.0)
+                self._attr_cum_pnl = {str(k): float(v) for k, v in (attr_st.get("cum_pnl") or {}).items()}
+                if isinstance(attr_st.get("prev_erc_mults"), dict):
+                    self._attr_prev_erc_mults = {str(k): float(v) for k, v in attr_st["prev_erc_mults"].items()}
         except Exception:
             logger.exception("Failed to restore V3.1 portfolio state from SQLite")
 
@@ -772,6 +816,20 @@ class V31PortfolioRouter:
                 {p: str(q) for p, q in self.managed_spot_qty.items() if q > s_decimal_0},
             )
             self.ledger.set_runtime_state(V31_STATE_KEY_PREMIUMS, self.wide_feed.export_premium_cache())
+            self.ledger.set_runtime_state(V31_STATE_KEY_ERC, self.erc_controller.export_state())
+            self.ledger.set_runtime_state(
+                V31_STATE_KEY_ATTRIBUTION,
+                {
+                    "last_hour": self._attr_last_hour,
+                    "prev_swap_usd": self._attr_prev_swap_usd,
+                    "prev_spot_usd": self._attr_prev_spot_usd,
+                    "prev_prices": self._attr_prev_prices,
+                    "prev_spot_prices": self._attr_prev_spot_prices,
+                    "prev_equity": self._attr_prev_equity,
+                    "cum_pnl": self._attr_cum_pnl,
+                    "prev_erc_mults": self._attr_prev_erc_mults,
+                },
+            )
         except Exception:
             logger.exception("Failed to persist V3.1 portfolio state to SQLite")
 
@@ -871,8 +929,13 @@ class V31PortfolioRouter:
         tsmom_raw: Dict[str, float] = {}
         carry_raw: Dict[str, float] = {}
 
+        # Apply ERC 45d downside risk parity multipliers ONLY when erc_enabled is True
+        erc_mults = self.erc_controller.multipliers if self.cfg.erc_enabled else {}
+        def _em(sleeve: str) -> float:
+            return float(erc_mults.get(sleeve, 1.0)) if self.cfg.erc_enabled else 1.0
+
         # 1. Core 5m virtual sub-books (converted to signed USD notional using ref price)
-        core_w = float(self.cfg.core_weight)
+        core_w = float(self.cfg.core_weight) * _em("core")
         if core_w > 0.0:
             for pair, qty in self.virtual_pm.net_target_quantities().items():
                 px = self._ref_swap_price(pair)
@@ -887,10 +950,10 @@ class V31PortfolioRouter:
         xsec_pcarry_raw: Dict[str, float] = {}
         xsec_crowd_raw: Dict[str, float] = {}
         for eng, w_cfg, bucket in (
-            (self.xsec_engine, float(self.cfg.xsec_4tr_weight), xsec_adr_raw),
-            (self.xsec_struct_engine, float(self.cfg.xsec_struct_weight), xsec_struct_raw),
-            (self.xsec_perp_carry_engine, float(self.cfg.xsec_perp_carry_weight), xsec_pcarry_raw),
-            (self.xsec_crowd_engine, float(self.cfg.xsec_crowd_weight), xsec_crowd_raw),
+            (self.xsec_engine, float(self.cfg.xsec_4tr_weight) * _em("xsec_adr"), xsec_adr_raw),
+            (self.xsec_struct_engine, float(self.cfg.xsec_struct_weight) * _em("xsec_struct"), xsec_struct_raw),
+            (self.xsec_perp_carry_engine, float(self.cfg.xsec_perp_carry_weight) * _em("xsec_pcarry"), xsec_pcarry_raw),
+            (self.xsec_crowd_engine, float(self.cfg.xsec_crowd_weight) * _em("xsec_crowd"), xsec_crowd_raw),
         ):
             if w_cfg > 0.0:
                 for pair, wt in eng.current_weights.items():
@@ -908,7 +971,7 @@ class V31PortfolioRouter:
                 swap_notional[pair] = swap_notional.get(pair, 0.0) + val
 
         # 4. Delta-Neutral Carry (weight 0.30; Spot Long + Perp Short ONLY when carry_active)
-        car_w = float(self.cfg.carry_weight) if self.carry_active else 0.0
+        car_w = float(self.cfg.carry_weight) * _em("carry") if self.carry_active else 0.0
         if car_w > 0.0:
             spot_wt_map, perp_wt_map = self.carry_engine.current_weights()
             for pair, wt in spot_wt_map.items():
@@ -954,11 +1017,161 @@ class V31PortfolioRouter:
         }
         return target_swap_qty, target_spot_qty
 
+    def _clamp_target_reduce_only(self, pair: str, tgt_qty: Decimal, cur_qty: Decimal) -> Decimal:
+        """In pause mode, prevent target from increasing abs(pos) or flipping sign."""
+        if cur_qty == s_decimal_0:
+            return s_decimal_0
+        if cur_qty > s_decimal_0:
+            if tgt_qty <= s_decimal_0:
+                return s_decimal_0
+            return min(tgt_qty, cur_qty)
+        # cur_qty < 0
+        if tgt_qty >= s_decimal_0:
+            return s_decimal_0
+        return max(tgt_qty, cur_qty)
+
+    def _record_hourly_attribution_and_equity(self, now_s: float, equity_usd: float) -> bool:
+        """Persist hourly EquitySnapshot, SleeveAttribution, and update causal ERC state."""
+        if equity_usd <= 0.0:
+            return False
+        utc_hour = int(now_s // 3600.0)
+        if self._attr_last_hour is not None and utc_hour <= self._attr_last_hour:
+            return False
+
+        # Current mark prices for all pairs in previous or current books
+        pairs_needed = set(self._attr_prev_prices.keys()) | set(self._last_targets_swap.keys())
+        for mp in self._last_sleeve_swap_usd.values():
+            pairs_needed.update(mp.keys())
+        cur_prices: Dict[str, float] = {}
+        for pair in pairs_needed:
+            px = self._ref_swap_price(pair)
+            if px is not None and px > s_decimal_0:
+                cur_prices[pair] = float(px)
+
+        spot_pairs_needed = set(self._attr_prev_spot_prices.keys()) | set(self._last_targets_spot.keys())
+        cur_spot_prices: Dict[str, float] = {}
+        for pair in spot_pairs_needed:
+            px = self._ref_spot_price(pair)
+            if px is not None and px > s_decimal_0:
+                cur_spot_prices[pair] = float(px)
+
+        prev_eq = self._attr_prev_equity if self._attr_prev_equity > 0.0 else equity_usd
+        sleeve_exposures: Dict[str, Dict[str, float]] = {}
+        sleeve_returns_for_erc: Dict[str, float] = {}
+
+        if self._attr_last_hour is not None:
+            erc_shadow_pnl = 0.0
+            erc_shadow_gross = 0.0
+            erc_shadow_net = 0.0
+            for sleeve in ATTR_SLEEVES:
+                prev_book = self._attr_prev_swap_usd.get(sleeve) or {}
+                pnl_usd = 0.0
+                for pair, notional in prev_book.items():
+                    p0 = self._attr_prev_prices.get(pair)
+                    p1 = cur_prices.get(pair)
+                    if p0 and p1 and p0 > 0.0:
+                        pnl_usd += notional * ((p1 / p0) - 1.0)
+                if sleeve == "carry":
+                    for pair, spot_notional in self._attr_prev_spot_usd.items():
+                        s0 = self._attr_prev_spot_prices.get(pair)
+                        s1 = cur_spot_prices.get(pair)
+                        if s0 and s1 and s0 > 0.0:
+                            pnl_usd += spot_notional * ((s1 / s0) - 1.0)
+
+                cur_book = self._last_sleeve_swap_usd.get(sleeve) or {}
+                gross_u = sum(abs(v) for v in cur_book.values())
+                net_u = sum(cur_book.values())
+                if sleeve == "carry":
+                    gross_u += sum(abs(v) for v in self._last_targets_spot.values())
+                    net_u += sum(self._last_targets_spot.values())
+
+                h_ret = pnl_usd / prev_eq if prev_eq > 0.0 else 0.0
+                cum = self._attr_cum_pnl.get(sleeve, 0.0) + pnl_usd
+                self._attr_cum_pnl[sleeve] = cum
+                sleeve_exposures[sleeve] = {"gross_usd": round(gross_u, 2), "net_usd": round(net_u, 2)}
+                if sleeve in ERC_SLEEVES:
+                    sleeve_returns_for_erc[sleeve] = h_ret
+                    mult = float(self._attr_prev_erc_mults.get(sleeve, 1.0))
+                    erc_shadow_pnl += pnl_usd * mult
+                    erc_shadow_gross += gross_u * mult
+                    erc_shadow_net += net_u * mult
+
+                if self.ledger is not None and hasattr(self.ledger, "record_sleeve_attribution"):
+                    try:
+                        self.ledger.record_sleeve_attribution(
+                            hour_ts_s=utc_hour * 3600,
+                            sleeve=sleeve,
+                            gross_usd=gross_u,
+                            net_usd=net_u,
+                            hourly_pnl_usd=pnl_usd,
+                            hourly_ret=h_ret,
+                            cum_pnl_usd=cum,
+                        )
+                    except Exception:
+                        logger.debug("Failed to record sleeve attribution for %s", sleeve, exc_info=True)
+
+            if self.cfg.erc_shadow_enabled or self.cfg.erc_enabled:
+                new_mults = self.erc_controller.record_hourly_returns(utc_hour, sleeve_returns_for_erc)
+                self._attr_prev_erc_mults = dict(new_mults)
+                sh_cum = self._attr_cum_pnl.get("erc_shadow", 0.0) + erc_shadow_pnl
+                self._attr_cum_pnl["erc_shadow"] = sh_cum
+                sh_ret = erc_shadow_pnl / prev_eq if prev_eq > 0.0 else 0.0
+                if self.ledger is not None and hasattr(self.ledger, "record_sleeve_attribution"):
+                    try:
+                        self.ledger.record_sleeve_attribution(
+                            hour_ts_s=utc_hour * 3600,
+                            sleeve="erc_shadow",
+                            gross_usd=erc_shadow_gross,
+                            net_usd=erc_shadow_net,
+                            hourly_pnl_usd=erc_shadow_pnl,
+                            hourly_ret=sh_ret,
+                            cum_pnl_usd=sh_cum,
+                        )
+                    except Exception:
+                        logger.debug("Failed to record erc_shadow attribution", exc_info=True)
+        else:
+            for sleeve in ATTR_SLEEVES:
+                cur_book = self._last_sleeve_swap_usd.get(sleeve) or {}
+                gross_u = sum(abs(v) for v in cur_book.values())
+                net_u = sum(cur_book.values())
+                if sleeve == "carry":
+                    gross_u += sum(abs(v) for v in self._last_targets_spot.values())
+                    net_u += sum(self._last_targets_spot.values())
+                sleeve_exposures[sleeve] = {"gross_usd": round(gross_u, 2), "net_usd": round(net_u, 2)}
+
+        if self.ledger is not None and hasattr(self.ledger, "record_equity_snapshot"):
+            avail = float(self.okx.get_available_balance("USDT")) if hasattr(self.okx, "get_available_balance") else 0.0
+            upnl = sum(float(p.unrealized_pnl) for p in self.okx.account_positions.values() if p.amount != s_decimal_0)
+            try:
+                self.ledger.record_equity_snapshot(
+                    hour_ts_s=utc_hour * 3600,
+                    equity_usd=equity_usd,
+                    available_usdt=avail,
+                    gross_lev=self._last_eff_gross_lev,
+                    raw_gross_lev=self._last_raw_gross_lev,
+                    vol_scale=self.vol_target.last_scale,
+                    unrealized_pnl_usd=upnl,
+                    sleeve_exposures=sleeve_exposures,
+                    erc_multipliers=self.erc_controller.multipliers,
+                    timestamp_s=now_s,
+                )
+            except Exception:
+                logger.debug("Failed to record equity snapshot", exc_info=True)
+
+        # Roll baseline forward for next hour
+        self._attr_last_hour = utc_hour
+        self._attr_prev_swap_usd = {k: dict(v) for k, v in self._last_sleeve_swap_usd.items()}
+        self._attr_prev_spot_usd = dict(self._last_targets_spot)
+        self._attr_prev_prices = cur_prices
+        self._attr_prev_spot_prices = cur_spot_prices
+        self._attr_prev_equity = equity_usd
+        return True
+
     async def on_tick(self, now: float) -> None:
         self.virtual_pm.on_tick(now)
         dirty = self.virtual_pm.consume_dirty()
 
-        if self.update_overlays(now):
+        if not self.paused and self.update_overlays(now):
             dirty = True
 
         equity = self.okx.get_total_equity_usd()
@@ -975,7 +1188,7 @@ class V31PortfolioRouter:
                 or self.cfg.tsmom_lo_weight > 0.0
                 or self.carry_active
             )
-            awaiting_wide_ready = overlays_configured and not self.wide_feed.ready
+            awaiting_wide_ready = (not self.paused) and overlays_configured and not self.wide_feed.ready
             if awaiting_wide_ready and not self.virtual_pm.urgent_pairs:
                 if not self._overlay_debounce_logged:
                     logger.info("V3.1 deferring portfolio rebalance until wide_feed is ready (preventing startup churn)")
@@ -984,12 +1197,111 @@ class V31PortfolioRouter:
                 return
             self._overlay_debounce_logged = False
             target_swap, target_spot = self.compute_scaled_targets(now, equity)
+            if self.paused:
+                target_swap = {
+                    p: self._clamp_target_reduce_only(p, target_swap.get(p, s_decimal_0), self._current_net_swap_qty(p))
+                    for p in (set(target_swap.keys()) | {
+                        pos.trading_pair for pos in self.okx.account_positions.values()
+                        if pos.amount != s_decimal_0 and self.is_managed_pair(pos.trading_pair)
+                    })
+                }
+                target_spot = {
+                    p: min(target_spot.get(p, s_decimal_0), self.managed_spot_qty.get(p, s_decimal_0))
+                    for p in self.managed_spot_qty.keys()
+                }
             await self._reconcile_swap_deltas(now, target_swap)
             if self.carry_active or self.managed_spot_qty:
                 await self._reconcile_spot_deltas(now, target_spot)
             await self._sync_catastrophe_stops()
+            if equity > s_decimal_0 and self._record_hourly_attribution_and_equity(now, float(equity)):
+                dirty = True
             if dirty:
                 self.save_state()
+
+    async def emergency_flatten(self, reason: str = "") -> Dict[str, Any]:
+        """Cancel all pending orders, market-close all managed SWAPs and managed Carry SPOT legs."""
+        self.paused = True
+        errors: List[str] = []
+        cancelled = await self.cancel_all_pending_orders()
+        closed_swaps: List[str] = []
+        closed_spots: List[str] = []
+
+        for ex_pos in list(self.okx.account_positions.values()):
+            pair = ex_pos.trading_pair
+            if ex_pos.amount == s_decimal_0 or not self.is_managed_pair(pair):
+                continue
+            q_amt = self.okx.quantize_order_amount(pair, abs(ex_pos.amount))
+            if q_amt <= s_decimal_0:
+                continue
+            side = TradeType.SELL if ex_pos.amount > s_decimal_0 else TradeType.BUY
+            try:
+                await self.okx.place_order(
+                    trading_pair=pair,
+                    side=side,
+                    order_type=OrderType.MARKET,
+                    amount=q_amt,
+                    position_action=PositionAction.CLOSE,
+                    leverage=max(1, int(ex_pos.leverage or self.cfg.overlay_leverage)),
+                    reduce_only=True,
+                )
+                closed_swaps.append(f"{pair}:{side.name}:{q_amt}")
+            except Exception as exc:
+                msg = f"swap {pair}: {exc}"
+                errors.append(msg)
+                logger.error("Emergency flatten failed for %s", msg)
+
+        for pair, cur_managed in list(self.managed_spot_qty.items()):
+            if cur_managed <= s_decimal_0:
+                continue
+            base_ccy = pair.split("-", 1)[0]
+            avail_bal = self.okx.get_available_balance(base_ccy)
+            sell_cap = min(cur_managed, avail_bal)
+            q_amt = self.okx.quantize_spot_amount(pair, sell_cap)
+            if q_amt <= s_decimal_0:
+                continue
+            try:
+                await self.okx.place_spot_order(
+                    trading_pair=pair,
+                    side=TradeType.SELL,
+                    order_type=OrderType.MARKET,
+                    amount=q_amt,
+                    td_mode="cash",
+                )
+                closed_spots.append(f"{pair}:SELL:{q_amt}")
+                self.managed_spot_qty.pop(pair, None)
+            except Exception as exc:
+                msg = f"spot {pair}: {exc}"
+                errors.append(msg)
+                logger.error("Emergency flatten spot failed for %s", msg)
+
+        self.virtual_pm.books.clear()
+        self.xsec_engine._avg_weights.clear()
+        self.xsec_struct_engine.clear_weights()
+        self.xsec_perp_carry_engine.clear_weights()
+        self.xsec_crowd_engine.clear_weights()
+        self.tsmom_engine._cur_w.clear()
+
+        to_cancel = [(p, aid) for p, (aid, _) in self.disaster_algos.items() if not aid.startswith("external:")]
+        if to_cancel:
+            try:
+                await self.okx.cancel_algo_orders(to_cancel)
+            except Exception as exc:
+                errors.append(f"algos: {exc}")
+        self.disaster_algos.clear()
+        self._last_targets_swap.clear()
+        self._last_targets_spot.clear()
+        self._last_sleeve_swap_usd.clear()
+        self.save_state()
+        logger.warning(
+            "Emergency flatten executed (reason=%r): cancelled=%d swaps=%d spots=%d errors=%d",
+            reason, cancelled, len(closed_swaps), len(closed_spots), len(errors),
+        )
+        return {
+            "cancelled_orders": cancelled,
+            "closed_swaps": closed_swaps,
+            "closed_spots": closed_spots,
+            "errors": errors,
+        }
 
     async def cancel_all_pending_orders(self) -> int:
         """Cancel all in-flight router SWAP and SPOT pending orders on shutdown."""
@@ -1023,11 +1335,61 @@ class V31PortfolioRouter:
         logger.warning("V3.1 set_leverage(%s, %dx) failed: %s", pair, self.cfg.overlay_leverage, msg)
         return False
 
+    def _record_order_tca(self, pno: PendingNetOrder, now: float) -> None:
+        if self.ledger is None or not hasattr(self.ledger, "record_execution_tca"):
+            return
+        ord_ = pno.order
+        sig_mid = float(pno.signal_mid_price) if (pno.signal_mid_price is not None and pno.signal_mid_price > s_decimal_0) else 0.0
+        filled_qty = float(ord_.executed_amount_base or s_decimal_0)
+        req_qty = float(ord_.amount or s_decimal_0)
+        avg_fill: Optional[float] = None
+        if filled_qty > 0.0:
+            ex_q = float(ord_.executed_amount_quote or s_decimal_0)
+            if ex_q > 0.0:
+                avg_fill = ex_q / filled_qty
+            elif ord_.price is not None and ord_.price > s_decimal_0:
+                avg_fill = float(ord_.price)
+        slip_bps: Optional[float] = None
+        if avg_fill is not None and sig_mid > 0.0:
+            if ord_.trade_type == TradeType.BUY:
+                slip_bps = (avg_fill - sig_mid) / sig_mid * 10000.0
+            else:
+                slip_bps = (sig_mid - avg_fill) / sig_mid * 10000.0
+        notional_usd = (filled_qty * avg_fill) if (filled_qty > 0.0 and avg_fill is not None) else 0.0
+        intended = (pno.intended_order_type or ord_.order_type).name
+        maker_filled = 1 if (ord_.order_type == OrderType.LIMIT_MAKER and filled_qty > 0.0) else 0
+        latency_ms = max(0.0, (now - pno.placed_at) * 1000.0)
+        try:
+            self.ledger.record_execution_tca(
+                client_order_id=ord_.client_order_id,
+                trading_pair=pno.trading_pair,
+                is_spot=1 if pno.is_spot else 0,
+                side=ord_.trade_type.name,
+                intended_order_type=intended,
+                final_order_type=ord_.order_type.name,
+                signal_mid_price=sig_mid,
+                order_price=float(ord_.price) if (ord_.price is not None and ord_.price > s_decimal_0) else None,
+                avg_fill_price=avg_fill,
+                requested_qty=req_qty,
+                filled_qty=filled_qty,
+                notional_usd=notional_usd,
+                fee_usd=float(getattr(ord_, "total_fees_quote", 0.0) or 0.0),
+                slippage_bps=slip_bps,
+                maker_filled=maker_filled,
+                maker_timed_out=1 if pno.maker_timed_out else 0,
+                latency_ms=latency_ms,
+                timestamp_s=now,
+            )
+        except Exception:
+            logger.debug("Failed to record execution TCA for %s", ord_.client_order_id, exc_info=True)
+
     async def _step_pending_orders(self, now: float) -> None:
+        reprice_s = int(getattr(self.cfg, "maker_reprice_s", 0) or 0)
         for is_spot, book in ((False, self.pending_swap_orders), (True, self.pending_spot_orders)):
             for pair, pno in list(book.items()):
                 ord_ = pno.order
                 if ord_.is_done:
+                    self._record_order_tca(pno, now)
                     if is_spot and ord_.executed_amount_base > s_decimal_0:
                         cur_m = self.managed_spot_qty.get(pair, s_decimal_0)
                         delta_b = ord_.executed_amount_base if ord_.trade_type == TradeType.BUY else -ord_.executed_amount_base
@@ -1038,11 +1400,32 @@ class V31PortfolioRouter:
                             self.managed_spot_qty.pop(pair, None)
                     book.pop(pair, None)
                     continue
+                if ord_.order_type != OrderType.LIMIT_MAKER:
+                    continue
+                age_s = now - pno.placed_at
+                # Single passive reprice when BBO has moved away before hard timeout
                 if (
-                    ord_.order_type == OrderType.LIMIT_MAKER
-                    and pno.timeout_s > 0
-                    and (now - pno.placed_at) >= pno.timeout_s
+                    not is_spot
+                    and reprice_s > 0
+                    and (pno.timeout_s == 0 or reprice_s < pno.timeout_s)
+                    and not pno.repriced
+                    and age_s >= reprice_s
+                    and age_s < (pno.timeout_s or 999999)
                 ):
+                    bid = self.market_data.get_price_by_type(C.EXCHANGE_NAME, pair, PriceType.BestBid)
+                    ask = self.market_data.get_price_by_type(C.EXCHANGE_NAME, pair, PriceType.BestAsk)
+                    moved_away = False
+                    if ord_.price is not None and bid.is_finite() and ask.is_finite() and s_decimal_0 < bid < ask:
+                        moved_away = (bid > ord_.price) if ord_.trade_type == TradeType.BUY else (ask < ord_.price)
+                    if moved_away:
+                        pno.repriced = True
+                        try:
+                            await self.okx.cancel_order(pair, ord_.client_order_id)
+                        except Exception as exc:
+                            logger.warning("V3.1 reprice-cancel Maker %s failed: %s", pair, exc)
+                        continue
+                if pno.timeout_s > 0 and age_s >= pno.timeout_s:
+                    pno.maker_timed_out = True
                     try:
                         if is_spot:
                             await self.okx.cancel_spot_order(pair, ord_.client_order_id)
@@ -1105,6 +1488,15 @@ class V31PortfolioRouter:
                     ask = tk.best_ask
                 if bid.is_finite() and ask.is_finite() and s_decimal_0 < bid < ask:
                     raw_px = bid if side == TradeType.BUY else ask
+                    # Passive 1-tick BBO improvement when spread is wide enough (>= maker_improve_spread_bps)
+                    improve_bps = float(getattr(self.cfg, "maker_improve_spread_bps", 0.0) or 0.0)
+                    mid_px = (bid + ask) / Decimal("2")
+                    spread_bps = float((ask - bid) / mid_px * Decimal("10000")) if mid_px > s_decimal_0 else 0.0
+                    if improve_bps > 0.0 and spread_bps >= improve_bps:
+                        rule = getattr(self.okx, "trading_rules", {}).get(pair)
+                        tick = getattr(rule, "min_price_increment", s_decimal_0) if rule is not None else s_decimal_0
+                        if tick > s_decimal_0 and (ask - bid) >= (tick * Decimal("2")):
+                            raw_px = (bid + tick) if side == TradeType.BUY else (ask - tick)
                     q_px = self.okx.quantize_order_price(pair, raw_px)
                     valid_passive = (q_px < ask) if side == TradeType.BUY else (q_px > bid)
                     if q_px > s_decimal_0 and valid_passive:
@@ -1131,6 +1523,8 @@ class V31PortfolioRouter:
                     trading_pair=pair,
                     target_qty_signed=tgt_qty,
                     timeout_s=self.cfg.maker_timeout_s if order_type == OrderType.LIMIT_MAKER else 0,
+                    signal_mid_price=px,
+                    intended_order_type=order_type,
                 )
                 signed_usd = float(q_amt * px) * (1.0 if side == TradeType.BUY else -1.0)
                 mode_ch = "M" if order_type == OrderType.LIMIT_MAKER else "T"
@@ -1201,6 +1595,8 @@ class V31PortfolioRouter:
                     trading_pair=pair,
                     target_qty_signed=tgt_qty,
                     timeout_s=0,
+                    signal_mid_price=px,
+                    intended_order_type=OrderType.MARKET,
                 )
             except Exception as exc:
                 logger.warning("V3.1 SPOT order %s %s qty=%s failed: %s", pair, side.name, q_amt, exc)
@@ -1391,6 +1787,16 @@ class V31PortfolioRouter:
             "managed_spot_usd": managed_spot_usd,
             "pending_orders": {"swap": pending_swap, "spot": pending_spot},
             "disaster_stops": sorted(self.disaster_algos.keys()),
+            "paused": self.paused,
+            "erc": {
+                "enabled": self.cfg.erc_enabled,
+                "shadow_enabled": self.cfg.erc_shadow_enabled,
+                "multipliers": {k: round(v, 3) for k, v in self.erc_controller.multipliers.items()},
+                "downside_vols": {
+                    k: (round(v, 4) if v is not None else None)
+                    for k, v in self.erc_controller.downside_vols.items()
+                },
+            },
             "vol_target": {
                 "mode": self.cfg.vol_target_mode,
                 "target_vol": self.cfg.target_vol,

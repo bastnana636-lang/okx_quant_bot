@@ -1051,3 +1051,130 @@ class ContinuousXsecEngine:
                 self._last_hour_processed[ph] = int(val) if val is not None else None
         if isinstance(state.get("avg_weights"), dict):
             self._avg_weights = {str(k): float(v) for k, v in state["avg_weights"].items()}
+
+
+class ErcRiskParityController:
+    """Strictly causal 45d downside-EWMA Equal Risk Contribution (ERC) sleeve allocator.
+
+    Matches ``scripts/exp_v10/r2_v10_portfolio.py``:
+      - Tracks hourly returns per sleeve (append-only, ``shift(1)`` causal).
+      - Annualized downside EWMA volatility:
+        ``dv = sqrt(2.0 * EWM(min(r, 0)^2, halflife=max(24, halflife_days*24)) * 8760)``
+      - Active sleeves (``dv > active_vol_thresh`` and ``>= min_periods`` obs) get
+        ``inv_v = 1 / max(dv, vol_floor)`` normalized by active mean, clipped to ``[min_mult, max_mult]``.
+      - Inactive / warming-up sleeves keep multiplier ``1.0``.
+      - Multipliers update strictly on ``utc_hour % rebal_hours == 0``.
+    """
+
+    def __init__(
+        self,
+        sleeves: Sequence[str],
+        *,
+        halflife_days: float = 45.0,
+        rebal_hours: int = 24,
+        min_periods: int = 72,
+        min_mult: float = 0.5,
+        max_mult: float = 1.8,
+        vol_floor: float = 0.02,
+        active_vol_thresh: float = 0.015,
+    ) -> None:
+        self.sleeves: List[str] = list(dict.fromkeys(str(s) for s in sleeves))
+        self.halflife_days = float(halflife_days)
+        self.rebal_hours = max(1, int(rebal_hours))
+        self.min_periods = max(1, int(min_periods))
+        self.min_mult = float(min_mult)
+        self.max_mult = float(max_mult)
+        self.vol_floor = float(vol_floor)
+        self.active_vol_thresh = float(active_vol_thresh)
+
+        self._halflife_h = max(24.0, self.halflife_days * 24.0)
+        self._alpha = 1.0 - float(np.exp(-np.log(2.0) / self._halflife_h))
+        # Per-sleeve EWM variance state computed strictly from past completed hours
+        self._down_var: Dict[str, float] = {s: 0.0 for s in self.sleeves}
+        self._obs_count: Dict[str, int] = {s: 0 for s in self.sleeves}
+        self._down_vol: Dict[str, Optional[float]] = {s: None for s in self.sleeves}
+        self._multipliers: Dict[str, float] = {s: 1.0 for s in self.sleeves}
+        self._last_hour: Optional[int] = None
+
+    @property
+    def multipliers(self) -> Dict[str, float]:
+        return dict(self._multipliers)
+
+    @property
+    def downside_vols(self) -> Dict[str, Optional[float]]:
+        return dict(self._down_vol)
+
+    def _compute_target_multipliers(self) -> Dict[str, float]:
+        inv_v: Dict[str, float] = {}
+        for s in self.sleeves:
+            n = self._obs_count.get(s, 0)
+            dv = self._down_vol.get(s)
+            if n >= self.min_periods and dv is not None and dv > self.active_vol_thresh:
+                inv_v[s] = 1.0 / max(dv, self.vol_floor)
+        if not inv_v:
+            return {s: 1.0 for s in self.sleeves}
+        mean_inv = float(np.mean(list(inv_v.values())))
+        if mean_inv <= 0.0 or not np.isfinite(mean_inv):
+            return {s: 1.0 for s in self.sleeves}
+        out: Dict[str, float] = {}
+        for s in self.sleeves:
+            if s in inv_v:
+                raw = inv_v[s] / mean_inv
+                out[s] = float(np.clip(raw, self.min_mult, self.max_mult))
+            else:
+                out[s] = 1.0
+        return out
+
+    def record_hourly_returns(self, utc_hour: int, sleeve_returns: Dict[str, float]) -> Dict[str, float]:
+        """Update multipliers strictly causally using prior hours, then ingest ``utc_hour`` returns."""
+        h = int(utc_hour)
+        if self._last_hour is not None and h <= self._last_hour:
+            return dict(self._multipliers)
+
+        # Step 1 (shift(1) causal): rebalance multipliers using ONLY observations prior to utc_hour
+        if (h % self.rebal_hours) == 0:
+            self._multipliers = self._compute_target_multipliers()
+
+        # Step 2: ingest completed hour's returns into downside EWMA variance state
+        a = self._alpha
+        for s in self.sleeves:
+            r = float(sleeve_returns.get(s, 0.0))
+            if not np.isfinite(r):
+                r = 0.0
+            d2 = 2.0 * (min(r, 0.0) ** 2)
+            prev_n = self._obs_count.get(s, 0)
+            if prev_n == 0:
+                new_var = d2
+            else:
+                new_var = (1.0 - a) * self._down_var.get(s, 0.0) + a * d2
+            self._down_var[s] = float(new_var)
+            self._obs_count[s] = prev_n + 1
+            self._down_vol[s] = float(np.sqrt(max(0.0, new_var) * 8760.0))
+
+        self._last_hour = h
+        return dict(self._multipliers)
+
+    def export_state(self) -> Dict[str, Any]:
+        return {
+            "last_hour": self._last_hour,
+            "down_var": {s: float(self._down_var.get(s, 0.0)) for s in self.sleeves},
+            "obs_count": {s: int(self._obs_count.get(s, 0)) for s in self.sleeves},
+            "down_vol": {s: self._down_vol.get(s) for s in self.sleeves},
+            "multipliers": {s: float(self._multipliers.get(s, 1.0)) for s in self.sleeves},
+        }
+
+    def import_state(self, state: Dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            return
+        lh = state.get("last_hour")
+        self._last_hour = int(lh) if lh is not None else None
+        for s in self.sleeves:
+            if s in (state.get("down_var") or {}):
+                self._down_var[s] = float(state["down_var"][s])
+            if s in (state.get("obs_count") or {}):
+                self._obs_count[s] = int(state["obs_count"][s])
+            if s in (state.get("down_vol") or {}):
+                dv = state["down_vol"][s]
+                self._down_vol[s] = float(dv) if dv is not None else None
+            if s in (state.get("multipliers") or {}):
+                self._multipliers[s] = float(np.clip(float(state["multipliers"][s]), self.min_mult, self.max_mult))

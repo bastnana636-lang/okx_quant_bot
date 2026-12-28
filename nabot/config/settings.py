@@ -116,7 +116,15 @@ class PortfolioV31Config(BaseModel):
     overlay_leverage: int = Field(default=3, ge=1, le=10)
     min_rebal_notional_usd: float = Field(default=15.0, ge=1.0)
     maker_timeout_s: int = Field(default=12, ge=0, le=60)
+    maker_reprice_s: int = Field(default=6, ge=0, le=30)
+    maker_improve_spread_bps: float = Field(default=4.0, ge=0.0, le=100.0)
     catastrophe_stop_pct: float = Field(default=0.20, gt=0.02, lt=0.75)
+    erc_enabled: bool = False
+    erc_shadow_enabled: bool = True
+    erc_halflife_days: float = Field(default=45.0, ge=7.0, le=180.0)
+    erc_rebal_hours: int = Field(default=24, ge=1, le=168)
+    erc_min_mult: float = Field(default=0.5, gt=0.0, le=1.0)
+    erc_max_mult: float = Field(default=1.8, ge=1.0, le=3.0)
 
     @field_validator("wide_universe")
     @classmethod
@@ -172,6 +180,8 @@ class BotConfig(BaseModel):
     controllers_config: List[str] = Field(default_factory=list)
     max_global_drawdown_quote: Optional[float] = None
     max_controller_drawdown_quote: Optional[float] = None
+    max_global_drawdown_pct: Optional[float] = Field(default=None, gt=0.0, lt=1.0)
+    max_controller_drawdown_pct: Optional[float] = Field(default=None, gt=0.0, lt=1.0)
     disaster_stop_multiplier: float = Field(default=1.5, ge=0.0, le=5.0)
     disaster_stop_fallback_pct: float = Field(default=0.15, gt=0.0, lt=0.8)
     portfolio_v31: Optional[PortfolioV31Config] = None
@@ -244,6 +254,8 @@ def load_bot_config(config_name: str = "conf_okx_multi.yml", conf_dir: Optional[
         controllers_config=list(controllers_list),
         max_global_drawdown_quote=raw.get("max_global_drawdown_quote"),
         max_controller_drawdown_quote=raw.get("max_controller_drawdown_quote"),
+        max_global_drawdown_pct=raw.get("max_global_drawdown_pct"),
+        max_controller_drawdown_pct=raw.get("max_controller_drawdown_pct"),
         disaster_stop_multiplier=float(raw.get("disaster_stop_multiplier", 1.5)),
         disaster_stop_fallback_pct=float(raw.get("disaster_stop_fallback_pct", 0.15)),
         portfolio_v31=portfolio_v31,

@@ -1,5 +1,6 @@
 script_file_name: v2_with_controllers.py
 max_global_drawdown_quote: 90
+max_global_drawdown_pct: 0.15
 max_controller_drawdown_quote: 45
 controllers_config:
   - conf_okx_pmm_btc.yml
@@ -63,7 +64,11 @@ portfolio_v31:
   overlay_leverage: 5
   min_rebal_notional_usd: 15.0
   maker_timeout_s: 12
+  maker_reprice_s: 6
+  maker_improve_spread_bps: 4.0
   catastrophe_stop_pct: 0.20
+  erc_enabled: false
+  erc_shadow_enabled: true
   wide_universe:
     - BTC-USDT
     - ETH-USDT

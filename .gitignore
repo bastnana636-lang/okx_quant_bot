@@ -120,3 +120,8 @@ coverage.xml
 
 # Local GCloud VM deployment notes (not tracked in git)
 /GCLOUD.md
+
+# Large ad-hoc experiment outputs
+data/exp_*/
+scripts/exp_c*_results.json
+scripts/exp_c*_audit.json

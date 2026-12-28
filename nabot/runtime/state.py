@@ -57,6 +57,66 @@ def clear_stop_request() -> None:
         pass
 
 
+def pause_request_file() -> Path:
+    """Cross-platform pause sentinel (close-only mode: no new entries)."""
+    return bot_dir() / "pause.req"
+
+
+def set_paused(reason: str = "") -> None:
+    _atomic_write(pause_request_file(), (reason or "manual").strip())
+
+
+def clear_paused() -> None:
+    try:
+        pause_request_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def is_paused() -> bool:
+    return pause_request_file().exists()
+
+
+def read_pause_reason() -> str:
+    p = pause_request_file()
+    if not p.exists():
+        return ""
+    try:
+        return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def flatten_request_file() -> Path:
+    """Cross-platform emergency flatten sentinel (cancel all + close all + stop)."""
+    return bot_dir() / "flatten.req"
+
+
+def request_flatten(reason: str = "") -> None:
+    _atomic_write(flatten_request_file(), (reason or "manual").strip())
+
+
+def has_flatten_request() -> bool:
+    return flatten_request_file().exists()
+
+
+def clear_flatten_request() -> None:
+    try:
+        flatten_request_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def read_flatten_reason() -> str:
+    p = flatten_request_file()
+    if not p.exists():
+        return ""
+    try:
+        return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def log_file() -> Path:
     """Child stdout/stderr capture (startup + uncaught)."""
     return bot_dir() / "bot.log"

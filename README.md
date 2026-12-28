@@ -2,7 +2,7 @@
 
 基于纯 Python 自研轻量引擎 **Nabot Native 2.0** 打造的本地 / 服务器 OKX 永续合约多币种量化交易系统（**零 Hummingbot 依赖、零 Cython / C++ 编译、无需 Docker Desktop**，直接运行于本机 Python `.venv`）。
 
-系统采用严格零未来函数（Zero Lookahead）的因果时序设计，当前实盘默认运行 **`V4_Balanced_Champion`** 多引擎组合架构：以 **Core 11 币种 5m 多策略引擎** 为底座，通过 **虚拟子账本与统一净额路由** 正交叠加 **35 币种 AQR 6 因子 4 分批截面策略 (`XSEC_4TR`)** 与 **Delta 中性期现套利 (`Carry`)**，并由 **Downside EWMA 波动率目标 (`VT32`, 硬杠杆上限 `3.5x`)** 统一控盘；配套全真历史因果回测模拟器、Linux `systemd` 部署脚本、macOS/Windows 原生安装包与完整单元测试套件。
+系统采用严格零未来函数（Zero Lookahead）的因果时序设计，当前实盘默认运行 **`V10_Mix35x_Clean`** 多引擎组合架构：以 **Core 11 币种 5m 多策略引擎** 为底座，通过 **虚拟子账本与统一净额路由** 正交叠加 **4 套 34 币种截面策略（总计 `1.30x`：`xsec_adr 0.35` + `xsec_struct 0.35` + `xsec_pcarry 0.25` + `xsec_crowd 0.35`）**、**Delta 中性期现套利 (`Carry 0.50`)** 与 **外部链上/拥挤度 Feed（`OnChainDataFeed` + `CrowdMetricsFeed`，后者内置 OKX Rubik 备源）**，并由 **Downside EWMA 波动率目标 (`VT32`, 硬杠杆上限 `3.5x`)** 与可选 **45d 下行风险平价 (`ErcRiskParityController`, 默认 Shadow 模式)** 统一控盘；配套全真历史因果回测模拟器、小时级归因与滑点 TCA、应急制动（`pause`/`resume`/`flatten`）、Linux `systemd` 部署与一键 GCloud 发布脚本、macOS/Windows 原生安装包与完整单元测试套件。
 
 ---
 
@@ -43,23 +43,31 @@
    - 仅在非单边震荡期（`regime_dir == 0` 且 BTC 4H 非单边）触发：`CHOP_MR` 基于 5m 滚动 Z-Score 双向回归（`chop_mr_allow_short: true`、独立保证金比例 `8%`、净边际成本过滤 `>= 30 bps`）；`CHOP_B3` 结合实时与历史资金费率 Z-Score 做空极值正费率拥挤。
    - **C_V4 交接与确认离场**：趋势恢复时支持同向仓位无损交接（`chop_mr_same_dir_handoff: true`、`b3_handoff_same_dir: true`），逆向仓位则在趋势体制确认后离场（`chop_mr_confirmed_regime_exit: true`、`chop_b3_confirmed_regime_exit: true`）。
 
-### 二、V4 组合叠加层与统一净额路由 (`portfolio_v31`)
+### 二、V10 组合叠加层与统一净额路由 (`V10_Mix35x_Clean` / `portfolio_v31`)
 
-由 [`nabot/strategy/v31_overlays.py`](nabot/strategy/v31_overlays.py)、[`nabot/market/wide_feed.py`](nabot/market/wide_feed.py) 与 [`nabot/execution/virtual_router.py`](nabot/execution/virtual_router.py) 实现：
+由 [`nabot/strategy/v31_overlays.py`](nabot/strategy/v31_overlays.py)、[`nabot/market/wide_feed.py`](nabot/market/wide_feed.py)、[`nabot/market/onchain_feed.py`](nabot/market/onchain_feed.py)、[`nabot/market/crowd_feed.py`](nabot/market/crowd_feed.py) 与 [`nabot/execution/virtual_router.py`](nabot/execution/virtual_router.py) 实现：
 
 1. **虚拟子账本与净额撮合 (`virtual_books: true`)**
-   - Core 5m 各子策略与 1H 叠加层在各自的虚拟子账本中独立计算目标敞口，由 `V31PortfolioRouter` 汇总后**仅向 OKX 发送净 Delta 订单**，消除多策略对敲与冗余手续费。非紧急调仓优先 Maker 挂单（`maker_timeout_s: 12` 超时转市价），硬止损直接市价执行。
+   - Core 5m 各子策略与 1H 叠加层在各自的虚拟子账本中独立计算目标敞口，由 `V31PortfolioRouter` 汇总后**仅向 OKX 发送净 Delta 订单**，消除多策略对敲与冗余手续费。非紧急调仓优先 Maker 挂单（价差 `>= 4bps` 时自动被动优化 1 tick，`maker_reprice_s: 6` 追单一次，`maker_timeout_s: 12` 超时转市价），硬止损直接市价执行。
 
-2. **AQR 6 因子 4 分批截面策略 (`XSEC_4TR`, 权重 `0.55`)**
-   - 覆盖 35 币种宽标的池（有效池上限 `28` 个），在每日 `00 / 06 / 12 / 18 UTC` 分四批调仓（`xsec_top_k: 5`、`xsec_buffer_mult: 2.2`），保持美元中性与 BTC Beta 中性。
-   - 6 因子权重：`mom_120 (1.0)`、`fund_72 (0.5)`、`fund_24 (0.5)`、`basis_24 (0.5)`、`neg_max14d (0.5)`、`low_idiovol (0.5)`。
+2. **4 套截面策略 (`1.30x` 总权重，美元 + BTC Beta 双中性)**
+   - **`xsec_adr` (`0.35`)**：AQR 6 因子 + `adr_act` 链上活跃地址 4 分批截面。
+   - **`xsec_struct` (`0.35`)**：慢结构低波/偏度/动量/BAB 截面（`V10_STRUCT_SLOW_FACTORS`）。
+   - **`xsec_pcarry` (`0.25`)**：双向永续资金费率与基差截面（`V10_PERP_CARRY_FACTORS`）。
+   - **`xsec_crowd` (`0.35`)**：账户拥挤逆向 Alpha（`V10_CROWD_CONTRA_FACTORS`），数据源由 `CrowdMetricsFeed` 拉取 Binance 公开多空账户比并在异常时自动回退至 OKX Rubik。
 
 3. **Delta 中性期现套利 (`Carry`, 权重 `0.50`)**
    - 现货做多 + 永续做空赚取正资金费率（`carry_enter_fr: 0.00015`、`carry_exit_fr: 0.00003`、`carry_min_prem: -0.0010`，最多 `5` 对）；内置 OKX 账户模式校验（要求 `acctLv >= 3` 跨币种保证金模式方可开仓）。
-   - 另内置 3 速 `TSMOM` 长多趋势模块，当前 `V4_Balanced_Champion` 配置中权重设为 `0.00`（可按需启用）。
 
-4. **Downside EWMA 波动率目标与总杠杆封顶**
-   - 每 4 小时基于 `20 天` 半衰期下行 EWMA 波动率动态调节全局缩放系数（`target_vol: 0.32`、区间 `0.45x ~ 1.50x`），硬总杠杆上限 **`3.5x`**（`max_gross_lev: 3.5`），叠加层统一使用 `5x` 账户杠杆并配置 `20%` 灾难止损线（`catastrophe_stop_pct: 0.20`）。
+4. **Downside EWMA 波动率目标、45d ERC 与风控护栏**
+   - 每 4 小时基于 `20 天` 半衰期下行 EWMA 波动率动态调节全局缩放系数（`target_vol: 0.32`、区间 `0.45x ~ 1.00x`），硬总杠杆上限 **`3.5x`**（`max_gross_lev: 3.5`），配置百分比回撤熔断（`max_global_drawdown_pct: 0.15`）与 `20%` 灾难止损线。
+   - 内置 `ErcRiskParityController`（`erc_shadow_enabled: true`, `erc_enabled: false`），默认以 Shadow 模式记录 45d 下行风险平价归因对照，稳定后可一键切换为实盘。
+
+5. **实盘可观测性与应急控制（P0/P1）**
+   - SQLite 自动持久化小时级权益曲线（`EquitySnapshot`）、分 Sleeve 归因（`SleeveAttribution`，含 `erc_shadow`）和逐单执行 TCA（`ExecutionTca`：Maker 成交率、超时率、滑点 bps、延迟）。
+   - 支持 CLI：`nabot tca --days 7`、`nabot attribution --days 7`、`nabot pause`、`nabot resume`、`nabot flatten --yes`。
+   - 支持对齐审计：`python -m scripts.audit_live_parity --db data/conf_okx_multi.sqlite --days 14`。
+   - 支持一键发布：`./scripts/deploy_gcloud.sh --dry-run`。
 
 ---
 

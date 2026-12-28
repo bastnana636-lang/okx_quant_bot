@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 BN_GLOB_LS_URL = "https://fapi.binance.com/futures/data/globalLongShortAccountRatio"
 BN_TOP_ACC_LS_URL = "https://fapi.binance.com/futures/data/topLongShortAccountRatio"
+OKX_LS_RATIO_URL = "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio"
 
 DISSEMINATION_LAG_HOURS = 1  # matches backtest metrics.shift(1) before completed-bar decision
 STALE_AFTER_HOURS = 12.0
@@ -74,6 +75,8 @@ class CrowdMetricsFeed:
         self._top_acc_ls: Dict[str, Dict[int, float]] = {}
         self._last_refresh_ts: float = 0.0
         self._last_error: Optional[str] = None
+        self._source_mode: str = "init"
+        self._degraded_since: Optional[float] = None
         self._refresh_lock = asyncio.Lock()
 
         self._load_cache()
@@ -161,6 +164,31 @@ class CrowdMetricsFeed:
                     continue
         return coin, out
 
+    async def _fetch_okx_ls_series(
+        self,
+        session: aiohttp.ClientSession,
+        coin: str,
+    ) -> Tuple[str, Dict[int, float]]:
+        params = {"ccy": coin, "period": "1H"}
+        async with session.get(OKX_LS_RATIO_URL, params=params, proxy=self.proxy) as resp:
+            if resp.status in (400, 404):
+                return coin, {}
+            resp.raise_for_status()
+            payload = await resp.json()
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        out: Dict[int, float] = {}
+        if isinstance(rows, list):
+            for r in rows:
+                try:
+                    # OKX Rubik format: [ts_ms, ratio]
+                    ts_s = (int(r[0]) // 1000 // 3600) * 3600
+                    val = float(r[1])
+                    if val > 0.0 and np.isfinite(val):
+                        out[ts_s] = val
+                except (IndexError, TypeError, ValueError):
+                    continue
+        return coin, out
+
     async def refresh(self) -> bool:
         """Fetch latest hourly global & top-account L/S ratios across all universe coins."""
         async with self._refresh_lock:
@@ -169,6 +197,7 @@ class CrowdMetricsFeed:
             ok_glob = 0
             ok_top = 0
             errors: List[str] = []
+            used_okx_fallback = False
 
             async def _fetch_one(session: aiohttp.ClientSession, coin: str) -> None:
                 nonlocal ok_glob, ok_top
@@ -196,22 +225,59 @@ class CrowdMetricsFeed:
                     except Exception as exc:
                         errors.append(f"{coin}.top:{exc}")
 
+            async def _fetch_okx_one(session: aiohttp.ClientSession, coin: str) -> None:
+                nonlocal ok_glob
+                async with sem:
+                    try:
+                        _, g_map = await self._fetch_okx_ls_series(session, coin)
+                        if g_map:
+                            buf = self._glob_ls.setdefault(coin, {})
+                            buf.update(g_map)
+                            if len(buf) > 360:
+                                for k in sorted(buf.keys())[: len(buf) - 360]:
+                                    buf.pop(k, None)
+                            ok_glob += 1
+                    except Exception as exc:
+                        errors.append(f"{coin}.okx:{exc}")
+
             try:
                 async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "nabot-v10/1.0"}) as session:
                     await asyncio.gather(*(_fetch_one(session, c) for c in self.universe_pairs))
-                self._last_refresh_ts = time.time()
-                if ok_glob >= MIN_VALID_COINS and ok_top >= MIN_VALID_COINS:
+                    if ok_glob < MIN_VALID_COINS:
+                        used_okx_fallback = True
+                        logger.warning(
+                            "CrowdMetricsFeed Binance glob_ls returned %d/%d; falling back to OKX Rubik",
+                            ok_glob, len(self.universe_pairs),
+                        )
+                        await asyncio.gather(*(_fetch_okx_one(session, c) for c in self.universe_pairs))
+                now_ts = time.time()
+                self._last_refresh_ts = now_ts
+                is_healthy = ok_glob >= MIN_VALID_COINS and ok_top >= MIN_VALID_COINS
+                if is_healthy:
                     self._last_error = None
-                elif errors:
-                    self._last_error = errors[0][:120]
+                    self._source_mode = "okx_fallback" if used_okx_fallback else "binance"
+                    self._degraded_since = None
+                else:
+                    if used_okx_fallback and ok_glob >= MIN_VALID_COINS:
+                        self._source_mode = "okx_fallback"
+                    else:
+                        self._source_mode = "degraded"
+                    if self._degraded_since is None:
+                        self._degraded_since = now_ts
+                    if errors:
+                        self._last_error = errors[0][:120]
                 self._save_cache()
                 logger.info(
-                    "CrowdMetricsFeed refreshed: glob=%d/%d top_acc=%d/%d (errors=%d)",
-                    ok_glob, len(self.universe_pairs), ok_top, len(self.universe_pairs), len(errors),
+                    "CrowdMetricsFeed refreshed (%s): glob=%d/%d top_acc=%d/%d (errors=%d)",
+                    self._source_mode, ok_glob, len(self.universe_pairs), ok_top, len(self.universe_pairs), len(errors),
                 )
-                return ok_glob >= MIN_VALID_COINS and ok_top >= MIN_VALID_COINS
+                return is_healthy
             except Exception as exc:
+                now_ts = time.time()
                 self._last_error = str(exc)[:120]
+                self._source_mode = "degraded"
+                if self._degraded_since is None:
+                    self._degraded_since = now_ts
                 logger.warning("CrowdMetricsFeed refresh failed (degrading cleanly): %s", exc)
                 return False
 
@@ -258,6 +324,9 @@ class CrowdMetricsFeed:
         return {
             "ready": not stale,
             "stale": stale,
+            "source_mode": self._source_mode,
+            "degraded_since": self._degraded_since,
+            "degraded_s": round(max(0.0, ts_now - self._degraded_since), 1) if (stale and self._degraded_since is not None) else 0.0,
             "glob_coins": glob_n,
             "top_acc_coins": top_n,
             "coins_covered": min(glob_n, top_n),
