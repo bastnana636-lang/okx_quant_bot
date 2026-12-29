@@ -12,8 +12,11 @@ Supports two layouts automatically based on the live snapshot:
 from __future__ import annotations
 
 import re
+import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from nabot import root_path
 
 ERROR_SCAN_LINES = 600
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -417,6 +420,42 @@ def _format_market_regime_subtitle(market_regime: Dict[str, Any], pal: Palette) 
     return " · ".join(parts) if parts else None
 
 
+def _load_baseline_equity_usd(name: str, cfg_file: Optional[str] = None) -> Optional[float]:
+    """Read the earliest positive account equity snapshot from SQLite (read-only)."""
+    clean_name = str(name or "").strip()
+    if not clean_name or clean_name == "-":
+        return None
+    db_path = root_path() / "data" / f"{clean_name}.sqlite"
+    if not db_path.is_file():
+        return None
+    try:
+        uri = f"file:{db_path}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=0.5) as conn:
+            row = conn.execute(
+                """
+                SELECT equity_usd FROM EquitySnapshot
+                WHERE equity_usd IS NOT NULL AND equity_usd > 0
+                  AND (? IS NULL OR config_file_path = ?)
+                ORDER BY hour_ts ASC, timestamp ASC
+                LIMIT 1
+                """,
+                (cfg_file, cfg_file),
+            ).fetchone()
+            if row is None and cfg_file:
+                row = conn.execute(
+                    """
+                    SELECT equity_usd FROM EquitySnapshot
+                    WHERE equity_usd IS NOT NULL AND equity_usd > 0
+                    ORDER BY hour_ts ASC, timestamp ASC
+                    LIMIT 1
+                    """
+                ).fetchone()
+    except (sqlite3.Error, OSError):
+        return None
+    val = _to_float(row[0]) if row else None
+    return val if (val is not None and val > 0) else None
+
+
 def _render_portfolio_cockpit(
     *,
     snapshot: Dict[str, Any],
@@ -491,12 +530,11 @@ def _render_portfolio_cockpit(
             flat_positions.extend(plist)
 
     # Compute Equity, PnL, Exposure
-    total_realized = sum(
+    vbook_realized = sum(
         (_to_float((info.get("performance") or {}).get("realized_pnl_quote")) or 0.0)
         for info in ctrls.values()
     )
     exch_upnl = sum((_to_float(pos.get("unrealized_pnl")) or 0.0) for pos in flat_positions)
-    total_global = total_realized + exch_upnl
     total_margin = 0.0
     swap_long_usd = 0.0
     swap_short_usd = 0.0
@@ -570,16 +608,23 @@ def _render_portfolio_cockpit(
     else:
         eq_str = pal.dim("-")
 
-    pnl_head = _fmt_pnl(total_global)
-    if equity_usd and equity_usd > 0:
-        pnl_head += f" ({total_global / equity_usd * 100.0:+.2f}%)"
-    elif total_roe is not None:
-        pnl_head += f" (ROE {total_roe:+.1f}%)"
-    pnl_str = (
-        f"{_color_pnl_text(pnl_head, total_global, pal)}  "
-        f"{pal.dim('Real')} {_color_pnl_text(_fmt_pnl(total_realized), total_realized, pal)} · "
-        f"{pal.dim('Unreal')} {_color_pnl_text(_fmt_pnl(exch_upnl), exch_upnl, pal)}"
+    base_eq = (
+        _to_float(acct_summary.get("baseline_equity_usd"))
+        or _to_float(v31.get("baseline_equity_usd"))
+        or _load_baseline_equity_usd(str(name), meta.get("file") or meta.get("config_file_path"))
     )
+    pnl_detail_parts = [f"{pal.dim('Unreal')} {_color_pnl_text(_fmt_pnl(exch_upnl), exch_upnl, pal)}"]
+    if abs(vbook_realized) >= 0.005:
+        pnl_detail_parts.append(f"{pal.dim('vBook')} {_color_pnl_text(_fmt_pnl(vbook_realized), vbook_realized, pal)}")
+    pnl_detail = " · ".join(pnl_detail_parts)
+
+    if base_eq is not None and base_eq > 0 and equity_usd is not None and equity_usd > 0:
+        eq_pnl = equity_usd - base_eq
+        eq_pnl_pct = eq_pnl / base_eq * 100.0
+        pnl_head = f"{_fmt_pnl(eq_pnl)} ({eq_pnl_pct:+.2f}%)"
+        pnl_str = f"{_color_pnl_text(pnl_head, eq_pnl, pal)}  {pnl_detail}"
+    else:
+        pnl_str = pnl_detail
 
     # Exposure & Leverage Gauge line
     net_pct_str = f" ({net_usd / equity_usd * 100.0:+.1f}%)" if (equity_usd and equity_usd > 0) else ""
