@@ -593,6 +593,8 @@ class PendingNetOrder:
 class V31PortfolioRouter:
     """Unified V3.1_VT35_Fixed execution router reconciling virtual books + 1H overlays to OKX."""
 
+    DISASTER_AUDIT_INTERVAL_S: float = 300.0
+
     def __init__(
         self,
         cfg: PortfolioV31Config,
@@ -688,6 +690,8 @@ class V31PortfolioRouter:
         self.pending_swap_orders: Dict[str, PendingNetOrder] = {}
         self.pending_spot_orders: Dict[str, PendingNetOrder] = {}
         self.disaster_algos: Dict[str, Tuple[str, Decimal]] = {}  # pair -> (algo_id, trigger_px)
+        self._disaster_sides: Dict[str, int] = {}  # pair -> +1 (LONG) or -1 (SHORT)
+        self._last_disaster_audit_ts: float = 0.0
         self._disaster_synced: bool = False
         self._leverage_ready: Set[str] = set()
         self._last_overlay_hour: Optional[int] = None
@@ -1288,6 +1292,7 @@ class V31PortfolioRouter:
             except Exception as exc:
                 errors.append(f"algos: {exc}")
         self.disaster_algos.clear()
+        self._disaster_sides.clear()
         self._last_targets_swap.clear()
         self._last_targets_spot.clear()
         self._last_sleeve_swap_usd.clear()
@@ -1601,8 +1606,13 @@ class V31PortfolioRouter:
             except Exception as exc:
                 logger.warning("V3.1 SPOT order %s %s qty=%s failed: %s", pair, side.name, q_amt, exc)
 
-    async def _adopt_existing_disaster_stops(self, open_map: Dict[str, Any]) -> None:
-        """Adopt live full-position TP/SL stops on OKX after restart and prune stale nabot-owned stops."""
+    async def _adopt_existing_disaster_stops(
+        self,
+        open_map: Dict[str, Any],
+        *,
+        force_reconcile: bool = False,
+    ) -> None:
+        """Adopt live full-position TP/SL stops on OKX and prune stale/wrong-side nabot-owned stops."""
         try:
             pending = await self.okx.fetch_pending_disaster_stops(include_all_close_fraction=True)
         except Exception as exc:
@@ -1610,21 +1620,42 @@ class V31PortfolioRouter:
             return
 
         stale_nabot: List[Tuple[str, str]] = []
+        live_valid_pairs: Set[str] = set()
         adopted = 0
         for row in pending:
             pair = str(row.get("trading_pair") or "")
             aid = str(row.get("algo_id") or "")
             trig = Decimal(str(row.get("trigger_price") or "0"))
             is_nabot = bool(row.get("is_nabot", True))
+            row_side = str(row.get("side") or "").lower()
             if not pair or not aid:
                 continue
             if pair in open_map:
-                if pair not in self.disaster_algos:
-                    stored_id = aid if is_nabot else f"external:{aid}"
-                    self.disaster_algos[pair] = (stored_id, trig)
-                    adopted += 1
+                ex_pos = open_map[pair]
+                cur_sign = 1 if ex_pos.amount > s_decimal_0 else -1
+                expected_close_side = "sell" if cur_sign > 0 else "buy"
+                side_matches = (not row_side) or (row_side == expected_close_side)
+                if side_matches:
+                    live_valid_pairs.add(pair)
+                    if pair not in self.disaster_algos:
+                        stored_id = aid if is_nabot else f"external:{aid}"
+                        self.disaster_algos[pair] = (stored_id, trig)
+                        self._disaster_sides[pair] = cur_sign
+                        adopted += 1
+                elif is_nabot:
+                    stale_nabot.append((pair, aid))
             elif is_nabot:
                 stale_nabot.append((pair, aid))
+
+        if force_reconcile:
+            for pair, (aid, _) in list(self.disaster_algos.items()):
+                if pair in open_map and pair not in live_valid_pairs:
+                    logger.warning(
+                        "V3.1 disaster stop missing on OKX for %s (stale algo_id=%s); scheduling re-placement",
+                        pair, aid,
+                    )
+                    self.disaster_algos.pop(pair, None)
+                    self._disaster_sides.pop(pair, None)
 
         if stale_nabot:
             try:
@@ -1637,6 +1668,7 @@ class V31PortfolioRouter:
                 adopted, len(stale_nabot),
             )
         self._disaster_synced = True
+        self._last_disaster_audit_ts = time.time()
 
     async def _sync_catastrophe_stops(self) -> None:
         """Maintain exchange-side ``closeFraction=1`` catastrophe stops on open net SWAP positions."""
@@ -1644,24 +1676,41 @@ class V31PortfolioRouter:
             p.trading_pair: p for p in self.okx.account_positions.values()
             if p.amount != s_decimal_0 and self.is_managed_pair(p.trading_pair)
         }
+        now_s = time.time()
         if not self._disaster_synced:
             await self._adopt_existing_disaster_stops(open_map)
+        elif (now_s - self._last_disaster_audit_ts) >= self.DISASTER_AUDIT_INTERVAL_S:
+            await self._adopt_existing_disaster_stops(open_map, force_reconcile=True)
 
-        # Clean closed pairs (never cancel user's external stops)
+        # Clean closed pairs and side-flipped pairs (never cancel user's external stops)
         to_cancel: List[Tuple[str, str]] = []
-        closed_pairs: List[str] = []
+        removed_pairs: List[str] = []
         for pair, (aid, _) in list(self.disaster_algos.items()):
             if pair not in open_map:
-                closed_pairs.append(pair)
+                removed_pairs.append(pair)
                 if not aid.startswith("external:"):
                     to_cancel.append((pair, aid))
+            else:
+                cur_sign = 1 if open_map[pair].amount > s_decimal_0 else -1
+                prev_sign = self._disaster_sides.get(pair)
+                if prev_sign is not None and prev_sign != cur_sign:
+                    logger.info(
+                        "V3.1 position side flipped for %s (%s -> %s); replacing catastrophe stop",
+                        pair,
+                        "LONG" if prev_sign > 0 else "SHORT",
+                        "LONG" if cur_sign > 0 else "SHORT",
+                    )
+                    removed_pairs.append(pair)
+                    if not aid.startswith("external:"):
+                        to_cancel.append((pair, aid))
         if to_cancel:
             try:
                 await self.okx.cancel_algo_orders(to_cancel)
             except Exception as exc:
                 logger.debug("V3.1 cancel stale catastrophe stops failed: %s", exc)
-        for pair in closed_pairs:
+        for pair in removed_pairs:
             self.disaster_algos.pop(pair, None)
+            self._disaster_sides.pop(pair, None)
 
         # Ensure every open pair has a bounded catastrophe stop
         for pair, ex_pos in open_map.items():
@@ -1684,12 +1733,18 @@ class V31PortfolioRouter:
                     trigger_price=trig_px,
                 )
                 self.disaster_algos[pair] = (aid, trig_px)
+                self._disaster_sides[pair] = 1 if is_long else -1
+                logger.info(
+                    "V3.1 placed catastrophe stop for %s side=%s trigger=%s algo_id=%s",
+                    pair, "LONG" if is_long else "SHORT", trig_px, aid,
+                )
             except Exception as exc:
                 err_txt = str(exc)
                 if "only place 1 TP/SL" in err_txt:
-                    await self._adopt_existing_disaster_stops(open_map)
+                    await self._adopt_existing_disaster_stops(open_map, force_reconcile=True)
                     if pair not in self.disaster_algos:
                         self.disaster_algos[pair] = (f"external:unknown:{pair}", trig_px)
+                        self._disaster_sides[pair] = 1 if is_long else -1
                     logger.info("V3.1 adopted existing full-position TP/SL guard for %s", pair)
                 else:
                     logger.warning("V3.1 catastrophe stop failed for %s: %s", pair, exc)

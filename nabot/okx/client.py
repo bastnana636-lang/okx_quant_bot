@@ -1273,6 +1273,7 @@ class OKXPerpClient:
                         "trigger_price": Decimal(str(row.get("slTriggerPx") or "0")),
                         "algo_client_id": cl_id,
                         "is_nabot": is_nabot,
+                        "side": str(row.get("side") or "").lower(),
                     }
                 )
         return out

@@ -256,3 +256,122 @@ def test_router_adopts_existing_disaster_stops_without_recreating():
     asyncio.run(router._sync_catastrophe_stops())
     assert "ATOM-USDT" not in router.disaster_algos
     okx.cancel_algo_orders.assert_not_awaited()
+
+
+def _make_single_pair_router(pair: str = "SOL-USDT", amount: Decimal = Decimal("-0.07"), entry: Decimal = Decimal("59.56")):
+    from unittest.mock import AsyncMock
+
+    from nabot.execution.virtual_router import V31PortfolioRouter
+    from nabot.market.store import MarketDataStore
+    from nabot.market.wide_feed import Wide1HDataFeed
+    from nabot.okx.client import OKXPerpClient
+    from nabot.types import ExchangePosition, PositionSide, TradingRule
+
+    okx = OKXPerpClient(api_key="k", secret_key="s", passphrase="p", trading_pairs=[pair])
+    ct = Decimal("0.01")
+    okx._contract_sizes[pair] = ct
+    okx.trading_rules[pair] = TradingRule(
+        trading_pair=pair,
+        inst_id=f"{pair}-SWAP",
+        contract_size=ct,
+        min_order_size=ct,
+        min_price_increment=Decimal("0.01"),
+        min_base_amount_increment=ct,
+    )
+    okx.account_positions = {
+        f"{pair}:NET": ExchangePosition(
+            trading_pair=pair,
+            position_side=PositionSide.LONG if amount > 0 else PositionSide.SHORT,
+            amount=amount,
+            entry_price=entry,
+            unrealized_pnl=Decimal("0"),
+            leverage=Decimal("5"),
+        )
+    }
+    okx.cancel_algo_orders = AsyncMock()
+    okx.place_disaster_stop = AsyncMock(return_value="algo-new")
+    cfg = PortfolioV31Config(enabled=True, wide_universe=[pair])
+    router = V31PortfolioRouter(cfg, okx, MarketDataStore(okx, []), Wide1HDataFeed(okx, cfg.wide_universe))
+    return router, okx
+
+
+def test_disaster_stop_replaces_on_side_flip_without_flat():
+    from unittest.mock import AsyncMock
+
+    from nabot.types import ExchangePosition, PositionSide, TradeType
+
+    router, okx = _make_single_pair_router("SOL-USDT", amount=Decimal("-0.07"), entry=Decimal("59.56"))
+    okx.fetch_pending_disaster_stops = AsyncMock(return_value=[
+        {"algo_id": "sol-short-1", "trading_pair": "SOL-USDT", "trigger_price": Decimal("68.50"), "is_nabot": True, "side": "buy"},
+    ])
+    asyncio.run(router._sync_catastrophe_stops())
+    assert router.disaster_algos["SOL-USDT"][0] == "sol-short-1"
+    assert router._disaster_sides["SOL-USDT"] == -1
+
+    # Flip directly from SHORT to LONG without observing amount == 0
+    okx.account_positions["SOL-USDT:NET"] = ExchangePosition(
+        trading_pair="SOL-USDT",
+        position_side=PositionSide.LONG,
+        amount=Decimal("0.29"),
+        entry_price=Decimal("59.59"),
+        unrealized_pnl=Decimal("0"),
+        leverage=Decimal("5"),
+    )
+    okx.cancel_algo_orders.reset_mock()
+    okx.place_disaster_stop.reset_mock()
+    okx.place_disaster_stop.return_value = "sol-long-2"
+
+    asyncio.run(router._sync_catastrophe_stops())
+
+    okx.cancel_algo_orders.assert_awaited_once_with([("SOL-USDT", "sol-short-1")])
+    okx.place_disaster_stop.assert_awaited_once()
+    call_kwargs = okx.place_disaster_stop.await_args.kwargs
+    assert call_kwargs["trading_pair"] == "SOL-USDT"
+    assert call_kwargs["position_side"] == TradeType.BUY
+    assert router.disaster_algos["SOL-USDT"][0] == "sol-long-2"
+    assert router._disaster_sides["SOL-USDT"] == 1
+
+
+def test_disaster_stop_periodic_audit_replaces_missing_stop():
+    from unittest.mock import AsyncMock
+
+    router, okx = _make_single_pair_router("SOL-USDT", amount=Decimal("-0.07"), entry=Decimal("59.56"))
+    okx.fetch_pending_disaster_stops = AsyncMock(return_value=[
+        {"algo_id": "sol-short-1", "trading_pair": "SOL-USDT", "trigger_price": Decimal("68.50"), "is_nabot": True, "side": "buy"},
+    ])
+    asyncio.run(router._sync_catastrophe_stops())
+    assert router.disaster_algos["SOL-USDT"][0] == "sol-short-1"
+
+    # Simulate audit interval elapsed and OKX no longer has the SOL stop
+    router._last_disaster_audit_ts -= router.DISASTER_AUDIT_INTERVAL_S + 1.0
+    okx.fetch_pending_disaster_stops = AsyncMock(return_value=[])
+    okx.place_disaster_stop.reset_mock()
+    okx.place_disaster_stop.return_value = "sol-short-reborn"
+
+    asyncio.run(router._sync_catastrophe_stops())
+
+    okx.place_disaster_stop.assert_awaited_once()
+    assert router.disaster_algos["SOL-USDT"][0] == "sol-short-reborn"
+    assert router._disaster_sides["SOL-USDT"] == -1
+
+
+def test_disaster_stop_periodic_audit_preserves_state_on_api_error():
+    from unittest.mock import AsyncMock
+
+    router, okx = _make_single_pair_router("SOL-USDT", amount=Decimal("-0.07"), entry=Decimal("59.56"))
+    okx.fetch_pending_disaster_stops = AsyncMock(return_value=[
+        {"algo_id": "sol-short-1", "trading_pair": "SOL-USDT", "trigger_price": Decimal("68.50"), "is_nabot": True, "side": "buy"},
+    ])
+    asyncio.run(router._sync_catastrophe_stops())
+    assert router.disaster_algos["SOL-USDT"][0] == "sol-short-1"
+
+    # Transient API failure during audit must NOT wipe existing stops or re-place
+    router._last_disaster_audit_ts -= router.DISASTER_AUDIT_INTERVAL_S + 1.0
+    okx.fetch_pending_disaster_stops = AsyncMock(side_effect=RuntimeError("OKX 500"))
+    okx.place_disaster_stop.reset_mock()
+
+    asyncio.run(router._sync_catastrophe_stops())
+
+    okx.place_disaster_stop.assert_not_awaited()
+    assert router.disaster_algos["SOL-USDT"][0] == "sol-short-1"
+    assert router._disaster_sides["SOL-USDT"] == -1
