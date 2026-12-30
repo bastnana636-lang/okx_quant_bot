@@ -839,7 +839,7 @@ class V31PortfolioRouter:
 
     def _ref_swap_price(self, pair: str) -> Optional[Decimal]:
         mid = self.market_data.get_price_by_type(C.EXCHANGE_NAME, pair, PriceType.MidPrice)
-        if mid.is_finite() and mid > s_decimal_0:
+        if mid is not None and mid.is_finite() and mid > s_decimal_0:
             return mid
         tk = self.wide_feed.swap_tickers.get(pair)
         if tk is not None and tk.mid_price > s_decimal_0:

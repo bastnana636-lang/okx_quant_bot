@@ -184,11 +184,50 @@ def _print_report(report: Dict[str, Any]) -> None:
     )
 
 
+def format_telegram_html(report: Dict[str, Any]) -> str:
+    """Format parity audit report as compact Telegram HTML (no network send)."""
+    import html as _html
+
+    eq = report.get("equity") or {}
+    tca = report.get("tca") or {}
+    la = report.get("ledger_activity") or {}
+    lines = [f"<b>📋 Nabot Parity 周报 ({report['window_days']:g}d)</b>"]
+    if eq.get("hours", 0) > 0:
+        lines.append(
+            f"净值: ${eq['start_equity_usd']:,.2f} → <b>${eq['end_equity_usd']:,.2f}</b> "
+            f"({eq['total_return_pct']:+.2f}%) | MaxDD {eq['max_drawdown_pct']:.2f}%"
+        )
+    else:
+        lines.append("净值快照: 暂无 (等待跨整点)")
+    attr = report.get("sleeve_attribution") or {}
+    if attr:
+        lines.append("<pre>")
+        lines.append(f"{'SLEEVE':<12} {'PNL':>9}")
+        for sl, vals in sorted(attr.items()):
+            lines.append(f"{_html.escape(sl):<12} {float(vals['pnl_usd']):>+9.2f}")
+        lines.append("</pre>")
+        if report.get("erc_shadow_vs_live_pnl_usd") is not None:
+            lines.append(f"ERC Shadow vs Live: <code>{report['erc_shadow_vs_live_pnl_usd']:+.2f} USDT</code>")
+    if int(tca.get("total_orders") or 0) > 0:
+        mf = tca.get("maker_fill_rate")
+        ws = tca.get("weighted_slippage_bps")
+        lines.append(
+            f"TCA: Maker={f'{mf*100:.1f}%' if mf is not None else 'n/a'} | "
+            f"滑点={f'{ws:+.2f}bps' if ws is not None else 'n/a'} ({_html.escape(report['slippage_vs_v10_ref'])})"
+        )
+    lines.append(
+        f"成交 {la.get('fills', 0)} 笔 (${la.get('volume_usd', 0):,.0f}) | "
+        f"费用 -${la.get('fees_usd', 0):.2f} | 资金费 {la.get('funding_usd', 0):+.2f}"
+    )
+    return "\n".join(lines)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Audit live equity, sleeve attribution, and TCA vs V10 benchmarks.")
     parser.add_argument("--db", default=None, help="Path to SQLite ledger (default: auto-resolved runtime DB).")
     parser.add_argument("--days", type=float, default=14.0, help="Lookback window in days (default: 14).")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    parser.add_argument("--telegram-html", action="store_true", dest="tg_html", help="Emit Telegram HTML summary.")
     args = parser.parse_args(argv)
 
     db_path = args.db or bot_state.resolve_db_path()
@@ -199,6 +238,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     report = build_parity_report(db_path, days=args.days)
     if args.as_json:
         print(json.dumps(report, indent=2))
+    elif args.tg_html:
+        print(format_telegram_html(report))
     else:
         _print_report(report)
     return 0
