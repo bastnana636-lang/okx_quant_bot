@@ -62,7 +62,7 @@ portfolio_v31:
   carry_exit_fr: 0.00003
   carry_min_prem: -0.0010
   overlay_leverage: 5
-  min_rebal_notional_usd: 8.0
+  min_rebal_notional_usd: 3.5
   maker_timeout_s: 12
   maker_reprice_s: 6
   maker_improve_spread_bps: 4.0

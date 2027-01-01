@@ -632,6 +632,8 @@ def test_cockpit_labels_offsetting_xsec_subsleeves_not_external():
     )
     assert "XSEC(net~0)" in out
     assert "external" not in out
+    assert "disabled (config)" in out
+    assert "acctLv=3 < 3" not in out
 
 
 def test_cli_pause_resume_flatten_commands(tmp_path: Path, monkeypatch):
@@ -656,6 +658,19 @@ def test_cli_pause_resume_flatten_commands(tmp_path: Path, monkeypatch):
     assert res_flatten.exit_code == 0, res_flatten.output
     assert bot_mod.has_flatten_request() is True
     bot_mod.clear_flatten_request()
+
+
+def test_maker_fail_streak_falls_back_to_market_and_clears(tmp_path: Path):
+    """After 2 zero-fill LIMIT_MAKER cancellations on a pair, router falls back to MARKET and clears streak."""
+    router, okx, _md, ledger = _make_mock_router(tmp_path, maker_timeout_s=12)
+    router._maker_fail_streak["BTC-USDT"] = 2
+    asyncio.run(router._reconcile_swap_deltas(100.0, {"BTC-USDT": Decimal("1")}))
+    assert okx.place_order.await_count == 1
+    kw = okx.place_order.call_args.kwargs
+    assert kw["order_type"] == OrderType.MARKET
+    assert "BTC-USDT" not in router._maker_fail_streak
+    ledger.close()
+
 
 
 

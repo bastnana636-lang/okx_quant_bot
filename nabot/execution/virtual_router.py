@@ -689,6 +689,7 @@ class V31PortfolioRouter:
         self.managed_spot_qty: Dict[str, Decimal] = {}
         self.pending_swap_orders: Dict[str, PendingNetOrder] = {}
         self.pending_spot_orders: Dict[str, PendingNetOrder] = {}
+        self._maker_fail_streak: Dict[str, int] = {}
         self.disaster_algos: Dict[str, Tuple[str, Decimal]] = {}  # pair -> (algo_id, trigger_px)
         self._disaster_sides: Dict[str, int] = {}  # pair -> +1 (LONG) or -1 (SHORT)
         self._last_disaster_audit_ts: float = 0.0
@@ -1395,6 +1396,11 @@ class V31PortfolioRouter:
                 ord_ = pno.order
                 if ord_.is_done:
                     self._record_order_tca(pno, now)
+                    if not is_spot:
+                        if ord_.executed_amount_base > s_decimal_0:
+                            self._maker_fail_streak.pop(pair, None)
+                        elif ord_.order_type == OrderType.LIMIT_MAKER:
+                            self._maker_fail_streak[pair] = self._maker_fail_streak.get(pair, 0) + 1
                     if is_spot and ord_.executed_amount_base > s_decimal_0:
                         cur_m = self.managed_spot_qty.get(pair, s_decimal_0)
                         delta_b = ord_.executed_amount_base if ord_.trade_type == TradeType.BUY else -ord_.executed_amount_base
@@ -1453,6 +1459,7 @@ class V31PortfolioRouter:
         }
         min_notional = Decimal(str(self.cfg.min_rebal_notional_usd))
         placed_summary: List[str] = []
+        refreshed_wide_tickers = False
         for pair in sorted(all_pairs):
             if pair in self.pending_swap_orders:
                 continue
@@ -1481,14 +1488,30 @@ class V31PortfolioRouter:
                 cur_qty < s_decimal_0 and side == TradeType.BUY and q_amt <= abs(cur_qty)
             )
             is_urgent = pair in self.virtual_pm.urgent_pairs
-            use_maker = (not is_urgent) and (self.cfg.maker_timeout_s > 0)
+            maker_streak = self._maker_fail_streak.get(pair, 0)
+            use_maker = (not is_urgent) and (self.cfg.maker_timeout_s > 0) and (maker_streak < 2)
             order_type = OrderType.MARKET
             order_px: Optional[Decimal] = None
 
             if use_maker:
-                tk = self.wide_feed.swap_tickers.get(pair)
                 bid = self.market_data.get_price_by_type(C.EXCHANGE_NAME, pair, PriceType.BestBid)
                 ask = self.market_data.get_price_by_type(C.EXCHANGE_NAME, pair, PriceType.BestAsk)
+                if (not bid.is_finite() or bid <= s_decimal_0) or (not ask.is_finite() or ask <= s_decimal_0):
+                    last_tk_ts = float(getattr(self.wide_feed, "last_refresh_ts", 0.0) or 0.0)
+                    if (
+                        not refreshed_wide_tickers
+                        and (maker_streak >= 1 or (now - last_tk_ts) > 15.0)
+                        and hasattr(self.okx, "fetch_swap_tickers_all")
+                    ):
+                        try:
+                            fresh = await self.okx.fetch_swap_tickers_all()
+                            if isinstance(fresh, dict) and fresh:
+                                self.wide_feed.swap_tickers = fresh
+                                self.wide_feed.last_refresh_ts = now
+                        except Exception as exc:
+                            logger.debug("V3.1 fresh ticker lookup before Maker %s failed: %s", pair, exc)
+                        refreshed_wide_tickers = True
+                tk = self.wide_feed.swap_tickers.get(pair)
                 if (not bid.is_finite() or bid <= s_decimal_0) and tk is not None:
                     bid = tk.best_bid
                 if (not ask.is_finite() or ask <= s_decimal_0) and tk is not None:
@@ -1523,6 +1546,8 @@ class V31PortfolioRouter:
                 )
                 if is_urgent:
                     self.virtual_pm.urgent_pairs.discard(pair)
+                if order_type == OrderType.MARKET:
+                    self._maker_fail_streak.pop(pair, None)
                 self.pending_swap_orders[pair] = PendingNetOrder(
                     order=ord_,
                     placed_at=now,
@@ -1555,6 +1580,7 @@ class V31PortfolioRouter:
         all_pairs = set(targets.keys()) | set(self.managed_spot_qty.keys())
         min_notional = Decimal(str(self.cfg.min_rebal_notional_usd))
         placed_summary: List[str] = []
+        refreshed_wide_tickers = False
         for pair in sorted(all_pairs):
             if pair in self.pending_spot_orders:
                 continue

@@ -895,7 +895,10 @@ def _render_portfolio_cockpit(
             c_det = "0 pairs (waiting funding >= enter)"
     else:
         c_status = pal.yellow("OFF")
-        c_det = f"disabled (acctLv={acct_lv} < 3)" if acct_lv is not None else "disabled"
+        if acct_lv is not None and int(acct_lv) < 3:
+            c_det = f"disabled (acctLv={acct_lv} < 3)"
+        else:
+            c_det = "disabled (config)"
     sleeve_rows.append(
         [
             pal.bold_white("CARRY"),
