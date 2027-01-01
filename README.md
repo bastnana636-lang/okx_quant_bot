@@ -2,13 +2,13 @@
 
 基于纯 Python 自研轻量引擎 **Nabot Native 2.0** 打造的本地 / 服务器 OKX 永续合约多币种量化交易系统（**零 Hummingbot 依赖、零 Cython / C++ 编译、无需 Docker Desktop**，直接运行于本机 Python `.venv`）。
 
-系统采用严格零未来函数（Zero Lookahead）的因果时序设计，当前实盘默认运行 **`V10_Mix35x_Clean`** 多引擎组合架构：以 **Core 11 币种 5m 多策略引擎** 为底座，通过 **虚拟子账本与统一净额路由** 正交叠加 **4 套 34 币种截面策略（总计 `1.30x`：`xsec_adr 0.35` + `xsec_struct 0.35` + `xsec_pcarry 0.25` + `xsec_crowd 0.35`）**、**Delta 中性期现套利 (`Carry 0.50`)** 与 **外部链上/拥挤度 Feed（`OnChainDataFeed` + `CrowdMetricsFeed`，后者内置 OKX Rubik 备源）**，并由 **Downside EWMA 波动率目标 (`VT32`, 硬杠杆上限 `3.5x`)** 与可选 **45d 下行风险平价 (`ErcRiskParityController`, 默认 Shadow 模式)** 统一控盘；配套全真历史因果回测模拟器、小时级归因与滑点 TCA、应急制动（`pause`/`resume`/`flatten`）、Linux `systemd` 部署与一键 GCloud 发布脚本、macOS/Windows 原生安装包与完整单元测试套件。
+系统采用严格零未来函数（Zero Lookahead）的因果时序设计，当前实盘默认运行 **`V10_110u_NoCarry30x_SubAcct`** 多引擎组合架构（独立小资金子账户，关闭现货 `Carry`）：以 **Core 11 币种 5m 多策略引擎 (`1.00`)** 为底座，通过 **虚拟子账本与统一净额路由** 正交叠加 **4 套 34 币种截面策略（总计 `1.30x`：`xsec_adr 0.35` + `xsec_struct 0.35` + `xsec_pcarry 0.25` + `xsec_crowd 0.35`）** 与 **外部链上/拥挤度 Feed（`OnChainDataFeed` + `CrowdMetricsFeed`，后者内置 OKX Rubik 备源）**，并由 **Downside EWMA 波动率目标 (`VT32`, 硬杠杆上限 `3.0x`)** 与可选 **45d 下行风险平价 (`ErcRiskParityController`, 默认 Shadow 模式)** 统一控盘；当资金充足且 `acctLv >= 3` 时，可开启 **Delta 中性期现套利 (`Carry 0.50`)** 切换为 **`V10_Mix35x_Clean` (`3.5x`)** 满血模式。配套全真历史因果回测模拟器、小时级归因与滑点 TCA、应急制动（`pause`/`resume`/`flatten`）、Linux `systemd` 部署与一键 GCloud 发布脚本、macOS/Windows 原生安装包与完整单元测试套件。
 
 ---
 
 ## 目录
 
-- [核心架构与策略引擎 (`V4_Balanced_Champion`)](#核心架构与策略引擎-v4_balanced_champion)
+- [核心架构与策略引擎 (`V10 多引擎组合`)](#核心架构与策略引擎-v10-多引擎组合)
 - [项目结构](#项目结构)
 - [支持交易对与实盘默认配置](#支持交易对与实盘默认配置)
 - [快速开始](#快速开始)
@@ -20,7 +20,7 @@
 
 ---
 
-## 核心架构与策略引擎 (`V4_Balanced_Champion`)
+## 核心架构与策略引擎 (`V10 多引擎组合`)
 
 实盘编排由 [`conf/scripts/conf_okx_multi.yml`](conf/scripts/conf_okx_multi.yml) 与 11 个 Core 品种配置驱动，在 [`nabot/strategy/coordinator.py`](nabot/strategy/coordinator.py) 与 [`nabot/execution/virtual_router.py`](nabot/execution/virtual_router.py) 中分为两层协同运行：
 
@@ -43,7 +43,7 @@
    - 仅在非单边震荡期（`regime_dir == 0` 且 BTC 4H 非单边）触发：`CHOP_MR` 基于 5m 滚动 Z-Score 双向回归（`chop_mr_allow_short: true`、独立保证金比例 `8%`、净边际成本过滤 `>= 30 bps`）；`CHOP_B3` 结合实时与历史资金费率 Z-Score 做空极值正费率拥挤。
    - **C_V4 交接与确认离场**：趋势恢复时支持同向仓位无损交接（`chop_mr_same_dir_handoff: true`、`b3_handoff_same_dir: true`），逆向仓位则在趋势体制确认后离场（`chop_mr_confirmed_regime_exit: true`、`chop_b3_confirmed_regime_exit: true`）。
 
-### 二、V10 组合叠加层与统一净额路由 (`V10_Mix35x_Clean` / `portfolio_v31`)
+### 二、V10 组合叠加层与统一净额路由 (`portfolio_v31`)
 
 由 [`nabot/strategy/v31_overlays.py`](nabot/strategy/v31_overlays.py)、[`nabot/market/wide_feed.py`](nabot/market/wide_feed.py)、[`nabot/market/onchain_feed.py`](nabot/market/onchain_feed.py)、[`nabot/market/crowd_feed.py`](nabot/market/crowd_feed.py) 与 [`nabot/execution/virtual_router.py`](nabot/execution/virtual_router.py) 实现：
 
@@ -56,11 +56,11 @@
    - **`xsec_pcarry` (`0.25`)**：双向永续资金费率与基差截面（`V10_PERP_CARRY_FACTORS`）。
    - **`xsec_crowd` (`0.35`)**：账户拥挤逆向 Alpha（`V10_CROWD_CONTRA_FACTORS`），数据源由 `CrowdMetricsFeed` 拉取 Binance 公开多空账户比并在异常时自动回退至 OKX Rubik。
 
-3. **Delta 中性期现套利 (`Carry`, 权重 `0.50`)**
-   - 现货做多 + 永续做空赚取正资金费率（`carry_enter_fr: 0.00015`、`carry_exit_fr: 0.00003`、`carry_min_prem: -0.0010`，最多 `5` 对）；内置 OKX 账户模式校验（要求 `acctLv >= 3` 跨币种保证金模式方可开仓）。
+3. **Delta 中性期现套利 (`Carry`, 独立小资金默认关闭)**
+   - 现货做多 + 永续做空赚取正资金费率（`carry_enter_fr: 0.00015`、`carry_exit_fr: 0.00003`、`carry_min_prem: -0.0010`，最多 `5` 对）；内置 OKX 账户模式校验（要求 `acctLv >= 3` 跨币种保证金模式方可开仓）。当前 `V10_110u_NoCarry30x_SubAcct` 配置默认 `carry_enabled: false`（`carry_weight: 0.00`）；当独立账户资金 `>= 500 USDT` 且 `acctLv >= 3` 时可开启 `carry_weight: 0.50`。
 
 4. **Downside EWMA 波动率目标、45d ERC 与风控护栏**
-   - 每 4 小时基于 `20 天` 半衰期下行 EWMA 波动率动态调节全局缩放系数（`target_vol: 0.32`、区间 `0.45x ~ 1.00x`），硬总杠杆上限 **`3.5x`**（`max_gross_lev: 3.5`），配置百分比回撤熔断（`max_global_drawdown_pct: 0.15`）与 `20%` 灾难止损线。
+   - 每 4 小时基于 `20 天` 半衰期下行 EWMA 波动率动态调节全局缩放系数（`target_vol: 0.32`、区间 `0.45x ~ 1.00x`），硬总杠杆上限 **`3.0x`**（开启 Carry 时为 `3.5x`），配置绝对/百分比双重回撤熔断（`max_global_drawdown_quote: 25`、`max_global_drawdown_pct: 0.15`）与 `20%` 灾难止损线。
    - 内置 `ErcRiskParityController`（`erc_shadow_enabled: true`, `erc_enabled: false`），默认以 Shadow 模式记录 45d 下行风险平价归因对照，稳定后可一键切换为实盘。
 
 5. **实盘可观测性与应急控制（P0/P1）**
@@ -79,7 +79,7 @@ quant_okx_trader/
 │   ├── types.py                  # 核心枚举与不可变领域模型
 │   ├── config/                   # Pydantic v2 配置（含 PortfolioV31Config）与本地加密密钥库
 │   ├── okx/                      # OKX v5 永续/现货 REST & WS 客户端、鉴权、限流与订单追踪
-│   ├── market/                   # Business/Public WS 喂价 + Wide1HDataFeed (35 币种 1H 宽标的池)
+│   ├── market/                   # Business/Public WS 喂价 + Wide1HDataFeed (34 币种 1H 宽标的池)
 │   ├── execution/                # OKXPositionManager (三段止盈/追踪) + V31PortfolioRouter (虚拟子账本净额路由)
 │   ├── strategy/                 # StrategyCoordinator (Core 5m) + v31_overlays.py (XSEC/TSMOM/Carry/EWMA VT)
 │   ├── storage/                  # 精简 SQLAlchemy 账本（SQLite 持久化与重启恢复）
@@ -150,7 +150,7 @@ quant_okx_trader/
 ### 统一核心与组合参数
 - **Core 仓位与风控**：`margin_ratio: 0.30`、`max_margin_cap: null`、`max_positions: 3`（TP1 锁利槽位可回收，总上限 `max_total_swing_positions: 6`）、`max_open_risk_pct: 0.032`、`corr_risk_budget: true`、`daily_loss_limit: 0.02`、`unprot_2nd_scale: 0.60`、`unprot_3rd_scale: 0.40`、`dd_derisk_thresh: 0.08`、`dd_derisk_scale: 0.50`、`eq_ma_days: 30`、`long_only: false`。
 - **冷却与时效**：`executor_refresh_time: 300`（5 分钟未成交重报）、`cooldown_time: 3600`（1h）、`stop_loss_cooldown_time: 43200`（12h）、`time_limit: 259200`（72h）。
-- **宽标的池 (`wide_universe`, 35 币种)**：除上述 Core 11 外，还包括 `AAVE, ALGO, APT, ARB, ATOM, BCH, BNB, COMP, CRV, DOT, DYDX, ETC, FIL, GALA, ICP, INJ, LDO, MANA, NEAR, OP, SAND, TRX, UNI, VET`（均对 `USDT`），供 `XSEC_4TR` 与 `Carry` 叠加层使用。
+- **宽标的池 (`wide_universe`, 34 币种)**：除上述 Core 11 外，还包括 `AAVE, ALGO, APT, ARB, ATOM, BCH, BNB, COMP, CRV, DOT, DYDX, ETC, FIL, GALA, ICP, INJ, LDO, MANA, NEAR, OP, SAND, TRX, UNI`（均对 `USDT`），供 `XSEC` 与 `Carry` 叠加层使用。
 
 > 修改 `conf/controllers/` 或 `conf/scripts/conf_okx_multi.yml` 后，需执行 `make stop && make start`（或重启 systemd 服务 / 启动器）使新配置生效。
 
@@ -286,7 +286,7 @@ nabot alert-test --daily-report
 | `make install-prod` | — | 仅安装生产运行所需的最小依赖 (`setup/requirements-prod.txt`) |
 | `make start` | `python3 native/launcher.py start` | 完成本机配置、校验参数、后台启动引擎并等待就绪 |
 | `make stop` | `python3 native/launcher.py stop` | 优雅停止策略（幂等处理，不强行撤销交易所保护单） |
-| `make status` | `python3 native/launcher.py status` | 终端渲染 Core 11 信号、虚拟子账本与 V4 组合持仓/盈亏 |
+| `make status` | `python3 native/launcher.py status` | 终端渲染 Core 11 信号、虚拟子账本与 V10 组合持仓/盈亏 |
 | `make logs` | `python3 native/launcher.py logs` | 实时跟踪策略进程滚动日志 |
 | `make wait-ready` | — | 手动等待 K 线订阅与 OKX 连接就绪（支持 `READY_TIMEOUT=120`） |
 | `make validate` | `nabot validate` | 只读校验所有控制器与组合配置合法性 |
@@ -294,7 +294,9 @@ nabot alert-test --daily-report
 | `make test` | — | 使用 `coverage` 运行完整单元测试套件 (`test/nabot/` + `test/strategy_unit/`) |
 | `make link-cli` | — | 将 `bin/hbot-host` 软链接到 `PATH`，在终端直接使用 `nabot` / `hbot` |
 | — | `nabot balance` / `nabot history` | 查询 OKX 账户实时余额与本地账本历史成交 |
-| — | `nabot smoke-v31` | 对 V3.1/V4 宽标的池与叠加层执行联调冒烟检查 |
+| — | `nabot tca --days 7` / `nabot attribution --days 7` | 查看执行 TCA（Maker 成交率/滑点）与分 Sleeve 收益归因 |
+| — | `nabot pause` / `nabot resume` / `nabot flatten --yes` | 暂停新开仓、恢复交易、或应急撤单并市价平仓停机 |
+| — | `nabot smoke-v31` | 对 V10 宽标的池与叠加层执行只读联调冒烟检查 |
 | — | `nabot reset-drawdown` | 手动重置净值回撤降仓状态 |
 | — | `nabot setup --telegram` / `nabot alert-test` | 交互式配置并测试 Telegram 机器人报警推送 |
 | — | `python3 native/launcher.py replace-keys` | 重新输入并加密覆盖本机 OKX API 凭据 |
@@ -332,7 +334,7 @@ python3 okx_human_trader.py --period 1year --no-fetch --no-chop-b3
 
 ## 风控与执行保护机制
 
-1. **组合级波动率目标与总杠杆封顶**：`EwmaVolTargetController` 每 4 小时基于 20 天下行 EWMA 波动率动态缩放组合敞口（目标波动率 `32%`），并强制限制总名义杠杆不超过 `3.5x`，叠加 `20%` 灾难止损线。
+1. **组合级波动率目标与总杠杆封顶**：`EwmaVolTargetController` 每 4 小时基于 20 天下行 EWMA 波动率动态缩放组合敞口（目标波动率 `32%`），并强制限制总名义杠杆不超过 `3.0x`（开启 Carry 时 `3.5x`），叠加 `20%` 灾难止损线。
 2. **相关性风险预算与单日回撤熔断**：Core 引擎启用 7 天 BTC 相关性单因子风险预算（`max_open_risk_pct: 0.032`）、未保护并发仓位递减缩放（第 2/3 笔分别按 `0.60x / 0.40x`）、单日回撤熔断（`daily_loss_limit: 0.02`）以及净值曲线自适应降仓（回撤 `>= 8%` 且低于 30 日均线时自动降仓至 `0.50x`）。
 3. **账户实盘状态同步与账户模式门控**：启动及运行期间持续与 OKX 账户持仓、挂单和 SQLite 账本对账；`Carry` 模块在下单前强制检查 `acctLv >= 3`（跨币种保证金），未满足时自动跳过并告警。
 4. **盘口点差保护与 Maker 优先执行**：下单前校验盘口有效性与点差上限（`max_bid_ask_spread_pct: 0.002`），按合约最小步长量化价格与张数；非紧急离场与净额调仓优先 Maker 挂单 `12s` 超时回退市价，硬止损直接市价执行。

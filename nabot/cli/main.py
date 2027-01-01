@@ -866,7 +866,7 @@ def tca(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Show execution Transaction Cost Analysis (Maker fill rate, timeouts, slippage bps)."""
-    resolved = db or bot_state.resolve_db_path()
+    resolved = db or bot.resolve_db_path()
     if not resolved or not Path(resolved).is_file():
         typer.echo(f"SQLite ledger not found: {resolved or '(none)'}", err=True)
         raise typer.Exit(ExitCode.ERROR)
@@ -909,7 +909,7 @@ def attribution(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output."),
 ) -> None:
     """Show hourly mark-to-market PnL attribution per virtual sleeve (including erc_shadow)."""
-    resolved = db or bot_state.resolve_db_path()
+    resolved = db or bot.resolve_db_path()
     if not resolved or not Path(resolved).is_file():
         typer.echo(f"SQLite ledger not found: {resolved or '(none)'}", err=True)
         raise typer.Exit(ExitCode.ERROR)
@@ -938,14 +938,14 @@ def pause_cmd(
     reason: str = typer.Option("cli", "--reason", help="Optional reason recorded in pause.req."),
 ) -> None:
     """Enter PAUSED close-only mode (no new entries; exits and disaster stops stay active)."""
-    bot_state.set_paused(reason)
+    bot.set_paused(reason)
     typer.echo(f"PAUSE requested (reason={reason!r}). Engine will stop opening new entries on next tick.")
 
 
 @app.command("resume")
 def resume_cmd() -> None:
     """Clear PAUSED mode and resume normal trading."""
-    bot_state.clear_paused()
+    bot.clear_paused()
     typer.echo("RESUME requested. Engine will resume normal trading on next tick.")
 
 
@@ -958,7 +958,7 @@ def flatten_cmd(
     if not yes:
         typer.echo("Refusing to flatten without --yes.", err=True)
         raise typer.Exit(ExitCode.ERROR)
-    bot_state.request_flatten(reason)
+    bot.request_flatten(reason)
     typer.echo(f"FLATTEN requested (reason={reason!r}). Engine will cancel orders, close all managed legs, and stop.")
 
 

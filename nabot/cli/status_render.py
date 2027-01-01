@@ -956,6 +956,11 @@ def _render_portfolio_cockpit(
         if not parts:
             if pair in targets_swap:
                 parts.append(pal.cyan("V7_NET" if is_v7 else ("V4_NET" if is_v4 else "V3.1_NET")))
+            elif any(
+                abs(_to_float((sleeve_swap.get(sk) or {}).get(pair)) or 0.0) >= 1.0
+                for sk in ("xsec_adr", "xsec_struct", "xsec_pcarry", "xsec_crowd")
+            ):
+                parts.append(pal.dim("XSEC(net~0)"))
             else:
                 parts.append(pal.dim("external"))
 

@@ -1458,6 +1458,8 @@ class V31PortfolioRouter:
                 continue
             cur_qty = self._current_net_swap_qty(pair)
             tgt_qty = targets.get(pair, s_decimal_0)
+            if tgt_qty != s_decimal_0 and self.okx.quantize_order_amount(pair, abs(tgt_qty)) <= s_decimal_0:
+                tgt_qty = s_decimal_0
             delta = tgt_qty - cur_qty
             if delta == s_decimal_0:
                 continue

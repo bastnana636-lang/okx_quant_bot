@@ -1,7 +1,7 @@
 script_file_name: v2_with_controllers.py
-max_global_drawdown_quote: 90
+max_global_drawdown_quote: 25
 max_global_drawdown_pct: 0.15
-max_controller_drawdown_quote: 45
+max_controller_drawdown_quote: 15
 controllers_config:
   - conf_okx_pmm_btc.yml
   - conf_okx_pmm_eth.yml
@@ -16,14 +16,14 @@ controllers_config:
   - conf_okx_pmm_zec.yml
 portfolio_v31:
   enabled: true
-  version: "V10_Mix35x_Clean"
+  version: "V10_110u_NoCarry30x_SubAcct"
   virtual_books: true
   core_weight: 1.00
   xsec_4tr_weight: 0.35
   xsec_struct_weight: 0.35
   xsec_perp_carry_weight: 0.25
   xsec_crowd_weight: 0.35
-  carry_weight: 0.50
+  carry_weight: 0.00
   tsmom_lo_weight: 0.00
   vol_target_mode: "downside_ewma"
   vol_rebal_hours: 4
@@ -31,7 +31,7 @@ portfolio_v31:
   vol_halflife_days: 20.0
   min_vol_scale: 0.45
   max_vol_scale: 1.00
-  max_gross_lev: 3.5
+  max_gross_lev: 3.0
   xsec_max_univ: 28
   xsec_top_k: 5
   xsec_buffer_mult: 2.2
@@ -55,14 +55,14 @@ portfolio_v31:
   tsmom_max_gross_lev: 1.5
   tsmom_rebal_hours: 4
   tsmom_deadband: 0.20
-  carry_enabled: true
+  carry_enabled: false
   carry_max_univ: 20
   carry_max_pairs: 5
   carry_enter_fr: 0.00015
   carry_exit_fr: 0.00003
   carry_min_prem: -0.0010
   overlay_leverage: 5
-  min_rebal_notional_usd: 15.0
+  min_rebal_notional_usd: 8.0
   maker_timeout_s: 12
   maker_reprice_s: 6
   maker_improve_spread_bps: 4.0

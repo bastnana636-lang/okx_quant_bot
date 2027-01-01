@@ -474,7 +474,7 @@ def test_prod_config_stays_v10_clean_with_shadow_erc():
     cfg = load_bot_config("conf_okx_multi.yml")
     assert cfg.max_global_drawdown_pct == pytest.approx(0.15)
     assert cfg.portfolio_v31 is not None
-    assert cfg.portfolio_v31.version == "V10_Mix35x_Clean"
+    assert cfg.portfolio_v31.version == "V10_110u_NoCarry30x_SubAcct"
     assert cfg.portfolio_v31.erc_enabled is False
     assert cfg.portfolio_v31.erc_shadow_enabled is True
     assert cfg.portfolio_v31.maker_reprice_s == 6
@@ -542,4 +542,120 @@ def test_cockpit_renders_paused_ddguard_crowd_source_and_erc():
     assert "1.15" in out
     assert "15.0%" in out
     assert "DDGuard" in out
+
+
+def test_dust_target_snaps_to_zero_and_closes_residual_position(tmp_path: Path):
+    """When offsetting XSEC sub-sleeves leave sub-lot dust target, residual position < min_rebal closes flat."""
+    from types import SimpleNamespace
+
+    router, okx, _md, ledger = _make_mock_router(tmp_path, min_rebal_notional_usd=8.0)
+    router.cfg.wide_universe = ["AVAX-USDT"]
+    # Existing residual short: -1.3 AVAX @ $5.65 = -$7.345 (< $8.0 min_rebal_notional_usd)
+    okx.account_positions = {
+        "AVAX-USDT": SimpleNamespace(
+            trading_pair="AVAX-USDT",
+            amount=Decimal("-1.3"),
+            entry_price=Decimal("5.73"),
+            unrealized_pnl=Decimal("0.11"),
+            leverage=5,
+        )
+    }
+    okx.quantize_order_amount = lambda pair, amt: (amt // Decimal("0.1")) * Decimal("0.1")
+    router._ref_swap_price = lambda pair: Decimal("5.65")
+    router._ensure_pair_leverage = AsyncMock(return_value=True)
+    router.is_managed_pair = lambda pair: pair == "AVAX-USDT"
+
+    # Dust net target: -0.012 AVAX (quantizes to 0.0 -> must snap to 0 and trigger closing_flat=True)
+    asyncio.run(router._reconcile_swap_deltas(100.0, {"AVAX-USDT": Decimal("-0.012")}))
+    assert okx.place_order.await_count == 1
+    kw = okx.place_order.call_args.kwargs
+    assert kw["trading_pair"] == "AVAX-USDT"
+    assert kw["side"] == TradeType.BUY
+    assert kw["amount"] == Decimal("1.3")
+    assert kw["reduce_only"] is True
+    ledger.close()
+
+
+def test_cockpit_labels_offsetting_xsec_subsleeves_not_external():
+    from nabot.cli.status_render import Palette, render_structured_status
+
+    now = time.time()
+    snapshot = {
+        "name": "conf_okx_multi",
+        "pid": 12345,
+        "running": True,
+        "updated_at": now,
+        "account_summary": {"total_equity_usd": 110.0, "available_usdt": 80.0},
+        "account_positions": {
+            "okx_perpetual": [
+                {
+                    "trading_pair": "AVAX-USDT",
+                    "side": "SHORT",
+                    "amount": 1.3,
+                    "entry_price": 5.73,
+                    "mark_price": 5.65,
+                    "unrealized_pnl": 0.11,
+                    "leverage": 5,
+                }
+            ]
+        },
+        "health": {
+            "loop_lag_ms": 10.0,
+            "max_loop_lag_ms": 40.0,
+            "ws": {"private": {"connected": True, "reconnects": 0}},
+        },
+        "v31_portfolio": {
+            "version": "V10_110u_NoCarry30x_SubAcct",
+            "virtual_books": True,
+            "account_level": 3,
+            "carry_active": False,
+            "wide_ready": True,
+            "wide_active_pairs": 34,
+            "weights": {"core": 1.0, "xsec": 1.3, "carry": 0.0, "tsmom": 0.0},
+            "vol_target": {"mode": "downside_ewma", "target_vol": 0.32, "scale": 1.0, "eff_gross_lev": 0.5, "max_gross_lev": 3.0},
+            "targets_swap_usd": {},
+            "sleeve_swap_usd": {
+                "core": {},
+                "xsec": {},
+                "xsec_struct": {"AVAX-USDT": -1.46},
+                "xsec_pcarry": {"AVAX-USDT": 1.39},
+            },
+        },
+    }
+    out = render_structured_status(
+        snapshot=snapshot,
+        meta={"name": "conf_okx_multi", "started_at": now - 60},
+        issues=[],
+        errors={"count": 0, "window": 200, "recent": []},
+        pal=Palette(enabled=False),
+        now=now,
+    )
+    assert "XSEC(net~0)" in out
+    assert "external" not in out
+
+
+def test_cli_pause_resume_flatten_commands(tmp_path: Path, monkeypatch):
+    """CLI pause/resume/flatten use `bot` state module without NameError."""
+    from typer.testing import CliRunner
+
+    from nabot.cli.main import app as cli_app
+    from nabot.runtime import state as bot_mod
+
+    monkeypatch.setattr(bot_mod, "bot_dir", lambda: tmp_path)
+    runner = CliRunner()
+
+    res_pause = runner.invoke(cli_app, ["pause", "--reason", "test"])
+    assert res_pause.exit_code == 0, res_pause.output
+    assert bot_mod.is_paused() is True
+
+    res_resume = runner.invoke(cli_app, ["resume"])
+    assert res_resume.exit_code == 0, res_resume.output
+    assert bot_mod.is_paused() is False
+
+    res_flatten = runner.invoke(cli_app, ["flatten", "--yes", "--reason", "test"])
+    assert res_flatten.exit_code == 0, res_flatten.output
+    assert bot_mod.has_flatten_request() is True
+    bot_mod.clear_flatten_request()
+
+
 

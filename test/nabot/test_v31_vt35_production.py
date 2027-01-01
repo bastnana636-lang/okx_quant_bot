@@ -100,7 +100,7 @@ def test_production_config_v31_vt35_fixed():
     assert cfg.portfolio_v31 is not None
     v = cfg.portfolio_v31
     assert v.enabled is True
-    assert v.version == "V10_Mix35x_Clean"
+    assert v.version == "V10_110u_NoCarry30x_SubAcct"
     assert v.virtual_books is True
     assert v.core_weight == 1.00
     assert v.xsec_4tr_weight == 0.35
@@ -108,13 +108,14 @@ def test_production_config_v31_vt35_fixed():
     assert v.xsec_perp_carry_weight == 0.25
     assert v.xsec_crowd_weight == 0.35
     assert v.total_xsec_weight == 1.30
-    assert v.carry_weight == 0.50
+    assert v.carry_weight == 0.00
+    assert v.carry_enabled is False
     assert v.tsmom_lo_weight == 0.00
     assert v.vol_target_mode == "downside_ewma"
     assert v.vol_rebal_hours == 4
     assert v.target_vol == 0.32
     assert v.max_vol_scale == 1.00
-    assert v.max_gross_lev == 3.5
+    assert v.max_gross_lev == 3.0
     assert v.xsec_buffer_mult == 2.2
     assert v.xsec_tranche_phases == [0, 6, 12, 18]
     assert v.xsec_blend_mode == "blend"
@@ -150,12 +151,12 @@ def test_cli_validate_shows_v31():
     runner = CliRunner()
     res = runner.invoke(cli_app, ["validate", "--config", "conf_okx_multi.yml"])
     assert res.exit_code == 0, res.output
-    assert "V10_Mix35x_Clean" in res.output
+    assert "V10_110u_NoCarry30x_SubAcct" in res.output
     assert "xsec_total=1.30" in res.output
     assert "vt_mode=downside_ewma" in res.output
     assert "target_vol=0.32" in res.output
     assert "max_vol_scale=1.0" in res.output
-    assert "max_gross_lev=3.5x" in res.output
+    assert "max_gross_lev=3.0x" in res.output
 
 
 @pytest.mark.asyncio
