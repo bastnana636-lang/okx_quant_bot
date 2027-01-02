@@ -627,13 +627,17 @@ def _render_portfolio_cockpit(
         pnl_str = pnl_detail
 
     # Exposure & Leverage Gauge line
+    act_lev = _to_float(vt.get("actual_gross_lev"))
+    if act_lev is None and equity_usd and equity_usd > 0:
+        act_lev = gross_usd / equity_usd
+    act_part = f" (act {act_lev:.2f}x)" if act_lev is not None else ""
     net_pct_str = f" ({net_usd / equity_usd * 100.0:+.1f}%)" if (equity_usd and equity_usd > 0) else ""
     lev_bar = _render_lev_bar(eff_lev, max_lev, pal)
     exp_line = (
         f"Long {pal.green(_fmt_usd(total_long_usd))} · "
         f"Short {pal.red(_fmt_usd(-total_short_usd))} · "
         f"Net {_color_pnl_text(_fmt_usd(net_usd, signed=True) + net_pct_str, net_usd, pal)} · "
-        f"Gross {pal.bold_white(f'{eff_lev:.2f}x')}/{max_lev:.1f}x {lev_bar}"
+        f"Gross {pal.bold_white(f'{eff_lev:.2f}x')}/{max_lev:.1f}x{pal.dim(act_part)} {lev_bar}"
     )
 
     # Vol-Targeting line

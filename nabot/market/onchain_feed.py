@@ -63,7 +63,8 @@ class OnChainDataFeed:
     ) -> None:
         self.cache_path = Path(cache_path) if cache_path is not None else DEFAULT_CACHE_PATH
         self.proxy = proxy if proxy is not None else (
-            os.environ.get("HTTPS_PROXY")
+            os.environ.get("OKX_HTTP_PROXY")
+            or os.environ.get("HTTPS_PROXY")
             or os.environ.get("https_proxy")
             or os.environ.get("HTTP_PROXY")
             or os.environ.get("http_proxy")
@@ -73,6 +74,7 @@ class OnChainDataFeed:
 
         # Raw daily frames indexed by UTC midnight DatetimeIndex
         self._raw_assets: Dict[str, pd.DataFrame] = {}
+        self._raw_records_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._last_refresh_ts: float = 0.0
         self._last_error: Optional[str] = None
         self._refresh_lock = asyncio.Lock()
@@ -151,9 +153,18 @@ class OnChainDataFeed:
             self._cex_nf_z3_daily = pd.Series(dtype=float)
             self._cex_sply_7d_daily = pd.Series(dtype=float)
 
-    def load_records(self, asset_records: Dict[str, List[Dict[str, Any]]], *, updated_at: Optional[float] = None) -> None:
+    def load_records(
+        self,
+        asset_records: Dict[str, List[Dict[str, Any]]],
+        *,
+        updated_at: Optional[float] = None,
+        merge: bool = False,
+    ) -> None:
         """Load raw CoinMetrics records into memory (also useful for deterministic unit tests)."""
-        parsed: Dict[str, pd.DataFrame] = {}
+        parsed: Dict[str, pd.DataFrame] = dict(self._raw_assets) if merge else {}
+        if not merge:
+            self._raw_records_cache = {}
+        updated_any = False
         for asset, recs in asset_records.items():
             if not recs:
                 continue
@@ -167,8 +178,11 @@ class OnChainDataFeed:
                 continue
             for c in keep_cols:
                 df[c] = pd.to_numeric(df[c], errors="coerce")
-            parsed[asset.upper()] = df[keep_cols]
-        if parsed:
+            sym = asset.upper()
+            parsed[sym] = df[keep_cols]
+            self._raw_records_cache[sym] = list(recs)
+            updated_any = True
+        if updated_any:
             self._raw_assets = parsed
             self._last_refresh_ts = float(updated_at if updated_at is not None else time.time())
             self._recompute_daily()
@@ -239,13 +253,16 @@ class OnChainDataFeed:
             end_date = now_dt.strftime("%Y-%m-%d")
 
             timeout = aiohttp.ClientTimeout(total=self.timeout_s)
-            sem = asyncio.Semaphore(4)
+            sem = asyncio.Semaphore(2)
             fetched: Dict[str, List[Dict[str, Any]]] = {}
 
             async def _bounded(sess: aiohttp.ClientSession, sym: str) -> Tuple[str, List[Dict[str, Any]]]:
                 metrics = "FlowInExUSD,FlowOutExUSD,SplyExNtv,AdrActCnt" if sym in CM_CEX_ASSETS else "AdrActCnt"
                 async with sem:
-                    return await self._fetch_asset(sess, sym, metrics, start_date, end_date)
+                    res = await self._fetch_asset(sess, sym, metrics, start_date, end_date)
+                    # Gentle pacing to stay below CoinMetrics Community free-tier ~10 req / 6s limit
+                    await asyncio.sleep(0.35)
+                    return res
 
             try:
                 async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "nabot/1.0"}) as session:
@@ -270,8 +287,9 @@ class OnChainDataFeed:
                 logger.warning("OnChainDataFeed refresh returned 0 assets; keeping previous cache")
                 return False
 
-            self.load_records(fetched, updated_at=time.time())
-            self._save_cache(fetched)
+            # Merge into existing cached assets so partial HTTP 429s never wipe BTC/ETH or other cached coins!
+            self.load_records(fetched, updated_at=time.time(), merge=True)
+            self._save_cache(self._raw_records_cache)
             self._last_error = None
             logger.info(
                 "OnChainDataFeed refreshed: %d/%d assets (adr=%d, cex_nf_z3=%s, cex_sply_7d=%s)",

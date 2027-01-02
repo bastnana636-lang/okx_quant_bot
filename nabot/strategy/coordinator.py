@@ -7,6 +7,7 @@ any mathematical or causal signal logic.
 from __future__ import annotations
 
 import logging
+import types
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -18,7 +19,7 @@ from nabot.execution.models import ManagedPosition, PositionSpec, TrailingStop, 
 from nabot.execution.position_manager import OKXPositionManager
 from nabot.market.store import MarketDataStore
 from nabot.okx.client import OKXPerpClient
-from nabot.types import CandlesConfig, CloseType, OrderType, PriceType, TradeType
+from nabot.types import CandlesConfig, CloseType, OrderType, PositionStatus, PriceType, TradeType
 from controllers.market_making.human_swing import (
     cap_swing_risk_fraction,
     chop_funding_snapshot,
@@ -328,10 +329,18 @@ class StrategyCoordinator:
         if pending_meta is not None:
             meta_map[pair] = pending_meta
             return
-        pos = self.pm.get_active(pair)
-        if pos is None or pos.is_done:
-            meta_map.pop(pair, None)
-            return
+        if self.virtual_pm is not None:
+            vlist = self.virtual_pm.get_active_for_pair(pair)
+            # Prefer SWING/IDIO_SWING virtual book for swing open-risk metadata
+            pos = next((v for v in vlist if v.spec.mode in ("SWING", "IDIO_SWING")), vlist[0] if vlist else None)
+            if pos is None or pos.status == PositionStatus.CLOSED:
+                meta_map.pop(pair, None)
+                return
+        else:
+            pos = self.pm.get_active(pair)
+            if pos is None or pos.is_done:
+                meta_map.pop(pair, None)
+                return
         entry_px = float(pos.entry_price)
         tb = pos.spec.exit_plan
         sl_pct = float(tb.stop_loss or 0)
@@ -453,12 +462,12 @@ class StrategyCoordinator:
         for ctrl in self.controllers.values():
             if ctrl.halted or ctrl.config.manual_kill_switch:
                 stopped_pairs.add(ctrl.config.trading_pair)
-                if self.virtual_pm is not None and ctrl.config.manual_kill_switch:
+                if self.virtual_pm is not None:
                     for vp in list(self.virtual_pm.get_active_for_pair(ctrl.config.trading_pair)):
                         self.virtual_pm.stop_position(ctrl.config.trading_pair, vp.book_key, close_type=CloseType.EARLY_STOP, now=now)
                 else:
                     active = self.pm.get_active(ctrl.config.trading_pair)
-                    if active is not None and ctrl.config.manual_kill_switch:
+                    if active is not None:
                         await self.pm.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
                 continue
             if await self._evaluate_stops(ctrl, now):
@@ -1417,12 +1426,41 @@ class StrategyCoordinator:
                 cache = self.market_data.regime_cache
                 pair_corrs = cache.get("pair_corrs", {}) if isinstance(cache, dict) else {}
                 total_eq_ref = self._total_account_equity() or effective_equity
+                if self.virtual_pm is not None:
+                    # Under virtual_books=True, self.okx.account_positions includes 34-coin XSEC overlay legs.
+                    # Build synthetic SWING-only positions from virtual_pm so XSEC never consumes SWING risk budget.
+                    swing_acc_positions: Dict[str, Any] = {}
+                    for vp in self.virtual_pm.active_positions:
+                        if vp.spec.mode not in ("SWING", "IDIO_SWING"):
+                            continue
+                        qty = vp.remaining_amount if vp.remaining_amount > s_decimal_0 else vp.spec.amount
+                        if qty <= s_decimal_0:
+                            continue
+                        signed_qty = qty if vp.spec.side == TradeType.BUY else -qty
+                        vp_mid = self.market_data.get_price_by_type(self.okx.name, vp.trading_pair, PriceType.MidPrice)
+                        ep_f = vp.entry_price
+                        upnl = (
+                            (vp_mid - ep_f) * signed_qty
+                            if (vp_mid.is_finite() and vp_mid > s_decimal_0 and ep_f > s_decimal_0)
+                            else s_decimal_0
+                        )
+                        swing_acc_positions[f"{vp.trading_pair}:{vp.book_key}"] = types.SimpleNamespace(
+                            trading_pair=vp.trading_pair,
+                            amount=signed_qty,
+                            entry_price=ep_f,
+                            unrealized_pnl=upnl,
+                        )
+                    risk_positions = swing_acc_positions
+                    risk_inflight: Dict[str, Any] = {}
+                else:
+                    risk_positions = self.okx.account_positions
+                    risk_inflight = self.okx.in_flight_orders
                 capped_risk = cap_swing_risk_fraction(
                     base_eff_risk=snap.eff_risk_frac * dd_mult * oc_mult,
                     candidate_sign=1.0 if is_buy else -1.0,
                     candidate_corr=float(pair_corrs.get(cfg.trading_pair, 1.0 if cfg.trading_pair == "BTC-USDT" else 0.75)),
-                    account_positions=self.okx.account_positions,
-                    in_flight_orders=self.okx.in_flight_orders,
+                    account_positions=risk_positions,
+                    in_flight_orders=risk_inflight,
                     open_risk_meta=self.market_data.open_risk_meta,
                     pair_corrs=pair_corrs,
                     equity=float(total_eq_ref),

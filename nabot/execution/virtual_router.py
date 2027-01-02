@@ -10,6 +10,7 @@ on hard STOP_LOSS).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -26,6 +27,7 @@ from nabot.market.store import MarketDataStore
 from nabot.market.wide_feed import Wide1HDataFeed
 from nabot.okx import constants as C
 from nabot.okx.client import OKXPerpClient
+from nabot.risk.event_guard import EventRiskGuard
 from nabot.runtime.alerts import AlertDispatcher
 from nabot.storage.db import LedgerDB
 from nabot.strategy.v31_overlays import (
@@ -43,6 +45,7 @@ from nabot.strategy.v31_overlays import (
 from nabot.types import (
     BookTicker,
     CloseType,
+    OrderState,
     OrderType,
     PositionAction,
     PositionStatus,
@@ -60,6 +63,7 @@ V31_STATE_KEY_VOL_TARGET = "v31_vol_target_state"
 V31_STATE_KEY_PREMIUMS = "v31_premium_cache"
 V31_STATE_KEY_ATTRIBUTION = "v31_attribution_state"
 V31_STATE_KEY_ERC = "v31_erc_state"
+V31_STATE_KEY_CATASTROPHE = "v31_catastrophe_cooldowns"
 
 BOOK_KEYS = ("SWING", "CHOP_MR", "CHOP_B3", "CORE_TREND")
 ERC_SLEEVES = ("core", "xsec_adr", "xsec_struct", "xsec_pcarry", "xsec_crowd", "carry")
@@ -588,12 +592,16 @@ class PendingNetOrder:
     intended_order_type: Optional[OrderType] = None
     maker_timed_out: bool = False
     repriced: bool = False
+    cancelled_for_reprice: bool = False
 
 
 class V31PortfolioRouter:
     """Unified V3.1_VT35_Fixed execution router reconciling virtual books + 1H overlays to OKX."""
 
     DISASTER_AUDIT_INTERVAL_S: float = 300.0
+    CATASTROPHE_COOLDOWN_S: float = 3600.0
+    POST_FILL_SYNC_HOLD_S: float = 2.0
+    DISASTER_REANCHOR_DRIFT_PCT: Decimal = Decimal("0.03")
 
     def __init__(
         self,
@@ -616,6 +624,7 @@ class V31PortfolioRouter:
         self.alerts = alerts
         self.onchain_feed = onchain_feed
         self.crowd_feed = crowd_feed
+        self.event_guard = EventRiskGuard()
 
         self.virtual_pm = VirtualPositionManager(market_data, on_position_closed=on_virtual_closed)
         self.xsec_engine = Xsec4TrancheEngine(
@@ -627,29 +636,35 @@ class V31PortfolioRouter:
             factor_weights=cfg.xsec_factor_weights,
             blend_mode=cfg.xsec_blend_mode,
         )
+        # Concentrate ContinuousXsecEngine sleeves under small-cap mode so all 4 XSEC
+        # sleeves respect the 110U top-K / 2-tranche concentration instead of hardcoding 8 legs x 4 tranches.
+        cont_top_n = max(3, int(cfg.xsec_top_k)) if cfg.small_cap_allocator_enabled else 8
+        cont_phases_48 = (0, 24) if (cfg.small_cap_allocator_enabled and len(cfg.xsec_tranche_phases) <= 2) else (0, 12, 24, 36)
+        cont_phases_24 = tuple(cfg.xsec_tranche_phases) if cfg.small_cap_allocator_enabled else (0, 6, 12, 18)
+
         self.xsec_struct_engine = ContinuousXsecEngine(
             factor_weights=dict(V10_STRUCT_SLOW_FACTORS),
             max_univ=cfg.xsec_max_univ,
-            top_n=8,
+            top_n=cont_top_n,
             deadband=0.20,
             rebal_hours=48,
-            phases=(0, 12, 24, 36),
+            phases=cont_phases_48,
         )
         self.xsec_perp_carry_engine = ContinuousXsecEngine(
             factor_weights=dict(V10_PERP_CARRY_FACTORS),
             max_univ=cfg.xsec_max_univ,
-            top_n=8,
+            top_n=cont_top_n,
             deadband=0.25,
             rebal_hours=24,
-            phases=(0, 6, 12, 18),
+            phases=cont_phases_24,
         )
         self.xsec_crowd_engine = ContinuousXsecEngine(
             factor_weights=dict(V10_CROWD_CONTRA_FACTORS),
             max_univ=cfg.xsec_max_univ,
-            top_n=8,
+            top_n=cont_top_n,
             deadband=0.25,
             rebal_hours=48,
-            phases=(0, 12, 24, 36),
+            phases=cont_phases_48,
         )
         self.tsmom_engine = TsmomLongOnlyEngine(
             allowed_pairs=CORE_11_PAIRS,
@@ -694,6 +709,13 @@ class V31PortfolioRouter:
         self._disaster_sides: Dict[str, int] = {}  # pair -> +1 (LONG) or -1 (SHORT)
         self._last_disaster_audit_ts: float = 0.0
         self._disaster_synced: bool = False
+        self._disaster_retry_after: Dict[str, float] = {}
+        self._catastrophe_cooldown_until: Dict[str, float] = {}
+        self._prev_open_swap_pairs: Set[str] = set()
+        self._intentional_flat_pairs: Dict[str, float] = {}
+        self._post_fill_hold_until: Dict[str, Tuple[float, float]] = {}  # pair -> (hold_until, fill_ts)
+        self._pair_btc_beta: Dict[str, float] = {}
+        self._last_allocated_swap_qty: Dict[str, Decimal] = {}
         self._leverage_ready: Set[str] = set()
         self._last_overlay_hour: Optional[int] = None
         self._crowd_overlay_hour: Optional[int] = None
@@ -796,6 +818,12 @@ class V31PortfolioRouter:
                 self._attr_cum_pnl = {str(k): float(v) for k, v in (attr_st.get("cum_pnl") or {}).items()}
                 if isinstance(attr_st.get("prev_erc_mults"), dict):
                     self._attr_prev_erc_mults = {str(k): float(v) for k, v in attr_st["prev_erc_mults"].items()}
+            cat_st = self.ledger.get_runtime_state(V31_STATE_KEY_CATASTROPHE) or {}
+            if isinstance(cat_st, dict):
+                now_s = time.time()
+                self._catastrophe_cooldown_until = {
+                    str(k): float(v) for k, v in cat_st.items() if float(v) > now_s
+                }
         except Exception:
             logger.exception("Failed to restore V3.1 portfolio state from SQLite")
 
@@ -803,10 +831,12 @@ class V31PortfolioRouter:
         if self.ledger is None:
             return
         try:
-            self.ledger.set_runtime_state(V31_STATE_KEY_BOOKS, self.virtual_pm.export_state())
-            self.ledger.set_runtime_state(
-                V31_STATE_KEY_OVERLAYS,
-                {
+            now_s = time.time()
+            active_cat = {p: ts for p, ts in self._catastrophe_cooldown_until.items() if ts > now_s}
+            self._catastrophe_cooldown_until = active_cat
+            payloads = {
+                V31_STATE_KEY_BOOKS: self.virtual_pm.export_state(),
+                V31_STATE_KEY_OVERLAYS: {
                     "xsec": self.xsec_engine.export_state(),
                     "xsec_struct": self.xsec_struct_engine.export_state(),
                     "xsec_pcarry": self.xsec_perp_carry_engine.export_state(),
@@ -814,17 +844,11 @@ class V31PortfolioRouter:
                     "tsmom": self.tsmom_engine.export_state(),
                     "carry": self.carry_engine.export_state(),
                 },
-            )
-            self.ledger.set_runtime_state(V31_STATE_KEY_VOL_TARGET, self.vol_target.export_state())
-            self.ledger.set_runtime_state(
-                V31_STATE_KEY_SPOT_LEDGER,
-                {p: str(q) for p, q in self.managed_spot_qty.items() if q > s_decimal_0},
-            )
-            self.ledger.set_runtime_state(V31_STATE_KEY_PREMIUMS, self.wide_feed.export_premium_cache())
-            self.ledger.set_runtime_state(V31_STATE_KEY_ERC, self.erc_controller.export_state())
-            self.ledger.set_runtime_state(
-                V31_STATE_KEY_ATTRIBUTION,
-                {
+                V31_STATE_KEY_VOL_TARGET: self.vol_target.export_state(),
+                V31_STATE_KEY_SPOT_LEDGER: {p: str(q) for p, q in self.managed_spot_qty.items() if q > s_decimal_0},
+                V31_STATE_KEY_PREMIUMS: self.wide_feed.export_premium_cache(),
+                V31_STATE_KEY_ERC: self.erc_controller.export_state(),
+                V31_STATE_KEY_ATTRIBUTION: {
                     "last_hour": self._attr_last_hour,
                     "prev_swap_usd": self._attr_prev_swap_usd,
                     "prev_spot_usd": self._attr_prev_spot_usd,
@@ -834,7 +858,13 @@ class V31PortfolioRouter:
                     "cum_pnl": self._attr_cum_pnl,
                     "prev_erc_mults": self._attr_prev_erc_mults,
                 },
-            )
+                V31_STATE_KEY_CATASTROPHE: active_cat,
+            }
+            if hasattr(self.ledger, "set_runtime_states_batch"):
+                self.ledger.set_runtime_states_batch(payloads)
+            else:
+                for k, v in payloads.items():
+                    self.ledger.set_runtime_state(k, v)
         except Exception:
             logger.exception("Failed to persist V3.1 portfolio state to SQLite")
 
@@ -907,9 +937,31 @@ class V31PortfolioRouter:
                 panel["crowd_top_acc_ls"] = self.crowd_feed.top_acc_ls_matrix(idx, cols_list, now_s=now_s)
                 self.xsec_crowd_engine.update(panel)
                 self._crowd_overlay_hour = latest_h
+            elif self.xsec_crowd_engine.current_weights:
+                logger.warning("V10 crowd_feed is stale/unready; clearing xsec_crowd_engine weights to 0")
+                self.xsec_crowd_engine.clear_weights()
         else:
             self.xsec_crowd_engine.clear_weights()
             self._crowd_overlay_hour = latest_h
+        # Cache trailing 168h BTC betas for small-cap allocator dual-neutrality calibration
+        try:
+            ret_df = panel.get("ret")
+            if isinstance(ret_df, pd.DataFrame) and "BTC-USDT" in ret_df.columns and len(ret_df) >= 48:
+                tail_ret = ret_df.iloc[-168:]
+                btc_r = tail_ret["BTC-USDT"]
+                btc_var = float(btc_r.var())
+                if btc_var > 1e-12:
+                    betas: Dict[str, float] = {}
+                    for col in tail_ret.columns:
+                        if col == "BTC-USDT":
+                            betas[col] = 1.0
+                        else:
+                            cov = float(tail_ret[col].cov(btc_r))
+                            if pd.notna(cov):
+                                betas[col] = max(0.0, min(2.5, cov / btc_var))
+                    self._pair_btc_beta = betas
+        except Exception:
+            logger.debug("Failed to refresh BTC betas", exc_info=True)
         if self.cfg.tsmom_lo_weight > 0.0:
             self.tsmom_engine.update(panel)
         else:
@@ -986,20 +1038,63 @@ class V31PortfolioRouter:
                 carry_raw[pair] = carry_raw.get(pair, 0.0) + val
                 swap_notional[pair] = swap_notional.get(pair, 0.0) + val
 
+        # Block any pair in active catastrophe-stop cooldown so we never re-open into a crash
+        for pair in list(swap_notional.keys()):
+            if now_s < self._catastrophe_cooldown_until.get(pair, 0.0):
+                swap_notional.pop(pair, None)
+
         # Compute raw gross leverage across SWAP + SPOT
         raw_gross_usd = sum(abs(v) for v in swap_notional.values()) + sum(abs(v) for v in spot_notional.values())
         raw_gross_lev = raw_gross_usd / eq_f
         scale = self.vol_target.compute_scale(raw_gross_lev, now_s=now_s)
         self._last_equity_usd = eq_f
         self._last_raw_gross_lev = raw_gross_lev
-        self._last_eff_gross_lev = raw_gross_lev * scale
+
+        scaled_swap_usd: Dict[str, float] = {p: v * scale for p, v in swap_notional.items()}
+
+        # Apply strictly reduce-only EventRiskGuard anomaly filter (spread / basis blowout / manual events)
+        if self.event_guard is not None and scaled_swap_usd:
+            cur_usd_map: Dict[str, float] = {}
+            for pair in list(scaled_swap_usd.keys()):
+                px = self._ref_swap_price(pair)
+                if px is None or px <= s_decimal_0:
+                    continue
+                px_f = float(px)
+                cur_usd_map[pair] = float(self._current_net_swap_qty(pair)) * px_f
+                bid = self.market_data.get_price_by_type(C.EXCHANGE_NAME, pair, PriceType.BestBid)
+                ask = self.market_data.get_price_by_type(C.EXCHANGE_NAME, pair, PriceType.BestAsk)
+                if (not bid.is_finite() or bid <= s_decimal_0) or (not ask.is_finite() or ask <= s_decimal_0):
+                    tk = self.wide_feed.swap_tickers.get(pair)
+                    if tk is not None:
+                        bid, ask = tk.best_bid, tk.best_ask
+                spread_bps: Optional[float] = None
+                if bid.is_finite() and ask.is_finite() and s_decimal_0 < bid < ask:
+                    mid_f = float((bid + ask) / Decimal("2"))
+                    if mid_f > 0.0:
+                        spread_bps = (float(ask - bid) / mid_f) * 10000.0
+                if spread_bps is not None and spread_bps >= self.event_guard.spread_blowout_bps:
+                    if not self.event_guard.active_events(pair, now=now_s):
+                        self.event_guard.check_market_anomalies(symbol=pair, spread_bps=spread_bps, now=now_s)
+            if self.event_guard.active_events(now=now_s):
+                scaled_swap_usd = self.event_guard.filter_targets(scaled_swap_usd, current_usd=cur_usd_map, now=now_s)
+
+        self._last_allocated_swap_qty = {}
+        if self.cfg.small_cap_allocator_enabled and getattr(self.okx, "trading_rules", None):
+            scaled_swap_usd = self._allocate_executable_swap_targets(scaled_swap_usd, eq_f)
+
+        eff_gross_usd = sum(abs(v) for v in scaled_swap_usd.values()) + sum(abs(v * scale) for v in spot_notional.values())
+        self._last_eff_gross_lev = eff_gross_usd / eq_f
 
         target_swap_qty: Dict[str, Decimal] = {}
-        for pair, nom in swap_notional.items():
+        for pair, nom in scaled_swap_usd.items():
+            if pair in self._last_allocated_swap_qty:
+                # Use exact quantized Decimal lot quantity to avoid IEEE-754 float round-trip truncation.
+                target_swap_qty[pair] = self._last_allocated_swap_qty[pair]
+                continue
             px = self._ref_swap_price(pair)
             if px is None or px <= s_decimal_0:
                 continue
-            target_swap_qty[pair] = Decimal(str((nom * scale) / float(px)))
+            target_swap_qty[pair] = Decimal(str(nom / float(px)))
 
         target_spot_qty: Dict[str, Decimal] = {}
         for pair, nom in spot_notional.items():
@@ -1008,7 +1103,7 @@ class V31PortfolioRouter:
                 continue
             target_spot_qty[pair] = Decimal(str((nom * scale) / float(px)))
 
-        self._last_targets_swap = {p: round(float(v * scale), 2) for p, v in swap_notional.items() if abs(v * scale) >= 1.0}
+        self._last_targets_swap = {p: round(float(v), 2) for p, v in scaled_swap_usd.items() if abs(v) >= 1.0}
         self._last_targets_spot = {p: round(float(v * scale), 2) for p, v in spot_notional.items() if abs(v * scale) >= 1.0}
         self._last_sleeve_swap_usd = {
             "core": {p: round(float(v * scale), 2) for p, v in core_raw.items() if abs(v * scale) >= 1.0},
@@ -1021,6 +1116,208 @@ class V31PortfolioRouter:
             "carry": {p: round(float(v * scale), 2) for p, v in carry_raw.items() if abs(v * scale) >= 1.0},
         }
         return target_swap_qty, target_spot_qty
+
+    def _pair_min_and_step_notional(self, pair: str, px: float) -> Tuple[float, float]:
+        """Return (min_order_notional_usd, step_notional_usd) from OKX trading_rules."""
+        if px <= 0.0:
+            return 0.0, 0.0
+        rules = getattr(self.okx, "trading_rules", None)
+        rule = rules.get(pair) if isinstance(rules, dict) else None
+        if rule is None:
+            return 0.0, 0.0
+        try:
+            min_sz = float(getattr(rule, "min_order_size", 0) or 0)
+            step_sz = float(getattr(rule, "min_base_amount_increment", 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0, 0.0
+        min_usd = (min_sz * px) if min_sz > 0.0 else 0.0
+        step_usd = (step_sz * px) if step_sz > 0.0 else 0.0
+        return min_usd, step_usd
+
+    def _allocate_executable_swap_targets(
+        self,
+        scaled_swap_usd: Dict[str, float],
+        equity_usd: float,
+    ) -> Dict[str, float]:
+        """Discretize swap targets to OKX lot rules, redistribute unexecutable legs, and restore dollar+beta neutrality."""
+        self._last_allocated_swap_qty = {}
+        if not scaled_swap_usd or equity_usd <= 0.0:
+            return {}
+        min_rebal = float(self.cfg.min_rebal_notional_usd)
+        keep_rebal = min_rebal * 0.65  # Hysteresis band for already-open positions to stop 2U threshold chattering
+        max_gross_usd = float(self.cfg.max_gross_lev) * equity_usd
+
+        longs: Dict[str, float] = {p: float(v) for p, v in scaled_swap_usd.items() if v > 0.0}
+        shorts: Dict[str, float] = {p: abs(float(v)) for p, v in scaled_swap_usd.items() if v < 0.0}
+        orig_long = sum(longs.values())
+        orig_short = sum(shorts.values())
+        orig_net = orig_long - orig_short
+        betas = self._pair_btc_beta
+        orig_beta_net = sum(float(v) * betas.get(p, 1.0) for p, v in scaled_swap_usd.items())
+
+        prices: Dict[str, float] = {}
+        min_usd_map: Dict[str, float] = {}
+        step_usd_map: Dict[str, float] = {}
+        step_qty_map: Dict[str, Decimal] = {}
+        rules = getattr(self.okx, "trading_rules", {}) or {}
+        for pair in set(longs) | set(shorts):
+            px_dec = self._ref_swap_price(pair)
+            if px_dec is None or px_dec <= s_decimal_0:
+                continue
+            px = float(px_dec)
+            prices[pair] = px
+            mu, su = self._pair_min_and_step_notional(pair, px)
+            min_usd_map[pair] = mu
+            step_usd_map[pair] = su
+            rule = rules.get(pair)
+            step_qty_map[pair] = (
+                getattr(rule, "min_base_amount_increment", s_decimal_0)
+                if rule is not None
+                else s_decimal_0
+            )
+
+        def _floor_for(pair: str, sign_int: int) -> float:
+            cur_qty = self._current_net_swap_qty(pair)
+            already_open_same_side = (cur_qty > s_decimal_0 and sign_int > 0) or (cur_qty < s_decimal_0 and sign_int < 0)
+            req = keep_rebal if already_open_same_side else min_rebal
+            return max(min_usd_map.get(pair, 0.0), req)
+
+        def _prune_and_redistribute(side_map: Dict[str, float], budget: float, sign_int: int) -> Dict[str, float]:
+            cur = dict(side_map)
+            if not cur or budget <= 0.0:
+                return {}
+            for _ in range(4):
+                kept: Dict[str, float] = {}
+                dropped = False
+                for pair, usd in cur.items():
+                    px = prices.get(pair)
+                    if px is None or px <= 0.0:
+                        dropped = True
+                        continue
+                    floor_usd = _floor_for(pair, sign_int)
+                    if usd < floor_usd:
+                        dropped = True
+                        continue
+                    kept[pair] = usd
+                if not kept:
+                    return {}
+                if not dropped:
+                    return kept
+                # Proportionally scale survivors back to original side budget with single-leg cap
+                cap = budget * 0.45 if len(kept) >= 3 else budget
+                floors = {p: _floor_for(p, sign_int) for p in kept}
+                eff_caps = {p: max(floors[p], cap) for p in kept}
+                total_kept = sum(kept.values())
+                if total_kept <= 0.0:
+                    return {}
+                scaled = {p: v * (budget / total_kept) for p, v in kept.items()}
+                # Enforce caps iteratively, distributing excess to uncapped legs
+                for _c in range(len(scaled)):
+                    excess = 0.0
+                    uncapped: List[str] = []
+                    for p, v in scaled.items():
+                        if v > eff_caps[p] + 1e-9:
+                            excess += v - eff_caps[p]
+                            scaled[p] = eff_caps[p]
+                        else:
+                            uncapped.append(p)
+                    if excess <= 1e-9 or not uncapped:
+                        break
+                    uncap_sum = sum(scaled[p] for p in uncapped)
+                    if uncap_sum <= 1e-9:
+                        break
+                    for p in uncapped:
+                        scaled[p] += excess * (scaled[p] / uncap_sum)
+                cur = scaled
+            return cur
+
+        alloc_longs = _prune_and_redistribute(longs, orig_long, 1)
+        alloc_shorts = _prune_and_redistribute(shorts, orig_short, -1)
+
+        q_usd: Dict[str, float] = {}
+        q_qty_signed: Dict[str, Decimal] = {}
+        for sign, side_map in ((1, alloc_longs), (-1, alloc_shorts)):
+            for pair, usd in side_map.items():
+                px = prices.get(pair)
+                if px is None or px <= 0.0:
+                    continue
+                q_qty = self.okx.quantize_order_amount(pair, Decimal(str(usd / px)))
+                if q_qty <= s_decimal_0:
+                    continue
+                signed_qty = q_qty if sign > 0 else -q_qty
+                q_qty_signed[pair] = signed_qty
+                q_usd[pair] = float(signed_qty) * px
+
+        # Post-quantization greedy dollar + BTC-beta neutrality correction (up to 8 ±1-step moves in exact Decimal lots)
+        use_beta = bool(betas)
+        for _ in range(8):
+            cur_net = sum(q_usd.values())
+            err = cur_net - orig_net
+            cur_beta_net = sum(v * betas.get(p, 1.0) for p, v in q_usd.items()) if use_beta else cur_net
+            beta_err = cur_beta_net - orig_beta_net if use_beta else 0.0
+            cur_obj = abs(err) + (0.5 * abs(beta_err) if use_beta else 0.0)
+            if abs(err) <= 0.5 and (not use_beta or abs(beta_err) <= 1.0):
+                break
+            cur_gross = sum(abs(v) for v in q_usd.values())
+            best_pair: Optional[str] = None
+            best_new_val: float = 0.0
+            best_new_qty: Decimal = s_decimal_0
+            best_obj = cur_obj
+            for pair, val in q_usd.items():
+                step = step_usd_map.get(pair, 0.0)
+                step_q = step_qty_map.get(pair, s_decimal_0)
+                px = prices.get(pair, 0.0)
+                if step <= 0.0 or step_q <= s_decimal_0 or px <= 0.0:
+                    continue
+                sign_int = 1 if val > 0.0 else -1
+                floor_usd = _floor_for(pair, sign_int)
+                cur_q = q_qty_signed[pair]
+                b = betas.get(pair, 1.0) if use_beta else 1.0
+                for direction in (-1, 1):
+                    cand_qty = cur_q + (step_q * Decimal(direction))
+                    cand_val = float(cand_qty) * px
+                    # Do not flip sign or drop below floor
+                    if (val > 0.0 and cand_val < floor_usd) or (val < 0.0 and cand_val > -floor_usd):
+                        continue
+                    new_gross = cur_gross - abs(val) + abs(cand_val)
+                    if max_gross_usd > 0.0 and new_gross > max_gross_usd + 1e-6:
+                        continue
+                    new_err = (cur_net - val + cand_val) - orig_net
+                    new_beta_err = (cur_beta_net - val * b + cand_val * b) - orig_beta_net if use_beta else 0.0
+                    new_obj = abs(new_err) + (0.5 * abs(new_beta_err) if use_beta else 0.0)
+                    if new_obj < best_obj - 1e-6:
+                        best_obj = new_obj
+                        best_pair = pair
+                        best_new_val = cand_val
+                        best_new_qty = cand_qty
+            if best_pair is None:
+                break
+            q_usd[best_pair] = best_new_val
+            q_qty_signed[best_pair] = best_new_qty
+
+        self._last_allocated_swap_qty = q_qty_signed
+        return q_usd
+
+    def _compute_actual_gross_lev(self) -> float:
+        """Compute actual exchange gross notional / equity for managed positions."""
+        eq = self._last_equity_usd
+        if eq <= 0.0:
+            return 0.0
+        gross_usd = 0.0
+        for ex_pos in getattr(self.okx, "account_positions", {}).values():
+            if ex_pos.amount == s_decimal_0 or not self.is_managed_pair(ex_pos.trading_pair):
+                continue
+            px = ex_pos.mark_price if getattr(ex_pos, "mark_price", s_decimal_0) > s_decimal_0 else self._ref_swap_price(ex_pos.trading_pair)
+            if px is None or px <= s_decimal_0:
+                continue
+            gross_usd += abs(float(ex_pos.amount)) * float(px)
+        for pair, qty in self.managed_spot_qty.items():
+            if qty <= s_decimal_0:
+                continue
+            px = self._ref_spot_price(pair)
+            if px is not None and px > s_decimal_0:
+                gross_usd += float(qty) * float(px)
+        return gross_usd / eq
 
     def _clamp_target_reduce_only(self, pair: str, tgt_qty: Decimal, cur_qty: Decimal) -> Decimal:
         """In pause mode, prevent target from increasing abs(pos) or flipping sign."""
@@ -1176,7 +1473,7 @@ class V31PortfolioRouter:
         self.virtual_pm.on_tick(now)
         dirty = self.virtual_pm.consume_dirty()
 
-        if not self.paused and self.update_overlays(now):
+        if not self.paused and await asyncio.to_thread(self.update_overlays, now):
             dirty = True
 
         equity = self.okx.get_total_equity_usd()
@@ -1188,6 +1485,9 @@ class V31PortfolioRouter:
         # Reconcile deltas immediately on virtual book change, else every 5s
         if dirty or (now - self._last_reconcile_ts) >= 5.0:
             self._last_reconcile_ts = now
+            # Detect catastrophe stop triggers / unexpected exchange liquidations BEFORE reconciling deltas
+            if await self._detect_catastrophe_triggers(now):
+                dirty = True
             overlays_configured = (
                 self.cfg.total_xsec_weight > 0.0
                 or self.cfg.tsmom_lo_weight > 0.0
@@ -1199,6 +1499,8 @@ class V31PortfolioRouter:
                     logger.info("V3.1 deferring portfolio rebalance until wide_feed is ready (preventing startup churn)")
                     self._overlay_debounce_logged = True
                 await self._sync_catastrophe_stops()
+                if dirty:
+                    await asyncio.to_thread(self.save_state)
                 return
             self._overlay_debounce_logged = False
             target_swap, target_spot = self.compute_scaled_targets(now, equity)
@@ -1221,15 +1523,76 @@ class V31PortfolioRouter:
             if equity > s_decimal_0 and self._record_hourly_attribution_and_equity(now, float(equity)):
                 dirty = True
             if dirty:
-                self.save_state()
+                await asyncio.to_thread(self.save_state)
+
+    def _handle_catastrophe_stop_triggered(self, pair: str, now_s: float, reason: str) -> None:
+        """Clear virtual books for a catastrophe-stopped pair and put it in cooldown to prevent immediate re-entry."""
+        for (_, bk), vp in list(self.virtual_pm.books.items()):
+            if vp.trading_pair == pair:
+                self.virtual_pm.stop_position(pair, bk, close_type=CloseType.STOP_LOSS, now=now_s)
+        self.virtual_pm.urgent_pairs.discard(pair)
+        self._catastrophe_cooldown_until[pair] = now_s + self.CATASTROPHE_COOLDOWN_S
+        self.disaster_algos.pop(pair, None)
+        self._disaster_sides.pop(pair, None)
+        self._prev_open_swap_pairs.discard(pair)
+        logger.critical(
+            "V3.1 catastrophe stop / unexpected liquidation detected for %s (%s); "
+            "cleared virtual books and blocking re-entry for %.0fs",
+            pair,
+            reason,
+            self.CATASTROPHE_COOLDOWN_S,
+        )
+        if self.alerts is not None:
+            self.alerts.notify(
+                "CRITICAL",
+                f"Catastrophe stop triggered: {pair}",
+                f"Reason: {reason}\nVirtual books cleared; re-entry blocked for {int(self.CATASTROPHE_COOLDOWN_S // 60)}m.",
+                dedup_key=f"v31_catastrophe_{pair}",
+                cooldown_s=300.0,
+            )
+
+    async def _detect_catastrophe_triggers(self, now_s: float) -> bool:
+        """Detect managed positions that vanished to 0 without an intentional router flat-close."""
+        # Prune expired intentional-close markers
+        self._intentional_flat_pairs = {p: exp for p, exp in self._intentional_flat_pairs.items() if exp > now_s}
+        open_pairs = {
+            p.trading_pair for p in self.okx.account_positions.values()
+            if p.amount != s_decimal_0 and self.is_managed_pair(p.trading_pair)
+        }
+        triggered_any = False
+        vanished = [
+            p for p in list(self._prev_open_swap_pairs)
+            if p not in open_pairs
+            and p in self.disaster_algos
+            and p not in self._intentional_flat_pairs
+            and p not in self.pending_swap_orders
+        ]
+        for pair in vanished:
+            aid, trig_px = self.disaster_algos[pair]
+            reason = f"position vanished while guarded by disaster stop {aid} (trig={trig_px})"
+            if hasattr(self.okx, "fetch_algo_history"):
+                try:
+                    hist = await self.okx.fetch_algo_history(pair, state="effective", limit=5)
+                    for row in hist:
+                        if row.get("algo_id") == aid or (aid.startswith("external:") and row.get("algo_id") == aid.split(":", 1)[1]):
+                            reason = f"exchange disaster algo {aid} triggered effective at {row.get('actual_px') or trig_px}"
+                            break
+                except Exception:
+                    pass
+            self._handle_catastrophe_stop_triggered(pair, now_s, reason)
+            triggered_any = True
+        self._prev_open_swap_pairs = open_pairs
+        return triggered_any
 
     async def emergency_flatten(self, reason: str = "") -> Dict[str, Any]:
         """Cancel all pending orders, market-close all managed SWAPs and managed Carry SPOT legs."""
         self.paused = True
+        now_s = time.time()
         errors: List[str] = []
         cancelled = await self.cancel_all_pending_orders()
         closed_swaps: List[str] = []
         closed_spots: List[str] = []
+        failed_swap_pairs: Set[str] = set()
 
         for ex_pos in list(self.okx.account_positions.values()):
             pair = ex_pos.trading_pair
@@ -1249,11 +1612,13 @@ class V31PortfolioRouter:
                     leverage=max(1, int(ex_pos.leverage or self.cfg.overlay_leverage)),
                     reduce_only=True,
                 )
+                self._intentional_flat_pairs[pair] = now_s + 120.0
                 closed_swaps.append(f"{pair}:{side.name}:{q_amt}")
             except Exception as exc:
+                failed_swap_pairs.add(pair)
                 msg = f"swap {pair}: {exc}"
                 errors.append(msg)
-                logger.error("Emergency flatten failed for %s", msg)
+                logger.error("Emergency flatten failed for %s (keeping catastrophe stop intact)", msg)
 
         for pair, cur_managed in list(self.managed_spot_qty.items()):
             if cur_managed <= s_decimal_0:
@@ -1279,33 +1644,50 @@ class V31PortfolioRouter:
                 errors.append(msg)
                 logger.error("Emergency flatten spot failed for %s", msg)
 
-        self.virtual_pm.books.clear()
+        # Preserve virtual books & catastrophe stops for any pair whose market close failed!
+        for key in list(self.virtual_pm.books.keys()):
+            if key[0] not in failed_swap_pairs:
+                self.virtual_pm.books.pop(key, None)
         self.xsec_engine._avg_weights.clear()
         self.xsec_struct_engine.clear_weights()
         self.xsec_perp_carry_engine.clear_weights()
         self.xsec_crowd_engine.clear_weights()
         self.tsmom_engine._cur_w.clear()
 
-        to_cancel = [(p, aid) for p, (aid, _) in self.disaster_algos.items() if not aid.startswith("external:")]
+        to_cancel = [
+            (p, aid)
+            for p, (aid, _) in self.disaster_algos.items()
+            if not aid.startswith("external:") and p not in failed_swap_pairs
+        ]
+        cancelled_aids: Optional[set[str]] = None
         if to_cancel:
             try:
-                await self.okx.cancel_algo_orders(to_cancel)
+                res = await self.okx.cancel_algo_orders(to_cancel)
+                if isinstance(res, set):
+                    cancelled_aids = res
             except Exception as exc:
                 errors.append(f"algos: {exc}")
-        self.disaster_algos.clear()
-        self._disaster_sides.clear()
+                cancelled_aids = set()
+        for p, (aid, _) in list(self.disaster_algos.items()):
+            if p in failed_swap_pairs:
+                continue
+            if not aid.startswith("external:") and cancelled_aids is not None and aid not in cancelled_aids:
+                continue
+            self.disaster_algos.pop(p, None)
+            self._disaster_sides.pop(p, None)
         self._last_targets_swap.clear()
         self._last_targets_spot.clear()
         self._last_sleeve_swap_usd.clear()
         self.save_state()
         logger.warning(
-            "Emergency flatten executed (reason=%r): cancelled=%d swaps=%d spots=%d errors=%d",
-            reason, cancelled, len(closed_swaps), len(closed_spots), len(errors),
+            "Emergency flatten executed (reason=%r): cancelled=%d swaps=%d spots=%d failed_swaps=%d errors=%d",
+            reason, cancelled, len(closed_swaps), len(closed_spots), len(failed_swap_pairs), len(errors),
         )
         return {
             "cancelled_orders": cancelled,
             "closed_swaps": closed_swaps,
             "closed_spots": closed_spots,
+            "failed_swaps": sorted(failed_swap_pairs),
             "errors": errors,
         }
 
@@ -1334,7 +1716,11 @@ class V31PortfolioRouter:
         if self.okx.get_leverage(pair) >= 1 and pair in self.okx._leverage_by_pair:
             self._leverage_ready.add(pair)
             return True
-        ok, msg = await self.okx.set_leverage(pair, self.cfg.overlay_leverage)
+        try:
+            ok, msg = await self.okx.set_leverage(pair, self.cfg.overlay_leverage)
+        except Exception as exc:
+            logger.warning("V3.1 set_leverage(%s, %dx) raised: %s", pair, self.cfg.overlay_leverage, exc)
+            return False
         if ok:
             self._leverage_ready.add(pair)
             return True
@@ -1379,7 +1765,14 @@ class V31PortfolioRouter:
                 requested_qty=req_qty,
                 filled_qty=filled_qty,
                 notional_usd=notional_usd,
-                fee_usd=float(getattr(ord_, "total_fees_quote", 0.0) or 0.0),
+                fee_usd=float(
+                    (
+                        getattr(ord_, "cumulative_fee_paid_quote", None)
+                        if getattr(ord_, "cumulative_fee_paid_quote", None) not in (None, 0, Decimal("0"))
+                        else getattr(ord_, "total_fees_quote", 0.0)
+                    )
+                    or 0.0
+                ),
                 slippage_bps=slip_bps,
                 maker_filled=maker_filled,
                 maker_timed_out=1 if pno.maker_timed_out else 0,
@@ -1399,7 +1792,12 @@ class V31PortfolioRouter:
                     if not is_spot:
                         if ord_.executed_amount_base > s_decimal_0:
                             self._maker_fail_streak.pop(pair, None)
-                        elif ord_.order_type == OrderType.LIMIT_MAKER:
+                            # Brief hold so OKX positions WS catches up to orders WS before next reconcile.
+                            self._post_fill_hold_until[pair] = (
+                                now + self.POST_FILL_SYNC_HOLD_S,
+                                ord_.updated_at or now,
+                            )
+                        elif ord_.order_type == OrderType.LIMIT_MAKER and not pno.cancelled_for_reprice:
                             self._maker_fail_streak[pair] = self._maker_fail_streak.get(pair, 0) + 1
                     if is_spot and ord_.executed_amount_base > s_decimal_0:
                         cur_m = self.managed_spot_qty.get(pair, s_decimal_0)
@@ -1411,10 +1809,25 @@ class V31PortfolioRouter:
                             self.managed_spot_qty.pop(pair, None)
                     book.pop(pair, None)
                     continue
+                # Resolve async cancel acceptance via REST fallback if WS hasn't pushed final state yet.
+                if ord_.state == OrderState.PENDING_CANCEL:
+                    if (now - (ord_.updated_at or pno.placed_at)) >= 1.5 and hasattr(self.okx, "refresh_order_status"):
+                        try:
+                            await self.okx.refresh_order_status(ord_)
+                        except Exception as exc:
+                            logger.debug("V3.1 refresh PENDING_CANCEL %s failed: %s", pair, exc)
+                    continue
+                # Hard STOP_LOSS (urgent_pairs) must immediately cancel any resting non-MARKET order!
+                if not is_spot and pair in self.virtual_pm.urgent_pairs and ord_.order_type != OrderType.MARKET:
+                    try:
+                        await self.okx.cancel_order(pair, ord_.client_order_id)
+                    except Exception as exc:
+                        logger.warning("V3.1 urgent cancel Maker %s failed: %s", pair, exc)
+                    continue
                 if ord_.order_type != OrderType.LIMIT_MAKER:
                     continue
                 age_s = now - pno.placed_at
-                # Single passive reprice when BBO has moved away before hard timeout
+                # Single passive reprice when BBO has moved away before hard timeout (Core 11 + Wide 23)
                 if (
                     not is_spot
                     and reprice_s > 0
@@ -1425,14 +1838,21 @@ class V31PortfolioRouter:
                 ):
                     bid = self.market_data.get_price_by_type(C.EXCHANGE_NAME, pair, PriceType.BestBid)
                     ask = self.market_data.get_price_by_type(C.EXCHANGE_NAME, pair, PriceType.BestAsk)
+                    if (not bid.is_finite() or bid <= s_decimal_0 or not ask.is_finite() or ask <= s_decimal_0):
+                        tk = self.wide_feed.swap_tickers.get(pair)
+                        if tk is not None:
+                            bid = tk.best_bid
+                            ask = tk.best_ask
                     moved_away = False
                     if ord_.price is not None and bid.is_finite() and ask.is_finite() and s_decimal_0 < bid < ask:
                         moved_away = (bid > ord_.price) if ord_.trade_type == TradeType.BUY else (ask < ord_.price)
                     if moved_away:
                         pno.repriced = True
+                        pno.cancelled_for_reprice = True
                         try:
                             await self.okx.cancel_order(pair, ord_.client_order_id)
                         except Exception as exc:
+                            pno.cancelled_for_reprice = False
                             logger.warning("V3.1 reprice-cancel Maker %s failed: %s", pair, exc)
                         continue
                 if pno.timeout_s > 0 and age_s >= pno.timeout_s:
@@ -1463,6 +1883,16 @@ class V31PortfolioRouter:
         for pair in sorted(all_pairs):
             if pair in self.pending_swap_orders:
                 continue
+            is_urgent = pair in self.virtual_pm.urgent_pairs
+            # Prevent same-tick duplicate orders when orders WS arrives before positions WS
+            hold = self._post_fill_hold_until.get(pair)
+            if hold is not None:
+                hold_until, fill_ts = hold
+                ws_pos_ts = getattr(self.okx, "_ws_pos_update_ts", {}).get(pair, 0.0)
+                if ws_pos_ts >= fill_ts or now >= hold_until:
+                    self._post_fill_hold_until.pop(pair, None)
+                elif not is_urgent:
+                    continue
             cur_qty = self._current_net_swap_qty(pair)
             tgt_qty = targets.get(pair, s_decimal_0)
             if tgt_qty != s_decimal_0 and self.okx.quantize_order_amount(pair, abs(tgt_qty)) <= s_decimal_0:
@@ -1480,14 +1910,15 @@ class V31PortfolioRouter:
             q_amt = self.okx.quantize_order_amount(pair, abs(delta))
             if q_amt <= s_decimal_0:
                 continue
-            if not await self._ensure_pair_leverage(pair):
-                continue
 
             side = TradeType.BUY if delta > s_decimal_0 else TradeType.SELL
             reduce_only = (cur_qty > s_decimal_0 and side == TradeType.SELL and q_amt <= abs(cur_qty)) or (
                 cur_qty < s_decimal_0 and side == TradeType.BUY and q_amt <= abs(cur_qty)
             )
-            is_urgent = pair in self.virtual_pm.urgent_pairs
+            # Never block closing, reducing, or urgent STOP_LOSS orders on set_leverage
+            if not (closing_flat or reduce_only or is_urgent):
+                if not await self._ensure_pair_leverage(pair):
+                    continue
             maker_streak = self._maker_fail_streak.get(pair, 0)
             use_maker = (not is_urgent) and (self.cfg.maker_timeout_s > 0) and (maker_streak < 2)
             order_type = OrderType.MARKET
@@ -1546,6 +1977,8 @@ class V31PortfolioRouter:
                 )
                 if is_urgent:
                     self.virtual_pm.urgent_pairs.discard(pair)
+                if closing_flat:
+                    self._intentional_flat_pairs[pair] = now + 120.0
                 if order_type == OrderType.MARKET:
                     self._maker_fail_streak.pop(pair, None)
                 self.pending_swap_orders[pair] = PendingNetOrder(
@@ -1563,6 +1996,8 @@ class V31PortfolioRouter:
                 short_p = pair.replace("-USDT", "") if pair.endswith("-USDT") else pair
                 placed_summary.append(f"{short_p} {signed_usd:+.0f}$({mode_ch})")
             except Exception as exc:
+                if order_type == OrderType.LIMIT_MAKER:
+                    self._maker_fail_streak[pair] = self._maker_fail_streak.get(pair, 0) + 1
                 logger.warning("V3.1 SWAP order %s %s qty=%s failed: %s", pair, side.name, q_amt, exc)
         if placed_summary and self.alerts is not None and getattr(self.alerts, "rebal_events_enabled", False):
             shown = ", ".join(placed_summary[:8])
@@ -1710,16 +2145,27 @@ class V31PortfolioRouter:
         elif (now_s - self._last_disaster_audit_ts) >= self.DISASTER_AUDIT_INTERVAL_S:
             await self._adopt_existing_disaster_stops(open_map, force_reconcile=True)
 
-        # Clean closed pairs and side-flipped pairs (never cancel user's external stops)
+        def _desired_stop_px(pair_: str, ex_pos_: Any) -> Decimal:
+            lev_ = max(1, int(ex_pos_.leverage) if ex_pos_.leverage >= 1 else self.cfg.overlay_leverage)
+            dist_ = Decimal(str(self.cfg.catastrophe_stop_pct))
+            if lev_ > 1:
+                max_safe_ = max(Decimal("0.01"), Decimal("0.80") * (Decimal("1") / Decimal(lev_) - Decimal("0.005")))
+                dist_ = min(dist_, max_safe_)
+            is_long_ = ex_pos_.amount > s_decimal_0
+            raw_px_ = ex_pos_.entry_price * (Decimal("1") - dist_) if is_long_ else ex_pos_.entry_price * (Decimal("1") + dist_)
+            return self.okx.quantize_order_price(pair_, raw_px_)
+
+        # Clean closed pairs, side-flipped pairs, and stale-anchor (>3% entry drift) nabot stops
         to_cancel: List[Tuple[str, str]] = []
-        removed_pairs: List[str] = []
-        for pair, (aid, _) in list(self.disaster_algos.items()):
+        removed_pairs: List[Tuple[str, str]] = []
+        for pair, (aid, old_trig) in list(self.disaster_algos.items()):
             if pair not in open_map:
-                removed_pairs.append(pair)
+                removed_pairs.append((pair, aid))
                 if not aid.startswith("external:"):
                     to_cancel.append((pair, aid))
             else:
-                cur_sign = 1 if open_map[pair].amount > s_decimal_0 else -1
+                ex_pos = open_map[pair]
+                cur_sign = 1 if ex_pos.amount > s_decimal_0 else -1
                 prev_sign = self._disaster_sides.get(pair)
                 if prev_sign is not None and prev_sign != cur_sign:
                     logger.info(
@@ -1728,15 +2174,32 @@ class V31PortfolioRouter:
                         "LONG" if prev_sign > 0 else "SHORT",
                         "LONG" if cur_sign > 0 else "SHORT",
                     )
-                    removed_pairs.append(pair)
+                    removed_pairs.append((pair, aid))
                     if not aid.startswith("external:"):
                         to_cancel.append((pair, aid))
+                elif not aid.startswith("external:") and ex_pos.entry_price > s_decimal_0 and old_trig > s_decimal_0:
+                    want_trig = _desired_stop_px(pair, ex_pos)
+                    if want_trig > s_decimal_0 and abs(want_trig - old_trig) / old_trig > self.DISASTER_REANCHOR_DRIFT_PCT:
+                        logger.info(
+                            "V3.1 re-anchoring catastrophe stop for %s (%s -> %s after entry_price shift to %s)",
+                            pair, old_trig, want_trig, ex_pos.entry_price,
+                        )
+                        removed_pairs.append((pair, aid))
+                        to_cancel.append((pair, aid))
+        confirmed_cancelled: Optional[set[str]] = None
         if to_cancel:
             try:
-                await self.okx.cancel_algo_orders(to_cancel)
+                res = await self.okx.cancel_algo_orders(to_cancel)
+                if isinstance(res, set):
+                    confirmed_cancelled = res
             except Exception as exc:
-                logger.debug("V3.1 cancel stale catastrophe stops failed: %s", exc)
-        for pair in removed_pairs:
+                logger.warning("V3.1 cancel stale catastrophe stops failed (keeping local tracking): %s", exc)
+                confirmed_cancelled = set()
+        for pair, aid in removed_pairs:
+            if not aid.startswith("external:") and confirmed_cancelled is not None and aid not in confirmed_cancelled:
+                # Only pop if exchange position is already flat; otherwise keep tracking so next tick retries cancel.
+                if pair in open_map:
+                    continue
             self.disaster_algos.pop(pair, None)
             self._disaster_sides.pop(pair, None)
 
@@ -1744,16 +2207,27 @@ class V31PortfolioRouter:
         for pair, ex_pos in open_map.items():
             if pair in self.disaster_algos or ex_pos.entry_price <= s_decimal_0:
                 continue
-            lev = max(1, int(ex_pos.leverage) if ex_pos.leverage >= 1 else self.cfg.overlay_leverage)
-            dist = Decimal(str(self.cfg.catastrophe_stop_pct))
-            if lev > 1:
-                max_safe = max(Decimal("0.01"), Decimal("0.80") * (Decimal("1") / Decimal(lev) - Decimal("0.005")))
-                dist = min(dist, max_safe)
+            if now_s < self._disaster_retry_after.get(pair, 0.0):
+                continue
             is_long = ex_pos.amount > s_decimal_0
-            raw_px = ex_pos.entry_price * (Decimal("1") - dist) if is_long else ex_pos.entry_price * (Decimal("1") + dist)
-            trig_px = self.okx.quantize_order_price(pair, raw_px)
+            trig_px = _desired_stop_px(pair, ex_pos)
             if trig_px <= s_decimal_0:
                 continue
+            # Validate mark/ref price hasn't already breached the catastrophe threshold (avoid infinite OKX rejection loop)
+            mark_px = ex_pos.mark_price if getattr(ex_pos, "mark_price", s_decimal_0) > s_decimal_0 else self._ref_swap_price(pair)
+            if mark_px is not None and mark_px > s_decimal_0:
+                breached = (is_long and mark_px <= trig_px) or ((not is_long) and mark_px >= trig_px)
+                if breached:
+                    logger.critical(
+                        "V3.1 mark price %s already breached catastrophe stop %s for %s; triggering urgent market close",
+                        mark_px, trig_px, pair,
+                    )
+                    self._handle_catastrophe_stop_triggered(
+                        pair, now_s, f"mark_price {mark_px} breached catastrophe trigger {trig_px}"
+                    )
+                    self.virtual_pm.urgent_pairs.add(pair)
+                    self._disaster_retry_after[pair] = now_s + 30.0
+                    continue
             try:
                 aid = await self.okx.place_disaster_stop(
                     trading_pair=pair,
@@ -1762,6 +2236,7 @@ class V31PortfolioRouter:
                 )
                 self.disaster_algos[pair] = (aid, trig_px)
                 self._disaster_sides[pair] = 1 if is_long else -1
+                self._disaster_retry_after.pop(pair, None)
                 logger.info(
                     "V3.1 placed catastrophe stop for %s side=%s trigger=%s algo_id=%s",
                     pair, "LONG" if is_long else "SHORT", trig_px, aid,
@@ -1771,11 +2246,17 @@ class V31PortfolioRouter:
                 if "only place 1 TP/SL" in err_txt:
                     await self._adopt_existing_disaster_stops(open_map, force_reconcile=True)
                     if pair not in self.disaster_algos:
-                        self.disaster_algos[pair] = (f"external:unknown:{pair}", trig_px)
-                        self._disaster_sides[pair] = 1 if is_long else -1
-                    logger.info("V3.1 adopted existing full-position TP/SL guard for %s", pair)
+                        # Do NOT mask permanently with a fake sentinel; retry adoption/placement after 60s and alert.
+                        self._disaster_retry_after[pair] = now_s + 60.0
+                        logger.warning(
+                            "V3.1 OKX reported existing TP/SL for %s but adoption found none; will retry in 60s",
+                            pair,
+                        )
+                    else:
+                        logger.info("V3.1 adopted existing full-position TP/SL guard for %s", pair)
                 else:
-                    logger.warning("V3.1 catastrophe stop failed for %s: %s", pair, exc)
+                    self._disaster_retry_after[pair] = now_s + 30.0
+                    logger.warning("V3.1 catastrophe stop failed for %s (retry in 30s): %s", pair, exc)
 
     def get_status_summary(self) -> Dict[str, Any]:
         now_s = time.time()
@@ -1891,6 +2372,7 @@ class V31PortfolioRouter:
                 "max_gross_lev": self.cfg.max_gross_lev,
                 "raw_gross_lev": round(self._last_raw_gross_lev, 3),
                 "eff_gross_lev": round(self._last_eff_gross_lev, 3),
+                "actual_gross_lev": round(self._compute_actual_gross_lev(), 3),
             },
             "sleeve_swap_usd": {k: dict(v) for k, v in self._last_sleeve_swap_usd.items()},
             "targets_swap_usd": dict(self._last_targets_swap),
@@ -1903,5 +2385,5 @@ class V31PortfolioRouter:
         return [
             f"Portfolio {s['version']} | acctLv={s['account_level']} carry={'ON' if s['carry_active'] else 'OFF'} | wide={s['wide_active_pairs']} ready={s['wide_ready']}",
             f"  VirtualBooks={s['virtual_open_count']} | XSEC={s['weights']['xsec']:.2f}x (adr={s['xsec_legs']} struct={s['xsec_struct_legs']} pc={s['xsec_pcarry_legs']} crowd={s['xsec_crowd_legs']}) | TSMOM={s['tsmom_legs']} legs | Carry={len(s['carry_pairs'])} pairs",
-            f"  VolTarget={vt['target_vol']:.2f} est={vt['est_ann_vol'] if vt['est_ann_vol'] is not None else 'warmup'} scale={vt['scale']:.3f} gross={vt['eff_gross_lev']:.2f}x (cap {vt['max_gross_lev']:.1f}x)",
+            f"  VolTarget={vt['target_vol']:.2f} est={vt['est_ann_vol'] if vt['est_ann_vol'] is not None else 'warmup'} scale={vt['scale']:.3f} tgt={vt['eff_gross_lev']:.2f}x act={vt.get('actual_gross_lev', 0.0):.2f}x (cap {vt['max_gross_lev']:.1f}x)",
         ]

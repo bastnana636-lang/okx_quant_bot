@@ -186,6 +186,7 @@ class OKXPerpClient:
                 f"POST {C.EP_PLACE_ALGO}": (16, 2.0),
                 f"POST {C.EP_CANCEL_ALGOS}": (16, 2.0),
                 f"GET {C.EP_ALGO_PENDING}": (16, 2.0),
+                f"GET {C.EP_ALGO_HISTORY}": (16, 2.0),
                 f"GET {C.EP_SERVER_TIME}": (8, 2.0),
             }
         )
@@ -209,9 +210,12 @@ class OKXPerpClient:
         self._account_level: Optional[int] = None
         self._spot_order_ids: set[str] = set()
         self.account_positions: Dict[str, ExchangePosition] = {}
+        self._ws_pos_update_ts: Dict[str, float] = {}
         self._leverage_by_pair: Dict[str, int] = {}
         self._last_fills_ts_ms: Optional[int] = None
         self._seen_funding_ts: Dict[str, int] = {}
+        self._seen_transfer_ts_ms: int = int(time.time() * 1000)
+        self._seen_transfer_ids: set[str] = set()
         self._tickers_inflight: Optional[asyncio.Task[Dict[str, Decimal]]] = None
         self._last_time_sync: float = 0.0
         self.time_sync_interval_s: float = TIME_SYNC_INTERVAL_S
@@ -366,6 +370,7 @@ class OKXPerpClient:
                 on_message=self._handle_private_ws_message,
                 auth=self.auth,
                 on_reconnect=self.reconcile_state,
+                before_auth=lambda: self.sync_server_time(force=True),
                 session=self._session,
             )
             self._private_ws.start()
@@ -694,6 +699,7 @@ class OKXPerpClient:
         self._account_available_balances[ccy] = available
 
     async def fetch_positions(self) -> Dict[str, ExchangePosition]:
+        req_started = time.time()
         resp = await self.rest_request(
             "GET",
             C.EP_POSITIONS,
@@ -703,23 +709,37 @@ class OKXPerpClient:
         entries = resp.get("data") or []
         seen_keys: set[str] = set()
         for entry in entries:
+            inst_id = entry.get("instId")
+            if inst_id:
+                pair = inst_id_to_pair(inst_id)
+                if self._ws_pos_update_ts.get(pair, 0.0) >= req_started:
+                    # A fresher WS position update arrived while this REST call was in flight.
+                    for existing_key, existing_pos in self.account_positions.items():
+                        if existing_pos.trading_pair == pair:
+                            seen_keys.add(existing_key)
+                    continue
             key = self._apply_position_payload(entry)
             if key is not None:
                 seen_keys.add(key)
 
-        # Clear stale cached positions no longer open on OKX
+        # Clear stale cached positions no longer open on OKX (preserve fresher WS updates)
         for existing_key in list(self.account_positions.keys()):
             if existing_key not in seen_keys:
+                existing_pos = self.account_positions.get(existing_key)
+                if existing_pos is not None and self._ws_pos_update_ts.get(existing_pos.trading_pair, 0.0) >= req_started:
+                    continue
                 self.account_positions.pop(existing_key, None)
 
         self._ready_flags["positions"] = True
         return dict(self.account_positions)
 
-    def _apply_position_payload(self, msg: Dict[str, Any]) -> Optional[str]:
+    def _apply_position_payload(self, msg: Dict[str, Any], *, from_ws: bool = False) -> Optional[str]:
         inst_id = msg.get("instId")
         if not inst_id:
             return None
         pair = inst_id_to_pair(inst_id)
+        if from_ws:
+            self._ws_pos_update_ts[pair] = time.time()
         side = get_position_side(msg)
         pos_key = f"{pair}:{side.value}"
         amount_abs = get_position_amount(msg, self._contract_sizes, pair)
@@ -775,16 +795,19 @@ class OKXPerpClient:
         return False, str(resp.get("msg", "unknown_error"))
 
     async def set_leverage(self, trading_pair: str, leverage: int) -> Tuple[bool, str]:
-        resp = await self.rest_request(
-            "POST",
-            C.EP_SET_LEVERAGE,
-            data={
-                "instId": pair_to_inst_id(trading_pair),
-                "lever": str(int(leverage)),
-                "mgnMode": "cross",
-            },
-            auth_required=True,
-        )
+        try:
+            resp = await self.rest_request(
+                "POST",
+                C.EP_SET_LEVERAGE,
+                data={
+                    "instId": pair_to_inst_id(trading_pair),
+                    "lever": str(int(leverage)),
+                    "mgnMode": "cross",
+                },
+                auth_required=True,
+            )
+        except OKXRequestError as exc:
+            return False, str(exc)
         if resp.get("code") == C.RET_CODE_OK:
             self._leverage_by_pair[trading_pair] = int(leverage)
             return True, ""
@@ -997,8 +1020,8 @@ class OKXPerpClient:
                 self.order_tracker.update_state(client_order_id, OrderState.CANCELED)
             elif s_code == C.RET_CODE_ORDER_NOT_EXISTS and tracked and not tracked.is_done:
                 await self.refresh_order_status(tracked)
-            else:
-                self.order_tracker.update_state(client_order_id, OrderState.CANCELED)
+            # For sCode == "0", OKX accepted the async cancel request; leave order in PENDING_CANCEL
+            # until WS orders channel or REST refresh confirms CANCELED/FILLED (prevents double orders).
             return True
         raise IOError(f"Error cancelling spot order {client_order_id}: {rows[0]}")
 
@@ -1068,8 +1091,7 @@ class OKXPerpClient:
             elif s_code == C.RET_CODE_ORDER_NOT_EXISTS and tracked and not tracked.is_done:
                 # Could be already filled or canceled; query status to resolve accurately
                 await self.refresh_order_status(tracked)
-            else:
-                self.order_tracker.update_state(client_order_id, OrderState.CANCELED)
+            # For sCode == "0", leave order in PENDING_CANCEL until WS or REST refresh confirms final state.
             return True
         raise IOError(f"Error cancelling order {client_order_id}: {rows[0]}")
 
@@ -1128,7 +1150,19 @@ class OKXPerpClient:
                 # Give freshly-submitted orders a grace window before declaring them non-existent.
                 if order.state == OrderState.PENDING_CREATE and time.time() - order.created_at < PENDING_CREATE_GRACE_S:
                     return order
-                self.order_tracker.update_state(order.client_order_id, OrderState.CANCELED)
+                if _try_sync_fills and not is_spot:
+                    try:
+                        await self.sync_recent_fills()
+                    except Exception:
+                        pass
+                if order.is_done:
+                    return order
+                final_state = (
+                    OrderState.FILLED
+                    if order.amount > s_decimal_0 and order.executed_amount_base >= order.amount
+                    else OrderState.CANCELED
+                )
+                self.order_tracker.update_state(order.client_order_id, final_state)
                 return order
             raise
         rows = resp.get("data") or []
@@ -1174,7 +1208,8 @@ class OKXPerpClient:
         )
         entries = resp.get("data") or []
         recorded = 0
-        for bill in entries:
+        # OKX returns bills newest-first; iterate oldest-first so _seen_funding_ts advances monotonically.
+        for bill in reversed(entries):
             if str(bill.get("type")) != C.FUNDING_PAYMENT_TYPE:
                 continue
             inst_id = bill.get("instId", "")
@@ -1190,6 +1225,49 @@ class OKXPerpClient:
                 self._on_funding_payment(pair, Decimal("0"), pnl, ts_ms / 1000.0)
             recorded += 1
         return recorded
+
+    async def sync_transfer_flows(self) -> Decimal:
+        """Query OKX account bills (type=1 Transfer) and return net USDT/USD external transfer flow since last check.
+
+        Positive = deposit/transfer-in to trading account; Negative = withdrawal/transfer-out.
+        Initialized to engine start timestamp so historical pre-start transfers are ignored.
+        """
+        resp = await self.rest_request(
+            "GET",
+            C.EP_BILLS,
+            params={"type": C.TRANSFER_BILL_TYPE, "limit": "50"},
+            auth_required=True,
+        )
+        entries = resp.get("data") or []
+        net_flow = s_decimal_0
+        max_ts = self._seen_transfer_ts_ms
+        for bill in reversed(entries):
+            if str(bill.get("type")) != C.TRANSFER_BILL_TYPE:
+                continue
+            bill_id = str(bill.get("billId") or "")
+            ts_ms = int(bill.get("ts", 0) or 0)
+            if ts_ms < self._seen_transfer_ts_ms:
+                continue
+            if bill_id and bill_id in self._seen_transfer_ids:
+                continue
+            ccy = str(bill.get("ccy") or "").upper()
+            bal_chg = _safe_decimal(bill.get("balChg"), s_decimal_0)
+            if bal_chg == s_decimal_0:
+                continue
+            # Convert USD stablecoins 1:1; non-USDT transfers valued via cached swap ticker if available
+            if ccy in ("USDT", "USDC", "USD"):
+                usd_chg = bal_chg
+            else:
+                usd_chg = s_decimal_0
+            if bill_id:
+                self._seen_transfer_ids.add(bill_id)
+                if len(self._seen_transfer_ids) > 500:
+                    self._seen_transfer_ids = set(list(self._seen_transfer_ids)[-250:])
+            if ts_ms > max_ts:
+                max_ts = ts_ms
+            net_flow += usd_chg
+        self._seen_transfer_ts_ms = max_ts
+        return net_flow
 
     # --- Exchange-side protective (algo) orders ---
 
@@ -1236,11 +1314,69 @@ class OKXPerpClient:
             )
         return str(rows[0]["algoId"])
 
-    async def cancel_algo_orders(self, orders: Sequence[Tuple[str, str]]) -> None:
-        """Cancel algo orders given ``(trading_pair, algo_id)`` tuples (max 10 per OKX request)."""
+    async def cancel_algo_orders(self, orders: Sequence[Tuple[str, str]]) -> set[str]:
+        """Cancel algo orders given ``(trading_pair, algo_id)`` tuples (max 10 per OKX request).
+
+        Returns the set of ``algo_id``s confirmed cancelled (or already gone on OKX).
+        """
         items = [{"algoId": algo_id, "instId": pair_to_inst_id(pair)} for pair, algo_id in orders]
+        confirmed: set[str] = set()
         for idx in range(0, len(items), 10):
-            await self.rest_request("POST", C.EP_CANCEL_ALGOS, data=items[idx : idx + 10], auth_required=True)
+            batch = items[idx : idx + 10]
+            resp = await self.rest_request("POST", C.EP_CANCEL_ALGOS, data=batch, auth_required=True)
+            rows = resp.get("data") or [] if isinstance(resp, dict) else []
+            if not rows:
+                for it in batch:
+                    confirmed.add(it["algoId"])
+                continue
+            for row in rows:
+                aid = str(row.get("algoId") or "")
+                s_code = str(row.get("sCode", C.RET_CODE_OK))
+                # 0=ok, 51400/51401/51203=already cancelled/filled/not found
+                if s_code in (C.RET_CODE_OK, C.RET_CODE_ORDER_NOT_EXISTS, C.RET_CODE_ORDER_ALREADY_CANCELED, "51203"):
+                    if aid:
+                        confirmed.add(aid)
+                else:
+                    logger.warning(
+                        "OKX cancel_algo_orders rejected algoId=%s sCode=%s sMsg=%s",
+                        aid,
+                        s_code,
+                        row.get("sMsg"),
+                    )
+        return confirmed
+
+    async def fetch_algo_history(
+        self,
+        trading_pair: Optional[str] = None,
+        *,
+        state: str = "effective",
+        ord_type: str = "conditional",
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Query recent historical algo orders (e.g. triggered/effective catastrophe stops)."""
+        params: Dict[str, Any] = {
+            "ordType": ord_type,
+            "instType": "SWAP",
+            "state": state,
+            "limit": str(limit),
+        }
+        if trading_pair:
+            params["instId"] = pair_to_inst_id(trading_pair)
+        resp = await self.rest_request("GET", C.EP_ALGO_HISTORY, params=params, auth_required=True)
+        out: List[Dict[str, Any]] = []
+        for row in resp.get("data") or []:
+            out.append(
+                {
+                    "algo_id": str(row.get("algoId") or ""),
+                    "trading_pair": inst_id_to_pair(str(row.get("instId") or "")),
+                    "state": str(row.get("state") or ""),
+                    "algo_client_id": str(row.get("algoClOrdId") or ""),
+                    "trigger_price": Decimal(str(row.get("slTriggerPx") or "0")),
+                    "actual_px": Decimal(str(row.get("actualPx") or "0")),
+                    "u_time_ms": int(row.get("uTime", 0) or 0),
+                }
+            )
+        return out
 
     async def fetch_pending_disaster_stops(
         self,
@@ -1304,7 +1440,7 @@ class OKXPerpClient:
             self._ready_flags["balances"] = True
         elif channel == "positions":
             for pos_msg in data:
-                self._apply_position_payload(pos_msg)
+                self._apply_position_payload(pos_msg, from_ws=True)
             self._ready_flags["positions"] = True
         elif channel == "orders":
             for ord_msg in data:

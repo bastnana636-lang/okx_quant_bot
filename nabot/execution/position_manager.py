@@ -23,6 +23,7 @@ from nabot.okx.client import OKXPerpClient
 from nabot.storage.db import LedgerDB
 from nabot.types import (
     CloseType,
+    OrderState,
     OrderType,
     PositionAction,
     PositionSide,
@@ -944,6 +945,12 @@ class OKXPositionManager:
         ]
         if pending_resting:
             for ord_ in pending_resting:
+                if ord_.state == OrderState.PENDING_CANCEL:
+                    try:
+                        await self.okx.refresh_order_status(ord_)
+                    except Exception as exc:
+                        logger.debug("[%s] Waiting for PENDING_CANCEL order %s to settle: %s", pos.trading_pair, ord_.client_order_id, exc)
+                    continue
                 try:
                     await self.okx.cancel_order(pos.trading_pair, ord_.client_order_id)
                 except Exception:
@@ -969,27 +976,37 @@ class OKXPositionManager:
         if pos.close_order is not None and not pos.close_order.is_done:
             if pos.closing_started_at is None:
                 pos.closing_started_at = now
-            maker_timeout = int(pos.spec.exit_plan.non_emerg_maker_exit_timeout_s or 0)
-            if (
-                pos.close_order.order_type == OrderType.LIMIT_MAKER
-                and maker_timeout > 0
-                and (now - pos.closing_started_at) >= maker_timeout
-            ):
-                logger.info(
-                    "[%s] Maker-first close timed out (%.1fs >= %ds); cancelling to fall back to MARKET",
-                    pos.trading_pair,
-                    now - pos.closing_started_at,
-                    maker_timeout,
-                )
-                try:
-                    await self.okx.cancel_order(pos.trading_pair, pos.close_order.client_order_id)
-                except Exception as exc:
-                    logger.warning("[%s] Failed to cancel timed-out Maker close: %s", pos.trading_pair, exc)
+            if pos.close_order.state == OrderState.PENDING_CANCEL:
+                if (now - (pos.close_order.updated_at or now)) >= 1.5:
+                    try:
+                        await self.okx.refresh_order_status(pos.close_order)
+                    except Exception as exc:
+                        logger.debug("[%s] Refresh PENDING_CANCEL close order failed: %s", pos.trading_pair, exc)
                 self._settle_finished_orders(pos)
                 if pos.close_order is not None and not pos.close_order.is_done:
                     return
             else:
-                return
+                maker_timeout = int(pos.spec.exit_plan.non_emerg_maker_exit_timeout_s or 0)
+                if (
+                    pos.close_order.order_type == OrderType.LIMIT_MAKER
+                    and maker_timeout > 0
+                    and (now - pos.closing_started_at) >= maker_timeout
+                ):
+                    logger.info(
+                        "[%s] Maker-first close timed out (%.1fs >= %ds); cancelling to fall back to MARKET",
+                        pos.trading_pair,
+                        now - pos.closing_started_at,
+                        maker_timeout,
+                    )
+                    try:
+                        await self.okx.cancel_order(pos.trading_pair, pos.close_order.client_order_id)
+                    except Exception as exc:
+                        logger.warning("[%s] Failed to cancel timed-out Maker close: %s", pos.trading_pair, exc)
+                    self._settle_finished_orders(pos)
+                    if pos.close_order is not None and not pos.close_order.is_done:
+                        return
+                else:
+                    return
 
         # Reconcile against live exchange position before retrying/submitting MARKET close.
         ex_pos = self.okx.get_position(pos.trading_pair)

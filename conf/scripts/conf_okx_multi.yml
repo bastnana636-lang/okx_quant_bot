@@ -33,10 +33,10 @@ portfolio_v31:
   max_vol_scale: 1.00
   max_gross_lev: 3.0
   xsec_max_univ: 28
-  xsec_top_k: 5
+  xsec_top_k: 3
   xsec_buffer_mult: 2.2
   xsec_rebal_hours: 24
-  xsec_tranche_phases: [0, 6, 12, 18]
+  xsec_tranche_phases: [0, 12]
   xsec_blend_mode: "blend"
   xsec_factor_weights:
     mom_120: 1.0
@@ -62,7 +62,8 @@ portfolio_v31:
   carry_exit_fr: 0.00003
   carry_min_prem: -0.0010
   overlay_leverage: 5
-  min_rebal_notional_usd: 3.5
+  min_rebal_notional_usd: 2.0
+  small_cap_allocator_enabled: true
   maker_timeout_s: 12
   maker_reprice_s: 6
   maker_improve_spread_bps: 4.0

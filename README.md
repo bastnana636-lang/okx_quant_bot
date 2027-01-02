@@ -152,6 +152,21 @@ quant_okx_trader/
 - **冷却与时效**：`executor_refresh_time: 300`（5 分钟未成交重报）、`cooldown_time: 3600`（1h）、`stop_loss_cooldown_time: 43200`（12h）、`time_limit: 259200`（72h）。
 - **宽标的池 (`wide_universe`, 34 币种)**：除上述 Core 11 外，还包括 `AAVE, ALGO, APT, ARB, ATOM, BCH, BNB, COMP, CRV, DOT, DYDX, ETC, FIL, GALA, ICP, INJ, LDO, MANA, NEAR, OP, SAND, TRX, UNI`（均对 `USDT`），供 `XSEC` 与 `Carry` 叠加层使用。
 
+### 资金规模相关参数与扩容恢复清单
+
+当前 `conf/scripts/conf_okx_multi.yml` 针对约 **110 USDT** 独立子账户做了小资金适配。**后续追加资金后，请按下方清单及时改回大资金/满血配置：**
+
+| 参数路径 (`conf/scripts/conf_okx_multi.yml`) | 当前值 (~110U) | 调整原因 | 扩容建议值 |
+| :--- | :---: | :--- | :--- |
+| `portfolio_v31.small_cap_allocator_enabled` | `true` | 小资金下剔除不可成交腿、同方向重分配权重并贪心校准美元中性 | 权益 `>= 1,500 USDT` 时改回 `false`（自然满足最小张数） |
+| `portfolio_v31.xsec_tranche_phases` | `[0, 12]` | 由 4 层缩减为 2 层，使单币目标名义翻倍、减少碎单 | 权益 `>= 1,500 USDT` 时改回 `[0, 6, 12, 18]`（对齐 V10 完整回测） |
+| `portfolio_v31.min_rebal_notional_usd` | `2.0` | 放行 27/34 个 OKX 最小 1 张 `<= 1.75 U` 的币种，提高执行率 | 权益 `>= 1,500 USDT` 时调回 `5.0 ~ 15.0`，减少无效碎单换手 |
+| `portfolio_v31.xsec_top_k` | `3` | 小资金下提高单腿集中度，避免名义金额被过度摊薄 | 权益 `>= 1,500 USDT` 时恢复 `5` |
+| `portfolio_v31.carry_enabled` / `carry_weight` / `max_gross_lev` | `false` / `0.00` / `3.0` | 110U 独立子账户关闭现货 `Carry` | 权益 `>= 500 USDT` 且 OKX `acctLv >= 3` 时可开启 `true` / `0.50` / `3.5`（`V10_Mix35x_Clean`） |
+| `max_global_drawdown_quote` / `max_controller_drawdown_quote` | `25` / `15` | 按 ~110U 权益配合 `max_global_drawdown_pct: 0.15` 设定 | 追加资金后按权益同比例上调，或设为 `null` 仅保留百分比熔断 |
+
+> 改回 `xsec_tranche_phases: [0, 6, 12, 18]` 后，请同步更新 `test/nabot/test_v31_vt35_production.py` 中的 `assert v.xsec_tranche_phases == ...` 断言。
+
 > 修改 `conf/controllers/` 或 `conf/scripts/conf_okx_multi.yml` 后，需执行 `make stop && make start`（或重启 systemd 服务 / 启动器）使新配置生效。
 
 ---
@@ -334,7 +349,7 @@ python3 okx_human_trader.py --period 1year --no-fetch --no-chop-b3
 
 ## 风控与执行保护机制
 
-1. **组合级波动率目标与总杠杆封顶**：`EwmaVolTargetController` 每 4 小时基于 20 天下行 EWMA 波动率动态缩放组合敞口（目标波动率 `32%`），并强制限制总名义杠杆不超过 `3.0x`（开启 Carry 时 `3.5x`），叠加 `20%` 灾难止损线。
+1. **组合级波动率目标、总杠杆封顶与熔断自动平仓**：`EwmaVolTargetController` 每 4 小时基于 20 天下行 EWMA 波动率动态缩放组合敞口（目标波动率 `32%`），并强制限制总名义杠杆不超过 `3.0x`（开启 Carry 时 `3.5x`），叠加 `20%` 灾难止损线；触发全局回撤熔断（`max_global_drawdown_quote` / `max_global_drawdown_pct`）时自动调用 `emergency_flatten()` 市价平仓、核对残余持仓并以退出码 `10` 停机告警。
 2. **相关性风险预算与单日回撤熔断**：Core 引擎启用 7 天 BTC 相关性单因子风险预算（`max_open_risk_pct: 0.032`）、未保护并发仓位递减缩放（第 2/3 笔分别按 `0.60x / 0.40x`）、单日回撤熔断（`daily_loss_limit: 0.02`）以及净值曲线自适应降仓（回撤 `>= 8%` 且低于 30 日均线时自动降仓至 `0.50x`）。
 3. **账户实盘状态同步与账户模式门控**：启动及运行期间持续与 OKX 账户持仓、挂单和 SQLite 账本对账；`Carry` 模块在下单前强制检查 `acctLv >= 3`（跨币种保证金），未满足时自动跳过并告警。
 4. **盘口点差保护与 Maker 优先执行**：下单前校验盘口有效性与点差上限（`max_bid_ask_spread_pct: 0.002`），按合约最小步长量化价格与张数；非紧急离场与净额调仓优先 Maker 挂单 `12s` 超时回退市价，硬止损直接市价执行。

@@ -272,7 +272,7 @@ class Xsec4TrancheEngine:
         eps_std_120 = eps.rolling(120, min_periods=72).std(ddof=0).clip(lower=1e-5)
         eps_std_336 = eps.rolling(336, min_periods=120).std(ddof=0).clip(lower=1e-5)
         vol_14d = R.rolling(336, min_periods=120).std(ddof=0).clip(lower=1e-4)
-        qv_30d = QV.rolling(720, min_periods=720).mean()
+        qv_30d = QV.rolling(720, min_periods=600).mean()
         valid_liq = qv_30d.notna() & vol_14d.notna() & eps_std_120.notna()
 
         if allowed_pairs is None:
@@ -652,15 +652,31 @@ class EwmaVolTargetController:
         self._history.append((hour_ts, float(equity_usd)))
         return True
 
+    def adjust_for_cashflow(self, delta_flow_usd: float) -> None:
+        """Shift historical equity observations by external deposit/withdrawal flow so vol-targeting isn't distorted."""
+        if not self._history or not np.isfinite(delta_flow_usd) or abs(delta_flow_usd) < 1e-9:
+            return
+        last_eq = self._history[-1][1]
+        if last_eq <= 0.0:
+            return
+        # Multiplicatively rescale prior history so pre-transfer returns stay identical and the
+        # post-transfer equity observation produces 0% fake return from the transfer itself.
+        new_base = max(1e-6, last_eq + float(delta_flow_usd))
+        factor = new_base / last_eq
+        self._history = deque(((ts, max(1e-6, eq * factor)) for ts, eq in self._history), maxlen=self._history.maxlen)
+
     def estimate_annualized_vol(self) -> Optional[float]:
         """Compute strictly lagged EWMA annualized vol (or downside semi-vol) from completed hourly returns."""
         if self.mode == "none":
             return None
         if len(self._history) < self.min_periods + 1:
             return None
+        ts_vals = np.array([t for t, _ in self._history], dtype=np.float64)
         eq_vals = np.array([e for _, e in self._history], dtype=np.float64)
-        # Strictly exclude the most recent uncompleted return step by using eq[:-1] -> returns length >= min_periods
-        rets = np.diff(eq_vals) / np.maximum(eq_vals[:-1], 1e-9)
+        raw_rets = np.diff(eq_vals) / np.maximum(eq_vals[:-1], 1e-9)
+        # Normalize multi-hour downtime/restart gaps to 1h-equivalent returns (r / sqrt(dt_hours))
+        dt_hours = np.maximum(1.0, np.diff(ts_vals) / 3600.0)
+        rets = raw_rets / np.sqrt(dt_hours)
         if len(rets) < self.min_periods:
             return None
         if self.mode == "downside_ewma":
@@ -925,7 +941,7 @@ class ContinuousXsecEngine:
         eps_std_120 = eps.rolling(120, min_periods=72).std(ddof=0).clip(lower=1e-5)
         eps_std_336 = eps.rolling(336, min_periods=120).std(ddof=0).clip(lower=1e-5)
         vol_14d = R.rolling(336, min_periods=120).std(ddof=0).clip(lower=1e-4)
-        qv_30d = QV.rolling(720, min_periods=720).mean()
+        qv_30d = QV.rolling(720, min_periods=600).mean()
         valid_liq = qv_30d.notna() & vol_14d.notna() & eps_std_120.notna()
 
         if allowed_pairs is None:

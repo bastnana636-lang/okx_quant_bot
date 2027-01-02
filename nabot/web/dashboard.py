@@ -12,6 +12,7 @@ Zero trading mutations, zero external CDNs, pure Python ``aiohttp.web`` serving:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,18 +23,37 @@ from nabot.runtime import state as bot_state
 from nabot.storage.db import LedgerDB
 
 
-def _load_equity_payload(db_path: str, days: float = 30.0) -> Dict[str, Any]:
-    ledger = LedgerDB(db_path=db_path)
-    try:
-        snaps = ledger.get_equity_snapshots(days=days)
-        attr = ledger.get_sleeve_attribution(days=days)
-        tca = ledger.get_execution_tca_summary(days=days)
-        fills = ledger.get_trades(days=days)
-        funds = ledger.get_funding_payments(days=days)
-    finally:
-        ledger.close()
+def _open_ro_ledger(db_path: str) -> Optional[LedgerDB]:
+    if not Path(db_path).is_file():
+        return None
+    return LedgerDB(db_path=db_path, readonly=True)
 
-    eq_rows = [
+
+def _load_summary_payload(ledger: Optional[LedgerDB], days: float = 30.0) -> Dict[str, Any]:
+    if ledger is None:
+        return {"tca": {}, "activity": {"fills": 0, "volume_usd": 0.0, "fees_usd": 0.0, "funding_usd": 0.0}}
+    tca = ledger.get_execution_tca_summary(days=days)
+    fills = ledger.get_trades(days=days)
+    funds = ledger.get_funding_payments(days=days)
+    vol = sum(abs(float(f.amount) * float(f.price)) for f in fills) if fills else 0.0
+    fees = sum(float(f.trade_fee_in_quote or 0.0) for f in fills) if fills else 0.0
+    funding = sum(float(fp.amount or 0.0) for fp in funds) if funds else 0.0
+    return {
+        "tca": tca,
+        "activity": {
+            "fills": len(fills),
+            "volume_usd": round(vol, 2),
+            "fees_usd": round(fees, 4),
+            "funding_usd": round(funding, 4),
+        },
+    }
+
+
+def _load_equity_rows(ledger: Optional[LedgerDB], days: float = 30.0) -> List[Dict[str, Any]]:
+    if ledger is None:
+        return []
+    snaps = ledger.get_equity_snapshots(days=days)
+    return [
         {
             "hour_ts": int(s.hour_ts),
             "equity_usd": round(float(s.equity_usd), 2),
@@ -42,19 +62,22 @@ def _load_equity_payload(db_path: str, days: float = 30.0) -> Dict[str, Any]:
         }
         for s in snaps
     ]
-    vol = sum(abs(float(f.amount) * float(f.price)) for f in fills) if fills else 0.0
-    fees = sum(float(f.trade_fee_in_quote or 0.0) for f in fills) if fills else 0.0
-    funding = sum(float(fp.amount or 0.0) for fp in funds) if funds else 0.0
+
+
+def _load_equity_payload(db_path: str, days: float = 30.0) -> Dict[str, Any]:
+    ledger = _open_ro_ledger(db_path)
+    try:
+        summary = _load_summary_payload(ledger, days=days)
+        eq_rows = _load_equity_rows(ledger, days=days)
+        attr = ledger.get_sleeve_attribution(days=days) if ledger is not None else {}
+    finally:
+        if ledger is not None:
+            ledger.close()
     return {
         "equity": eq_rows,
         "attribution": attr,
-        "tca": tca,
-        "activity": {
-            "fills": len(fills),
-            "volume_usd": round(vol, 2),
-            "fees_usd": round(fees, 4),
-            "funding_usd": round(funding, 4),
-        },
+        "tca": summary["tca"],
+        "activity": summary["activity"],
     }
 
 
@@ -157,31 +180,47 @@ def build_dashboard_app(
     wealth_json_path: Optional[str] = "data/exp_v12/track1_results.json",
 ) -> web.Application:
     app = web.Application()
+    shared_ledger: Dict[str, Optional[LedgerDB]] = {"db": _open_ro_ledger(db_path)}
+
+    def _get_ledger() -> Optional[LedgerDB]:
+        if shared_ledger["db"] is None and Path(db_path).is_file():
+            shared_ledger["db"] = _open_ro_ledger(db_path)
+        return shared_ledger["db"]
+
+    async def _cleanup(_app: web.Application) -> None:
+        if shared_ledger["db"] is not None:
+            shared_ledger["db"].close()
+            shared_ledger["db"] = None
+
+    app.on_cleanup.append(_cleanup)
 
     async def index(_req: web.Request) -> web.Response:
         return web.Response(text=render_index_html(), content_type="text/html")
 
     async def api_summary(_req: web.Request) -> web.Response:
-        data = _load_equity_payload(db_path, days=30.0)
+        data = await asyncio.to_thread(_load_summary_payload, _get_ledger(), 30.0)
         return web.json_response(
             {"db_path": db_path, "activity": data["activity"], "tca": data["tca"]}
         )
 
     async def api_equity(_req: web.Request) -> web.Response:
-        data = _load_equity_payload(db_path, days=30.0)
-        return web.json_response({"rows": data["equity"]})
+        rows = await asyncio.to_thread(_load_equity_rows, _get_ledger(), 30.0)
+        return web.json_response({"rows": rows})
 
     async def api_attribution(_req: web.Request) -> web.Response:
-        data = _load_equity_payload(db_path, days=30.0)
-        return web.json_response({"attribution": data["attribution"]})
+        ledger = _get_ledger()
+        attr = await asyncio.to_thread(ledger.get_sleeve_attribution, days=30.0) if ledger is not None else {}
+        return web.json_response({"attribution": attr})
 
     async def api_tca(_req: web.Request) -> web.Response:
-        data = _load_equity_payload(db_path, days=30.0)
-        return web.json_response({"tca": data["tca"]})
+        ledger = _get_ledger()
+        tca = await asyncio.to_thread(ledger.get_execution_tca_summary, days=30.0) if ledger is not None else {}
+        return web.json_response({"tca": tca})
 
     async def api_wealth(_req: web.Request) -> web.Response:
         if wealth_json_path and Path(wealth_json_path).is_file():
-            return web.json_response(json.loads(Path(wealth_json_path).read_text(encoding="utf-8")))
+            txt = await asyncio.to_thread(Path(wealth_json_path).read_text, encoding="utf-8")
+            return web.json_response(json.loads(txt))
         return web.json_response({})
 
     app.router.add_get("/", index)

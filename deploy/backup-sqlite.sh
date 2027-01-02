@@ -15,6 +15,15 @@ if [ ! -f "$DB_PATH" ]; then
     exit 1
 fi
 
+# Prevent root cron from touching WAL/SHM files owned by the service user (e.g. bastnana).
+if [ "$(id -u)" -eq 0 ]; then
+    DB_OWNER="$(stat -c '%U' "$DB_PATH" 2>/dev/null || stat -f '%Su' "$DB_PATH" 2>/dev/null || true)"
+    if [ -n "$DB_OWNER" ] && [ "$DB_OWNER" != "root" ]; then
+        echo "ERROR: backup-sqlite.sh must run as DB owner '$DB_OWNER' (not root) to avoid WAL permission lockouts" >&2
+        exit 1
+    fi
+fi
+
 mkdir -p "$BACKUP_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 BASE="$(basename "$DB_PATH" .sqlite)"

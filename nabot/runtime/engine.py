@@ -226,8 +226,11 @@ class TradingEngine:
         self._onchain_refresh_task: Optional[asyncio.Task[None]] = None
         self._crowd_refresh_task: Optional[asyncio.Task[None]] = None
         self._last_v31_refresh: float = 0.0
+        self._next_v31_refresh_at: float = 0.0
         self._last_onchain_refresh: float = 0.0
         self._last_crowd_refresh: float = 0.0
+        self._next_crowd_refresh_at: float = 0.0
+        self._last_transfer_sync_at: float = 0.0
 
         self._stop_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
@@ -391,7 +394,9 @@ class TradingEngine:
                 self.v31_feed.preload(include_spot_tickers=self.v31_router.carry_active),
                 name="nabot-v31-preload",
             )
-            self._last_v31_refresh = time.time()
+            now_init = time.time()
+            self._last_v31_refresh = now_init
+            self._next_v31_refresh_at = ((int(now_init) // 3600) + 1) * 3600 + 15.0
         if self.onchain_feed is not None:
             self._onchain_refresh_task = asyncio.create_task(
                 self.onchain_feed.refresh(),
@@ -403,7 +408,9 @@ class TradingEngine:
                 self.crowd_feed.refresh(),
                 name="nabot-crowd-refresh",
             )
-            self._last_crowd_refresh = time.time()
+            now_c = time.time()
+            self._last_crowd_refresh = now_c
+            self._next_crowd_refresh_at = ((int(now_c) // 3600) + 1) * 3600 + 25.0
         self._load_drawdown_state()
         self._load_cooldown_state()
         if self.v31_router is None or not self.v31_router.cfg.virtual_books:
@@ -439,6 +446,8 @@ class TradingEngine:
                 token=self.alerts.telegram_token,
                 allowed_chat_id=self.alerts.telegram_chat_id,
                 thread_id=self.alerts.telegram_thread_id,
+                readonly_chat_ids=TelegramCommandListener.readonly_chat_ids_from_env(),
+                admin_user_ids=TelegramCommandListener.admin_user_ids_from_env(),
                 snapshot_provider=lambda: self.build_snapshot(running=self._running),
                 ledger=self.ledger,
                 started_at=self._started_at,
@@ -477,7 +486,14 @@ class TradingEngine:
     async def stop(self) -> None:
         logger.info("Stopping Nabot TradingEngine (%s)...", self.name)
         self._running = False
-        for task in (self._reconcile_task, self._funding_task, self._candle_health_task):
+        for task in (
+            self._reconcile_task,
+            self._funding_task,
+            self._candle_health_task,
+            self._v31_preload_task,
+            self._onchain_refresh_task,
+            self._crowd_refresh_task,
+        ):
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -487,6 +503,9 @@ class TradingEngine:
         self._reconcile_task = None
         self._funding_task = None
         self._candle_health_task = None
+        self._v31_preload_task = None
+        self._onchain_refresh_task = None
+        self._crowd_refresh_task = None
         if self._tg_listener is not None:
             try:
                 await self._tg_listener.stop()
@@ -565,7 +584,7 @@ class TradingEngine:
         if self._paused:
             self._pause_reason = (reason or "manual").strip()
             bot_state.set_paused(self._pause_reason)
-            if self.v31_router is not None:
+            if self.v31_router is not None and hasattr(self.v31_router, "paused"):
                 self.v31_router.paused = True
             self.alerts.notify(
                 "WARNING",
@@ -578,7 +597,7 @@ class TradingEngine:
         else:
             self._pause_reason = ""
             bot_state.clear_paused()
-            if self.v31_router is not None:
+            if self.v31_router is not None and hasattr(self.v31_router, "paused"):
                 self.v31_router.paused = False
             self.alerts.notify(
                 "INFO",
@@ -600,7 +619,8 @@ class TradingEngine:
             "errors": [],
         }
         if self.v31_router is not None:
-            summary = await self.v31_router.emergency_flatten(reason=reason)
+            if hasattr(self.v31_router, "emergency_flatten"):
+                summary = await self.v31_router.emergency_flatten(reason=reason)
         else:
             for pair in list(self.position_manager.active_positions.keys()):
                 try:
@@ -608,11 +628,22 @@ class TradingEngine:
                     summary["closed_swaps"].append(pair)
                 except Exception as exc:
                     summary["errors"].append(f"{pair}: {exc}")
+        residual_pairs: List[str] = []
+        okx_pos = getattr(getattr(self, "okx", None), "account_positions", None)
+        if isinstance(okx_pos, dict):
+            is_managed = getattr(self.v31_router, "is_managed_pair", None) if self.v31_router is not None else None
+            for ex_pos in okx_pos.values():
+                amt = getattr(ex_pos, "amount", 0)
+                pair = getattr(ex_pos, "trading_pair", "")
+                if amt != 0 and (is_managed is None or is_managed(pair)):
+                    residual_pairs.append(pair)
+        summary["residual_swaps"] = residual_pairs
+        res_note = f" residual={len(residual_pairs)}" if residual_pairs else ""
         self.alerts.notify(
             "CRITICAL",
             f"Emergency flatten executed ({reason or 'manual'})",
             f"cancelled={summary.get('cancelled_orders', 0)} swaps={len(summary.get('closed_swaps') or [])} "
-            f"spots={len(summary.get('closed_spots') or [])} errors={len(summary.get('errors') or [])}",
+            f"spots={len(summary.get('closed_spots') or [])} errors={len(summary.get('errors') or [])}{res_note}",
             dedup_key="emergency_flatten",
             cooldown_s=5.0,
         )
@@ -667,6 +698,7 @@ class TradingEngine:
                 if getattr(pos, "disaster_stop_algo_id", None)
             }
         return {
+            "uptime_s": round(max(0.0, now - self._started_at), 1) if self._started_at > 0 else 0.0,
             "loop_lag_ms": round(self._last_tick_ms, 2),
             "max_loop_lag_ms": round(self._max_tick_ms, 2),
             "ws": ws_health,
@@ -777,11 +809,38 @@ class TradingEngine:
                         f"peak={ctrl.max_pnl_quote} pnl={pnl} limit={max_ctrl_dd}",
                         dedup_key=f"ctrl_dd_{cid}",
                     )
-                    active = self.position_manager.get_active(ctrl.config.trading_pair)
-                    if active is not None and not active.is_trading:
-                        await self.position_manager.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
+                    if self.v31_router is not None and self.v31_router.cfg.virtual_books:
+                        now_dd = time.time()
+                        for vp in list(self.v31_router.virtual_pm.get_active_for_pair(ctrl.config.trading_pair)):
+                            self.v31_router.virtual_pm.stop_position(
+                                ctrl.config.trading_pair, vp.book_key, close_type=CloseType.EARLY_STOP, now=now_dd
+                            )
+                    else:
+                        active = self.position_manager.get_active(ctrl.config.trading_pair)
+                        if active is not None:
+                            await self.position_manager.stop_position(ctrl.config.trading_pair, close_type=CloseType.EARLY_STOP)
 
         if max_glob_dd or max_glob_dd_pct:
+            # Adjust peak equity & vol-target baseline for external deposits/withdrawals so transfers
+            # never falsely trigger a global drawdown halt or poison volatility targeting.
+            now_cf = time.time()
+            if (now_cf - getattr(self, "_last_transfer_sync_at", 0.0)) >= 60.0 and hasattr(self.okx, "sync_transfer_flows"):
+                self._last_transfer_sync_at = now_cf
+                try:
+                    net_flow = await self.okx.sync_transfer_flows()
+                    if isinstance(net_flow, Decimal) and net_flow != Decimal("0"):
+                        if self._max_global_equity_usd > Decimal("0"):
+                            self._max_global_equity_usd = max(Decimal("0"), self._max_global_equity_usd + net_flow)
+                            state_dirty = True
+                        if self.v31_router is not None:
+                            self.v31_router.vol_target.adjust_for_cashflow(float(net_flow))
+                        logger.info(
+                            "Adjusted drawdown & vol-target equity baseline for external transfer flow: %+.2f USDT (new peak=%s)",
+                            float(net_flow),
+                            self._max_global_equity_usd,
+                        )
+                except Exception:
+                    logger.debug("External transfer cashflow sync skipped", exc_info=True)
             cur_equity = self.okx.get_total_equity_usd() if hasattr(self.okx, "get_total_equity_usd") else Decimal("0")
             if self.v31_router is not None and cur_equity > 0:
                 if cur_equity > self._max_global_equity_usd:
@@ -794,7 +853,7 @@ class TradingEngine:
                     hit_pct = bool(max_glob_dd_pct) and dd_pct > float(max_glob_dd_pct)
                     if hit_quote or hit_pct:
                         logger.warning(
-                            "Global max equity drawdown reached (peak=%.2f cur=%.2f dd=%.2f/%.2f%% limit_q=%s limit_pct=%s); stopping engine",
+                            "Global max equity drawdown reached (peak=%.2f cur=%.2f dd=%.2f/%.2f%% limit_q=%s limit_pct=%s); flattening and stopping engine",
                             float(self._max_global_equity_usd),
                             float(cur_equity),
                             float(dd_quote),
@@ -804,32 +863,42 @@ class TradingEngine:
                         )
                         self._drawdown_halted = True
                         self._exit_code = EXIT_DRAWDOWN_HALT
-                        state_dirty = True
+                        self._save_drawdown_state(session_realized=session_realized)
                         self.alerts.notify(
                             "CRITICAL",
-                            "Global max drawdown reached; halting engine",
+                            "Global max drawdown reached; flattening and halting engine",
                             f"peak_eq={self._max_global_equity_usd:.2f} eq={cur_equity:.2f} dd_pct={dd_pct*100:.2f}% limit_q={max_glob_dd} limit_pct={max_glob_dd_pct}",
                             dedup_key="global_drawdown",
                             cooldown_s=60.0,
                         )
-                        self.request_stop()
+                        try:
+                            await self.emergency_flatten(reason="global_drawdown")
+                        except Exception:
+                            logger.exception("Emergency flatten failed during global equity drawdown halt")
+                            self.request_stop()
+                        return
             elif max_glob_dd:
                 if global_pnl > self._max_global_pnl:
                     self._max_global_pnl = global_pnl
                     state_dirty = True
                 elif (self._max_global_pnl - global_pnl) > Decimal(str(max_glob_dd)):
-                    logger.warning("Global max drawdown reached (%.2f); stopping engine", max_glob_dd)
+                    logger.warning("Global max drawdown reached (%.2f); flattening and stopping engine", max_glob_dd)
                     self._drawdown_halted = True
                     self._exit_code = EXIT_DRAWDOWN_HALT
-                    state_dirty = True
+                    self._save_drawdown_state(session_realized=session_realized)
                     self.alerts.notify(
                         "CRITICAL",
-                        "Global max drawdown reached; halting engine",
+                        "Global max drawdown reached; flattening and halting engine",
                         f"peak={self._max_global_pnl} pnl={global_pnl} limit={max_glob_dd}",
                         dedup_key="global_drawdown",
                         cooldown_s=60.0,
                     )
-                    self.request_stop()
+                    try:
+                        await self.emergency_flatten(reason="global_drawdown")
+                    except Exception:
+                        logger.exception("Emergency flatten failed during global drawdown halt")
+                        self.request_stop()
+                    return
 
         if state_dirty:
             self._save_drawdown_state(session_realized=session_realized)
@@ -1125,9 +1194,24 @@ class TradingEngine:
                         await self.coordinator.on_tick(now)
                     if self.v31_router is not None:
                         await self.v31_router.on_tick(now)
-                        if self.v31_feed is not None and (now - self._last_v31_refresh) >= 3600.0:
-                            if self._v31_preload_task is None or self._v31_preload_task.done():
+                        if self.v31_feed is not None:
+                            if not self.v31_feed.ready:
+                                # If initial preload partially failed, retry full preload every 5m instead of
+                                # calling refresh_latest(limit=5) which can never make wide_feed ready.
+                                if (now - self._last_v31_refresh) >= 300.0 and (
+                                    self._v31_preload_task is None or self._v31_preload_task.done()
+                                ):
+                                    self._last_v31_refresh = now
+                                    logger.warning("Wide1HDataFeed still not ready; retrying preload()")
+                                    self._v31_preload_task = asyncio.create_task(
+                                        self.v31_feed.preload(include_spot_tickers=self.v31_router.carry_active),
+                                        name="nabot-v31-preload-retry",
+                                    )
+                            elif now >= self._next_v31_refresh_at and (
+                                self._v31_preload_task is None or self._v31_preload_task.done()
+                            ):
                                 self._last_v31_refresh = now
+                                self._next_v31_refresh_at = ((int(now) // 3600) + 1) * 3600 + 15.0
                                 self._v31_preload_task = asyncio.create_task(
                                     self.v31_feed.refresh_latest(include_spot_tickers=self.v31_router.carry_active),
                                     name="nabot-v31-refresh",
@@ -1142,10 +1226,11 @@ class TradingEngine:
                                     name="nabot-onchain-refresh",
                                 )
                     if self.crowd_feed is not None and self.v31_router is not None:
-                        c_refresh_s = float(self.v31_router.cfg.crowd_refresh_hours) * 3600.0
-                        if (now - self._last_crowd_refresh) >= c_refresh_s:
+                        c_refresh_h = max(1, int(self.v31_router.cfg.crowd_refresh_hours))
+                        if now >= self._next_crowd_refresh_at:
                             if self._crowd_refresh_task is None or self._crowd_refresh_task.done():
                                 self._last_crowd_refresh = now
+                                self._next_crowd_refresh_at = ((int(now) // 3600) + c_refresh_h) * 3600 + 25.0
                                 self._crowd_refresh_task = asyncio.create_task(
                                     self.crowd_feed.refresh(),
                                     name="nabot-crowd-refresh",

@@ -101,10 +101,9 @@ class CrowdMetricsFeed:
     @property
     def ready(self) -> bool:
         now_s = time.time()
-        return (
-            self._fresh_coin_count(self._glob_ls, now_s) >= MIN_VALID_COINS
-            and self._fresh_coin_count(self._top_acc_ls, now_s) >= MIN_VALID_COINS
-        )
+        # Allow OKX Rubik fallback (which populates _glob_ls only) to keep xsec_crowd active
+        # via crowd_glob_168 instead of permanently stalling when Binance is geo-blocked.
+        return self._fresh_coin_count(self._glob_ls, now_s) >= MIN_VALID_COINS
 
     def _load_cache(self) -> None:
         if not self.cache_path.is_file():
@@ -169,24 +168,37 @@ class CrowdMetricsFeed:
         session: aiohttp.ClientSession,
         coin: str,
     ) -> Tuple[str, Dict[int, float]]:
-        params = {"ccy": coin, "period": "1H"}
-        async with session.get(OKX_LS_RATIO_URL, params=params, proxy=self.proxy) as resp:
-            if resp.status in (400, 404):
-                return coin, {}
-            resp.raise_for_status()
-            payload = await resp.json()
-        rows = payload.get("data") if isinstance(payload, dict) else None
         out: Dict[int, float] = {}
-        if isinstance(rows, list):
+        end_ms: Optional[int] = None
+        # Fetch up to 2 pages (~190 hourly bars) so crowd_glob_168 (rolling 168h) has full history.
+        for _ in range(2):
+            params: Dict[str, str] = {"ccy": coin, "period": "1H"}
+            if end_ms is not None:
+                params["end"] = str(end_ms)
+            async with session.get(OKX_LS_RATIO_URL, params=params, proxy=self.proxy) as resp:
+                if resp.status in (400, 404):
+                    break
+                resp.raise_for_status()
+                payload = await resp.json()
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(rows, list) or not rows:
+                break
+            oldest_ms: Optional[int] = None
             for r in rows:
                 try:
                     # OKX Rubik format: [ts_ms, ratio]
-                    ts_s = (int(r[0]) // 1000 // 3600) * 3600
+                    raw_ms = int(r[0])
+                    ts_s = (raw_ms // 1000 // 3600) * 3600
                     val = float(r[1])
                     if val > 0.0 and np.isfinite(val):
                         out[ts_s] = val
+                    if oldest_ms is None or raw_ms < oldest_ms:
+                        oldest_ms = raw_ms
                 except (IndexError, TypeError, ValueError):
                     continue
+            if oldest_ms is None or len(rows) < 50:
+                break
+            end_ms = oldest_ms - 1
         return coin, out
 
     async def refresh(self) -> bool:
@@ -320,16 +332,18 @@ class CrowdMetricsFeed:
         top_n = self._fresh_coin_count(self._top_acc_ls, ts_now)
         latest_g = self._latest_obs_ts(self._glob_ls)
         latest_t = self._latest_obs_ts(self._top_acc_ls)
-        stale = (glob_n < MIN_VALID_COINS) or (top_n < MIN_VALID_COINS)
+        ready = glob_n >= MIN_VALID_COINS
+        stale = not ready
+        degraded = (glob_n < MIN_VALID_COINS) or (top_n < MIN_VALID_COINS)
         return {
-            "ready": not stale,
+            "ready": ready,
             "stale": stale,
             "source_mode": self._source_mode,
             "degraded_since": self._degraded_since,
-            "degraded_s": round(max(0.0, ts_now - self._degraded_since), 1) if (stale and self._degraded_since is not None) else 0.0,
+            "degraded_s": round(max(0.0, ts_now - self._degraded_since), 1) if (degraded and self._degraded_since is not None) else 0.0,
             "glob_coins": glob_n,
             "top_acc_coins": top_n,
-            "coins_covered": min(glob_n, top_n),
+            "coins_covered": glob_n if self._source_mode == "okx_fallback" else min(glob_n, top_n),
             "universe_size": len(self.universe_pairs),
             "latest_glob_ts": latest_g,
             "latest_top_ts": latest_t,

@@ -223,32 +223,56 @@ def _split_pair(pair: str) -> tuple[str, str]:
 class LedgerDB:
     """Thin SQLAlchemy facade for orders, fills, funding payments, and active position recovery."""
 
-    def __init__(self, db_path: Optional[str | Path] = None, db_name: str = "conf_okx_multi"):
+    def __init__(
+        self,
+        db_path: Optional[str | Path] = None,
+        db_name: str = "conf_okx_multi",
+        *,
+        readonly: bool = False,
+    ):
         if db_path is not None:
             resolved = Path(db_path)
         else:
             resolved = data_path() / f"{db_name}.sqlite"
-        resolved.parent.mkdir(parents=True, exist_ok=True)
+        if not readonly:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = str(resolved)
-        self.engine = create_engine(
-            f"sqlite:///{self.db_path}",
-            future=True,
-            connect_args={"timeout": 15.0},
-        )
+        self.readonly = bool(readonly)
+        if self.readonly and resolved.is_file():
+            self.engine = create_engine(
+                f"sqlite:///file:{self.db_path}?mode=ro&uri=true",
+                future=True,
+                connect_args={"timeout": 5.0, "uri": True},
+            )
 
-        @event.listens_for(self.engine, "connect")
-        def _set_sqlite_pragmas(dbapi_connection, _connection_record):
-            cursor = dbapi_connection.cursor()
-            try:
-                cursor.execute("PRAGMA journal_mode=WAL")
-                cursor.execute("PRAGMA synchronous=NORMAL")
-                cursor.execute("PRAGMA busy_timeout=15000")
-                cursor.execute("PRAGMA foreign_keys=OFF")
-            finally:
-                cursor.close()
+            @event.listens_for(self.engine, "connect")
+            def _set_ro_pragmas(dbapi_connection, _connection_record):
+                cursor = dbapi_connection.cursor()
+                try:
+                    cursor.execute("PRAGMA query_only=ON")
+                    cursor.execute("PRAGMA busy_timeout=5000")
+                finally:
+                    cursor.close()
+        else:
+            self.engine = create_engine(
+                f"sqlite:///{self.db_path}",
+                future=True,
+                connect_args={"timeout": 15.0},
+            )
 
-        Base.metadata.create_all(self.engine)
-        self._migrate_funding_payment_pk()
+            @event.listens_for(self.engine, "connect")
+            def _set_sqlite_pragmas(dbapi_connection, _connection_record):
+                cursor = dbapi_connection.cursor()
+                try:
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                    cursor.execute("PRAGMA synchronous=NORMAL")
+                    cursor.execute("PRAGMA busy_timeout=15000")
+                    cursor.execute("PRAGMA foreign_keys=OFF")
+                finally:
+                    cursor.close()
+
+            Base.metadata.create_all(self.engine)
+            self._migrate_funding_payment_pk()
         self._session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
 
     def _migrate_funding_payment_pk(self) -> None:
@@ -485,6 +509,22 @@ class LedgerDB:
             else:
                 row.updated_at = now_ms
                 row.value_json = payload
+            sess.commit()
+
+    def set_runtime_states_batch(self, items: Dict[str, Dict[str, Any]]) -> None:
+        """Persist multiple runtime_state keys atomically in a single SQLite transaction."""
+        if not items:
+            return
+        now_ms = int(time.time() * 1000)
+        with self.session() as sess:
+            for key, value in items.items():
+                payload = json.dumps(value, default=str)
+                row = sess.get(RuntimeStateRow, key)
+                if row is None:
+                    sess.add(RuntimeStateRow(key=key, updated_at=now_ms, value_json=payload))
+                else:
+                    row.updated_at = now_ms
+                    row.value_json = payload
             sess.commit()
 
     def get_runtime_state(self, key: str) -> Optional[Dict[str, Any]]:

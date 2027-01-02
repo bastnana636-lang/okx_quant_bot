@@ -40,6 +40,7 @@ class OKXWebSocketStream:
         on_message: MessageCallback,
         auth: Optional[OKXAuth] = None,
         on_reconnect: Optional[ReconnectCallback] = None,
+        before_auth: Optional[ReconnectCallback] = None,
         ping_interval_s: float = C.WS_PING_INTERVAL_S,
         session: Optional[aiohttp.ClientSession] = None,
     ):
@@ -49,6 +50,7 @@ class OKXWebSocketStream:
         self.on_message = on_message
         self.auth = auth
         self.on_reconnect = on_reconnect
+        self.before_auth = before_auth
         self.ping_interval_s = ping_interval_s
         self._external_session = session
 
@@ -143,7 +145,21 @@ class OKXWebSocketStream:
                     ) as ws:
                         self._ws = ws
                         if self.auth is not None:
-                            await self._authenticate(ws)
+                            if self.connected_count >= 1 and self.before_auth is not None:
+                                try:
+                                    await self.before_auth()
+                                except Exception as exc:
+                                    logger.warning("[%s] before_auth hook failed: %s", self.name, exc)
+                            try:
+                                await self._authenticate(ws)
+                            except IOError as auth_exc:
+                                # Self-heal host clock drift (>30s) before next retry.
+                                if self.before_auth is not None:
+                                    try:
+                                        await self.before_auth()
+                                    except Exception:
+                                        pass
+                                raise auth_exc
                         await self._subscribe_all(ws)
                         self.last_recv_time = time.time()
                         self.connected_count += 1
@@ -217,7 +233,10 @@ class OKXWebSocketStream:
                     if payload.get("event") in ("subscribe", "unsubscribe"):
                         continue
                     if payload.get("event") == "error":
-                        logger.warning("[%s] OKX WS error frame: %s", self.name, payload)
+                        code = str(payload.get("code") or "")
+                        logger.error("[%s] OKX WS error frame (code=%s): %s", self.name, code, payload)
+                        if self.auth is not None and code in ("60004", "60006", "60009", "60011", "60012", "60018", "60024"):
+                            raise IOError(f"[{self.name}] Fatal private WS error ({code}): {payload.get('msg')}")
                         continue
                     await self.on_message(payload)
             elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):

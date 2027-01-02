@@ -102,6 +102,17 @@ def _snapshot_health_issues(snap: Optional[Dict[str, Any]], now: Optional[float]
         issues.append(f"candles stale ({float(candles_age):.0f}s > {CANDLE_STALE_S:.0f}s)")
     if health.get("drawdown_halted"):
         issues.append("drawdown halted")
+    sl_guards = health.get("sl_guards")
+    if isinstance(sl_guards, dict):
+        total_g = int(sl_guards.get("total") or 0)
+        guarded_g = int(sl_guards.get("guarded") or 0)
+        if total_g > 0 and guarded_g < total_g:
+            issues.append(f"sl_guards unprotected ({guarded_g}/{total_g})")
+    v31 = snap.get("v31_portfolio")
+    if isinstance(v31, dict) and v31.get("enabled") and v31.get("wide_ready") is False:
+        uptime_s = float(health.get("uptime_s") or 0.0)
+        if uptime_s > 300.0:
+            issues.append(f"wide_feed not ready after {int(uptime_s)}s")
     return issues
 
 

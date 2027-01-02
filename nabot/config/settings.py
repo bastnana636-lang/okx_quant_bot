@@ -115,6 +115,7 @@ class PortfolioV31Config(BaseModel):
     carry_min_prem: float = Field(default=-0.0010, ge=-0.05, le=0.05)
     overlay_leverage: int = Field(default=3, ge=1, le=10)
     min_rebal_notional_usd: float = Field(default=15.0, ge=1.0)
+    small_cap_allocator_enabled: bool = Field(default=False)
     maker_timeout_s: int = Field(default=12, ge=0, le=60)
     maker_reprice_s: int = Field(default=6, ge=0, le=30)
     maker_improve_spread_bps: float = Field(default=4.0, ge=0.0, le=100.0)

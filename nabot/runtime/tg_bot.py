@@ -23,7 +23,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 import aiohttp
 
@@ -37,6 +37,11 @@ POLL_TIMEOUT_S = 25
 REQUEST_TIMEOUT_S = 35.0
 BACKOFF_SCHEDULE_S = (2.0, 5.0, 15.0, 30.0, 60.0)
 _BEIJING_TZ = timezone(timedelta(hours=8), name="UTC+8")
+
+# Commands/views permitted in read-only group chats (e.g. shared with a reader bot).
+# Mutating commands (/pause, /resume, /flatten) and /logs are strictly blocked there.
+READONLY_COMMANDS: FrozenSet[str] = frozenset({"/pos", "/positions", "/status", "/pnl", "/help", "/start"})
+READONLY_VIEWS: FrozenSet[str] = frozenset({"pos", "pos:detail", "pos:vbooks", "status", "pnl", "help"})
 
 
 def _esc(value: Any) -> str:
@@ -257,8 +262,12 @@ def format_positions_message(
             summary_bits.append(f"可用 {float(avail):,.2f}")
         if v31 and isinstance(v31.get("vol_target"), dict):
             eff = v31["vol_target"].get("eff_gross_lev")
+            act = v31["vol_target"].get("actual_gross_lev")
             if eff is not None:
-                summary_bits.append(f"总杠杆 {float(eff):.2f}x")
+                if act is not None:
+                    summary_bits.append(f"目标杠杆 {float(eff):.2f}x / 实际 {float(act):.2f}x")
+                else:
+                    summary_bits.append(f"总杠杆 {float(eff):.2f}x")
         if summary_bits:
             lines.append(" | ".join(summary_bits))
 
@@ -494,9 +503,10 @@ def format_status_message(
             if vt:
                 est = vt.get("est_ann_vol")
                 est_str = f"{float(est):.2f}" if est is not None else "warmup"
+                act_s = f" (实际 {float(vt['actual_gross_lev']):.2f}x)" if vt.get("actual_gross_lev") is not None else ""
                 lines.append(
                     f"波动率目标 {float(vt.get('target_vol', 0)):.2f} (est {est_str}, scale {float(vt.get('scale', 1)):.2f}) | "
-                    f"总杠杆 {float(vt.get('eff_gross_lev', 0)):.2f}x / {float(vt.get('max_gross_lev', 0)):.1f}x"
+                    f"目标杠杆 {float(vt.get('eff_gross_lev', 0)):.2f}x{act_s} / {float(vt.get('max_gross_lev', 0)):.1f}x"
                 )
         lines.append(f"\ntime: {ts}")
         return "\n".join(lines)
@@ -581,14 +591,16 @@ def format_status_message(
             )
         if vt:
             eff = float(vt.get("eff_gross_lev", 0))
+            act = vt.get("actual_gross_lev")
             max_lev = float(vt.get("max_gross_lev", 0))
             ratio = (eff / max_lev) if max_lev > 0 else 0.0
             bar = _progress_bar(ratio)
             pct = min(999, int(round(ratio * 100)))
             est = vt.get("est_ann_vol")
             est_str = f"{float(est):.2f}" if est is not None else "warmup"
+            act_html = f" · 实际 <code>{float(act):.2f}x</code>" if act is not None else ""
             port_lines.append(
-                f"杠杆 <code>{bar} {pct}%</code> (<code>{eff:.2f}x</code> / <code>{max_lev:.1f}x</code>)\n"
+                f"杠杆 <code>{bar} {pct}%</code> (目标 <code>{eff:.2f}x</code>{act_html} / <code>{max_lev:.1f}x</code>)\n"
                 f"波动目标 <code>{float(vt.get('target_vol', 0)):.2f}</code> "
                 f"(est <code>{est_str}</code>, scale <code>{float(vt.get('scale', 1)):.2f}</code>)"
             )
@@ -931,6 +943,8 @@ class TelegramCommandListener:
         snapshot_provider: Callable[[], Dict[str, Any]],
         ledger: Any = None,
         thread_id: Optional[int] = None,
+        readonly_chat_ids: Optional[Iterable[str]] = None,
+        admin_user_ids: Optional[Iterable[str]] = None,
         started_at: Optional[float] = None,
         on_pause: Optional[Callable[[str], Any]] = None,
         on_resume: Optional[Callable[[], Any]] = None,
@@ -939,6 +953,12 @@ class TelegramCommandListener:
         self.bot_name = bot_name
         self.token = token.strip()
         self.allowed_chat_id = str(allowed_chat_id).strip()
+        self.readonly_chat_ids: FrozenSet[str] = frozenset(
+            str(cid).strip() for cid in (readonly_chat_ids or ()) if str(cid).strip()
+        )
+        self.admin_user_ids: FrozenSet[str] = frozenset(
+            str(uid).strip() for uid in (admin_user_ids or ()) if str(uid).strip()
+        )
         self.thread_id = thread_id
         self.snapshot_provider = snapshot_provider
         self.ledger = ledger
@@ -959,6 +979,35 @@ class TelegramCommandListener:
             return True
         return raw.strip().lower() in ("1", "true", "yes", "on")
 
+    @staticmethod
+    def readonly_chat_ids_from_env() -> FrozenSet[str]:
+        raw = os.environ.get("NABOT_TELEGRAM_READONLY_CHAT_IDS", "")
+        if not raw.strip():
+            return frozenset()
+        return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+    @staticmethod
+    def admin_user_ids_from_env() -> FrozenSet[str]:
+        raw = os.environ.get("NABOT_TELEGRAM_ADMIN_USER_IDS", "")
+        if not raw.strip():
+            return frozenset()
+        return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+    def _is_admin_sender(self, sender_id: Optional[str]) -> bool:
+        """When NABOT_TELEGRAM_ADMIN_USER_IDS is set, require sender from.id membership for privileged ops."""
+        if not self.admin_user_ids:
+            return True
+        if not sender_id:
+            return False
+        return str(sender_id).strip() in self.admin_user_ids
+
+    def _chat_access(self, chat_id: str) -> Optional[str]:
+        if chat_id == self.allowed_chat_id:
+            return "admin"
+        if chat_id in self.readonly_chat_ids:
+            return "readonly"
+        return None
+
     def _redact(self, text: str) -> str:
         if self.token and self.token in text:
             return text.replace(self.token, "***")
@@ -969,6 +1018,12 @@ class TelegramCommandListener:
             return
         if self._task is None or self._task.done():
             self._stop_event.clear()
+            if self.allowed_chat_id.startswith("-") and not self.admin_user_ids:
+                logger.warning(
+                    "Telegram allowed_chat_id=%s looks like a group chat but NABOT_TELEGRAM_ADMIN_USER_IDS is unset; "
+                    "set NABOT_TELEGRAM_ADMIN_USER_IDS to restrict /pause, /resume, /flatten, /logs to specific senders",
+                    self.allowed_chat_id,
+                )
             self._task = asyncio.create_task(self._run_loop(), name="nabot-tg-commands")
             logger.info("Started Telegram command listener (/pos, /status, /pnl, /logs, /help)")
 
@@ -1172,7 +1227,8 @@ class TelegramCommandListener:
         view = self._command_to_view(command, arg=arg)
         if view is None:
             return None, None
-        return self._render_view(view, log_arg=arg if command == "/logs" else None)
+        # Offload SQLite / disk-log rendering to a worker thread so the trading asyncio loop never stalls.
+        return await asyncio.to_thread(self._render_view, view, log_arg=arg if command == "/logs" else None)
 
     async def handle_update(
         self,
@@ -1189,16 +1245,28 @@ class TelegramCommandListener:
             if not isinstance(chat, dict) or "id" not in chat:
                 return False
             chat_id = str(chat["id"])
-            if chat_id != self.allowed_chat_id:
+            access = self._chat_access(chat_id)
+            if access is None:
                 logger.debug("Ignoring Telegram callback from unauthorized chat_id=%s", chat_id)
                 return False
+            cb_from = cb.get("from") if isinstance(cb.get("from"), dict) else {}
+            cb_sender_id = str(cb_from["id"]) if "id" in cb_from else None
             data = str(cb.get("data") or "")
             if not data.startswith("nav:"):
                 if cb_id:
                     await self._answer_callback(session, cb_id, text=None, proxy=proxy)
                 return False
             view = data[4:]
-            text, reply_markup = self._render_view(view)
+            if access == "readonly" and view not in READONLY_VIEWS:
+                logger.debug("Ignoring disallowed readonly callback view=%s from chat_id=%s", view, chat_id)
+                if cb_id:
+                    await self._answer_callback(session, cb_id, text="只读群不支持此视图", proxy=proxy)
+                return False
+            if view.startswith("logs") and not self._is_admin_sender(cb_sender_id):
+                if cb_id:
+                    await self._answer_callback(session, cb_id, text="无权限查看日志", proxy=proxy)
+                return False
+            text, reply_markup = await asyncio.to_thread(self._render_view, view)
             message_id = msg.get("message_id")
             if text and isinstance(message_id, int):
                 await self._edit_reply(
@@ -1220,22 +1288,34 @@ class TelegramCommandListener:
         if not isinstance(chat, dict) or "id" not in chat:
             return False
         chat_id = str(chat["id"])
-        if chat_id != self.allowed_chat_id:
+        access = self._chat_access(chat_id)
+        if access is None:
             logger.debug("Ignoring Telegram command from unauthorized chat_id=%s", chat_id)
             return False
         cmd, arg = parse_command_and_arg(str(msg.get("text") or ""))
         if cmd is None:
             return False
+        if access == "readonly" and cmd not in READONLY_COMMANDS:
+            logger.info("Blocked non-readonly command %s in readonly chat_id=%s", cmd, chat_id)
+            return False
+        msg_from = msg.get("from") if isinstance(msg.get("from"), dict) else {}
+        sender_id = str(msg_from["id"]) if "id" in msg_from else None
+        if cmd in ("/pause", "/resume", "/flatten", "/logs") and not self._is_admin_sender(sender_id):
+            logger.warning("Blocked privileged command %s from non-admin sender_id=%s in chat_id=%s", cmd, sender_id, chat_id)
+            return False
         reply, reply_markup = await self._build_reply_with_markup_async(cmd, arg=arg)
         if not reply:
             return False
         msg_thread_id = msg.get("message_thread_id") or self.thread_id
+        msg_id = msg.get("message_id")
+        reply_to_id = msg_id if (access == "readonly" and isinstance(msg_id, int)) else None
         await self._send_reply(
             session,
             chat_id,
             reply,
             proxy=proxy,
             thread_id=msg_thread_id,
+            reply_to_message_id=reply_to_id,
             reply_markup=reply_markup,
             parse_mode="HTML",
         )
@@ -1249,6 +1329,7 @@ class TelegramCommandListener:
         *,
         proxy: Optional[str],
         thread_id: Optional[int] = None,
+        reply_to_message_id: Optional[int] = None,
         reply_markup: Optional[Dict[str, Any]] = None,
         parse_mode: Optional[str] = "HTML",
     ) -> None:
@@ -1268,6 +1349,9 @@ class TelegramCommandListener:
                 payload["parse_mode"] = effective_parse_mode
             if thread_id is not None:
                 payload["message_thread_id"] = thread_id
+            if reply_to_message_id is not None and idx == 0:
+                payload["reply_to_message_id"] = reply_to_message_id
+                payload["allow_sending_without_reply"] = True
             if reply_markup is not None and idx == len(chunks) - 1:
                 payload["reply_markup"] = reply_markup
             try:

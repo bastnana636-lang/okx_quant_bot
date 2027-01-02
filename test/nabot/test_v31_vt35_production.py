@@ -117,7 +117,7 @@ def test_production_config_v31_vt35_fixed():
     assert v.max_vol_scale == 1.00
     assert v.max_gross_lev == 3.0
     assert v.xsec_buffer_mult == 2.2
-    assert v.xsec_tranche_phases == [0, 6, 12, 18]
+    assert v.xsec_tranche_phases == [0, 12]
     assert v.xsec_blend_mode == "blend"
     assert v.xsec_factor_weights == {
         "mom_120": 1.0,

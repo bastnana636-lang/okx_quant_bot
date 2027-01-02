@@ -97,6 +97,7 @@ EP_FILLS = "/api/v5/trade/fills"
 EP_PLACE_ALGO = "/api/v5/trade/order-algo"
 EP_CANCEL_ALGOS = "/api/v5/trade/cancel-algos"
 EP_ALGO_PENDING = "/api/v5/trade/orders-algo-pending"
+EP_ALGO_HISTORY = "/api/v5/trade/orders-algo-history"
 
 # Client id prefix for exchange-side disaster stop (algo) orders
 DISASTER_ALGO_PREFIX = "bnds"
@@ -114,6 +115,7 @@ RET_CODE_TIMESTAMP_EXPIRED = "50102"
 # Transient system errors: the request outcome is unknown for writes, retryable for reads
 RET_CODES_SYSTEM_BUSY = frozenset({"50001", "50004", "50013", "50026"})
 
+TRANSFER_BILL_TYPE = "1"
 FUNDING_PAYMENT_TYPE = "8"
 
 # Candle intervals (nabot internal -> OKX bar string)
