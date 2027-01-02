@@ -1,5 +1,5 @@
 .ONESHELL:
-.PHONY: test run_coverage report_coverage uninstall install link-cli start stop status logs wait-ready validate doctor
+.PHONY: test run_coverage report_coverage uninstall install link-cli start stop status logs wait-ready validate doctor audit-weekly audit-acceptance
 
 VENV_DIR := .venv
 VENV_PY := $(VENV_DIR)/bin/python
@@ -89,3 +89,9 @@ status:
 
 logs:
 	$(PYTHON) -m nabot.cli.main logs -f
+
+audit-weekly:
+	$(PYTHON) -m scripts.audit_live_parity --mode weekly --days 7 --scan-log --out-dir data/reports/parity
+
+audit-acceptance:
+	$(PYTHON) -m scripts.audit_live_parity --mode acceptance --days 30 --scan-log --out-dir data/reports/parity
